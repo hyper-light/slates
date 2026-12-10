@@ -2,26 +2,37 @@
 //! §4.17.1).
 //!
 //! **Why this exists.** On large Git pushes, Mercurial unbundles, and Subversion loads, streaming
-//! every payload through the single `StoreOwner` OS thread serialized three independent passes over
+//! every payload through the single `StoreOwner` OS thread serialized four independent passes over
 //! every byte: per-[`PIECE_BYTES`] keyed BLAKE3 `B`-row hashing, whole-section plain BLAKE3 `P`-row
-//! hashing (`active.hasher`), and section payload CRC-32C. Offloading those three computations onto
-//! `BulkPool` helpers in multi-MiB slabs cuts `StoreOwner` CPU work and cross-thread IPC hops by an
-//! order of magnitude while keeping `FORMAT = 4` on-disk bytes (`SLSE`/`SLCS`/`SLCC`/`SLSF`),
-//! `record.identity` (byte-105 unaligned keyed BLAKE3), `P`-rows, and `B`-rows bit-for-bit
-//! identical to serial [`crate::store::Store::landing_part`].
+//! hashing (`active.hasher`), section payload CRC-32C, and the record's own keyed BLAKE3 identity.
+//! Offloading all four onto `BulkPool` helpers in multi-MiB slabs leaves `StoreOwner` the write, a
+//! few parent merges and fewer than two chunks of hashing a slab, while keeping `FORMAT = 4`
+//! on-disk bytes (`SLSE`/`SLCS`/`SLCC`/`SLSF`), `record.identity`, `P`-rows, and `B`-rows
+//! bit-for-bit identical to serial [`crate::store::Store::landing_part`].
+//!
+//! **The record's identity off its owner (Wave 13.2 `W13.2-C2`).** A record's identity is one keyed
+//! BLAKE3 stream over its file offset, its header and every section's label and bytes, so a
+//! section's first byte lies at no chunk boundary (the first section's at byte 105). BLAKE3's tree
+//! depends only on a byte's place in the stream (paper §2.1), and the section's place is known when
+//! it opens. So a helper hashes every whole chunk its slab covers at the chunk's own stream offset
+//! and folds them to the fewest aligned subtrees ([`IdentityForest`]); the owner feeds the bytes
+//! before the first whole chunk, pushes the subtrees, and feeds the bytes after the last one
+//! ([`KeyedBlake3CvStack`]).
 //!
 //! **Boundary discipline (`check-your-boundaries`, `no-leaked-secrets`).**
 //! - [`PreDigestContext`] is minted solely by [`crate::store::Store::landing_section_predigest`]
-//!   (and [`crate::owner::SlicedLanding::section_predigest`]) for predigestable keyed sections
-//!   ([`SectionKind::Payload`] and [`SectionKind::Record`], refusing `Texts`, `Work`, and `Names`),
-//!   and its `Debug` implementation redacts the 32-byte per-store `seal`.
+//!   (and [`crate::owner::SlicedLanding::section_predigest`]) for predigestable sections: the keyed
+//!   [`SectionKind::Payload`] and [`SectionKind::Record`], and the unkeyed [`SectionKind::Names`],
+//!   whose slabs carry no `P` or `B` digest ([`SectionDigests::Unkeyed`]). `Texts` and `Work` are
+//!   refused. Its `Debug` implementation redacts the 32-byte per-store `seal`.
 //! - [`PreDigestedSlab`] is constructible **only** inside this module via
 //!   [`PreDigestContext::digest_slab`] with immutable fields, so callers cannot forge mismatched
-//!   `(bytes, plain, blocks, crc32c)` tuples or replay a slab across sections or stores.
-//! - [`PlainBlake3CvStack`] wraps `blake3::hazmat` behind zero-panic checked arithmetic and
-//!   explicit alignment guards (`offset % 1024 == 0`, power-of-two interior subtree bounds),
-//!   handling `0 B`, `<= 1024 B`, `1025 B`, arbitrary partial tails, and mixed
-//!   `part()`/`part_predigested()` sequences with zero panics under `panic = "abort"`.
+//!   `(bytes, digests, crc32c, identity)` tuples or replay a slab across sections or stores.
+//! - [`SubtreeStack`], which [`PlainBlake3CvStack`] and [`KeyedBlake3CvStack`] share, wraps
+//!   `blake3::hazmat` behind zero-panic checked arithmetic and explicit alignment guards
+//!   (`offset % 1024 == 0`, power-of-two interior subtree bounds), handling `0 B`, `<= 1024 B`,
+//!   `1025 B`, arbitrary partial tails, and mixed `part()`/`part_predigested()` sequences with zero
+//!   panics under `panic = "abort"`.
 
 use core::fmt;
 use core::ops::Deref;
@@ -43,6 +54,10 @@ const CHUNK_LEN_U64: u64 = 1024;
 /// (`64 - log2(1024) + 1 = 55`, matching `blake3` `MAX_DEPTH + 1` with lazy equal-pair collapsing;
 /// BLAKE3 paper §2.1).
 const MAX_CV_STACK_DEPTH: usize = 55;
+
+/// Shape: the slopes of an aligned tiling, its subtrees' sizes rising and then falling
+/// ([`most_aligned_subtrees`]).
+const SUBTREE_SLOPES: usize = 2;
 
 /// Derived: double-buffer handoff factor matching `BulkPool` / `StoreOwner` overlap (one slab
 /// writing to disk on `StoreOwner` while its successor pre-digests off-owner; R3).
@@ -79,6 +94,10 @@ impl Deref for PaddedAtomicU64 {
 /// [`crate::store::Store::landing_part_predigested`].
 pub static STORE_PREDIGESTED_SLAB_BYTES: PaddedAtomicU64 = PaddedAtomicU64::new();
 
+/// Non-vacuity counter (`store.log.identity_predigested_chunks`): whole 1024-byte chunks of records'
+/// keyed identities the log took from slabs' [`IdentityForest`]s rather than hash on its owner.
+pub static IDENTITY_PREDIGESTED_CHUNKS: PaddedAtomicU64 = PaddedAtomicU64::new();
+
 /// Derived multi-MiB maximum byte length for one [`PreDigestedSlab`]: rounds
 /// `max(slates_mem::large::floor() * SLAB_HANDOFF_FACTOR, PIECE_BYTES)` up to a power of two so
 /// every full interior slab is a valid BLAKE3 power-of-two subtree and an exact multiple of both
@@ -102,17 +121,33 @@ pub fn predigest_slab_cap() -> Derived<usize> {
   )
 }
 
-/// Returns whether `kind` supports off-owner [`PreDigestedSlab`] streaming: strictly keyed
-/// non-`Texts` sections ([`SectionKind::Payload`] and [`SectionKind::Record`]). `SectionKind::Texts`
-/// is excluded because its bytes are buffered in RAM for pre-commit decoding; `Work` and `Names`
-/// are unkeyed.
+/// Returns whether `kind` supports off-owner [`PreDigestedSlab`] streaming: the keyed
+/// [`SectionKind::Payload`] and [`SectionKind::Record`], and the unkeyed [`SectionKind::Names`].
+/// `SectionKind::Texts` is excluded because its bytes are buffered in RAM for pre-commit decoding;
+/// `Work` is a few hundred bytes a record.
 #[must_use]
 pub(crate) const fn is_predigestable(kind: SectionKind) -> bool {
-  matches!(kind, SectionKind::Payload | SectionKind::Record)
+  matches!(
+    kind,
+    SectionKind::Payload | SectionKind::Record | SectionKind::Names
+  )
+}
+
+/// Where an open section's body starts and how long it is, in the two spaces a slab of it is
+/// digested in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SectionPlace {
+  /// The body's first byte in the changeset log.
+  pub(crate) offset: u64,
+  /// The body's first byte in its record's keyed identity stream
+  /// ([`crate::log::ChangesetLog::open_identity_offset`]).
+  pub(crate) identity_offset: u64,
+  /// The body's declared length.
+  pub(crate) len: u64,
 }
 
 /// Sealed per-section context authorizing off-owner parallel pre-digesting of [`PreDigestedSlab`]s
-/// for one active keyed section opened through [`crate::store::Store::landing_section_predigest`]
+/// for one active section opened through [`crate::store::Store::landing_section_predigest`]
 /// or [`crate::owner::SlicedLanding::section_predigest`].
 ///
 /// Carries a monotonic per-section token (never reset on landing abandonment) so a slab digested
@@ -121,6 +156,7 @@ pub(crate) const fn is_predigestable(kind: SectionKind) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct PreDigestContext {
   section_offset: u64,
+  identity_offset: u64,
   section_len: u64,
   section_token: u64,
   kind: SectionKind,
@@ -141,6 +177,7 @@ impl fmt::Debug for PreDigestContext {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("PreDigestContext")
       .field("section_offset", &self.section_offset)
+      .field("identity_offset", &self.identity_offset)
       .field("section_len", &self.section_len)
       .field("section_token", &self.section_token)
       .field("kind", &self.kind)
@@ -151,28 +188,36 @@ impl fmt::Debug for PreDigestContext {
 }
 
 impl PreDigestContext {
-  /// Constructs a sealed context for one open keyed section; private to `slates-store`.
+  /// Constructs a sealed context for one open section at `place`; private to `slates-store`.
   pub(crate) fn new(
-    section_offset: u64,
-    section_len: u64,
+    place: SectionPlace,
     kind: SectionKind,
     seal: [u8; SEAL_BYTES],
     section_token: u64,
   ) -> Result<Self, StoreError> {
     if !is_predigestable(kind) {
       return Err(StoreError::Log(LogError::OutOfOrder(
-        "pre-digesting is only allowed on Payload or Record sections",
+        "pre-digesting is only allowed on Payload, Record or Names sections",
       )));
     }
     let slab_cap = predigest_slab_cap().get();
     Ok(Self {
-      section_offset,
-      section_len,
+      section_offset: place.offset,
+      identity_offset: place.identity_offset,
+      section_len: place.len,
       section_token,
       kind,
       seal: Seal(seal),
       slab_cap,
     })
+  }
+
+  pub(crate) const fn section_token(&self) -> u64 {
+    self.section_token
+  }
+
+  pub(crate) const fn seal(&self) -> Seal {
+    self.seal
   }
 
   /// Exact byte offset in the changeset log where this section's body starts.
@@ -187,7 +232,7 @@ impl PreDigestContext {
     self.section_len
   }
 
-  /// Section kind (`Payload` or `Record`).
+  /// Section kind (`Payload`, `Record` or `Names`).
   #[must_use]
   pub const fn kind(&self) -> SectionKind {
     self.kind
@@ -200,8 +245,9 @@ impl PreDigestContext {
   }
 
   /// Pre-digests `bytes` covering `[slab_offset, slab_offset + bytes.len())` of this section off
-  /// `StoreOwner` in ONE L1D-hot [`PIECE_BYTES`] chunk pass (fusing plain BLAKE3, per-[`PIECE_BYTES`]
-  /// keyed BLAKE3 `B`-row digests, and CRC-32C), returning an immutable [`PreDigestedSlab`].
+  /// `StoreOwner` in ONE L1D-hot [`PIECE_BYTES`] chunk pass (fusing the record identity's whole
+  /// chunks and CRC-32C with, for a keyed section, plain BLAKE3 and per-[`PIECE_BYTES`] keyed BLAKE3
+  /// `B`-row digests), returning an immutable [`PreDigestedSlab`].
   ///
   /// # Errors
   /// - [`StoreError::Sizing`] when `bytes.len() > self.slab_cap()` or memory reservation fails.
@@ -238,27 +284,23 @@ impl PreDigestContext {
     if is_cancelled() {
       return Ok(None);
     }
-    let mut plain_state = FusedPlainState::new(slab_offset, bytes.len(), is_final)?;
-    let mut block_state = FusedBlockState::new(&self, slab_offset, bytes.len(), is_final)?;
+    let mut section_state = FusedSectionState::new(&self, slab_offset, bytes.len(), is_final)?;
+    let mut identity_state = IdentityForestBuilder::new(&self, slab_offset, bytes.len())?;
     let mut crc32c = 0u32;
     for (chunk_idx, chunk) in bytes.chunks(PIECE_BYTES).enumerate() {
       if is_cancelled() {
         return Ok(None);
       }
-      plain_state.update_chunk(chunk)?;
-      block_state.update_chunk(&self, chunk_idx, chunk)?;
+      section_state.update_chunk(&self, chunk_idx, chunk)?;
+      identity_state.advance(&bytes, chunk.len())?;
       crc32c = mantle_crc::crc32c_extend(crc32c, chunk);
     }
     Ok(Some(PreDigestedSlab {
-      section_offset: self.section_offset,
-      section_len: self.section_len,
-      section_token: self.section_token,
-      kind: self.kind,
-      seal: self.seal,
+      context: self,
       slab_offset,
+      digests: section_state.finish(),
+      identity: identity_state.finish(),
       bytes,
-      plain: plain_state.finish(),
-      blocks: block_state.finish(),
       crc32c,
     }))
   }
@@ -276,6 +318,19 @@ pub(crate) enum PlainDigest {
     complete: Vec<(ChainingValue, u8)>,
     tail_cv: Option<ChainingValue>,
   },
+}
+
+/// What a slab's section stores its bytes by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SectionDigests {
+  /// A keyed section's `P`-row (plain) and `B`-row (block) contributions.
+  Keyed {
+    plain: PlainDigest,
+    blocks: PrecomputedBlocks,
+  },
+  /// An unkeyed section ([`SectionKind::Names`]) is stored by no identity of its own, so it has no
+  /// `P` or `B` row to contribute to.
+  Unkeyed,
 }
 
 /// Precomputed per-[`PIECE_BYTES`] keyed BLAKE3 `B`-row digests for one [`PreDigestedSlab`].
@@ -299,32 +354,24 @@ pub(crate) enum PrecomputedBlocks {
 ///
 /// Constructible exclusively via [`PreDigestContext::digest_slab`] or
 /// [`PreDigestContext::digest_slab_cancellable`] so callers cannot forge mismatched
-/// `(bytes, plain, blocks, crc32c)` metadata (`check-your-boundaries`).
+/// `(bytes, digests, identity, crc32c)` metadata (`check-your-boundaries`).
 pub struct PreDigestedSlab {
-  section_offset: u64,
-  section_len: u64,
-  section_token: u64,
-  kind: SectionKind,
-  seal: Seal,
+  context: PreDigestContext,
   slab_offset: u64,
   bytes: Vec<u8>,
-  plain: PlainDigest,
-  blocks: PrecomputedBlocks,
+  digests: SectionDigests,
+  identity: IdentityForest,
   crc32c: u32,
 }
 
 impl fmt::Debug for PreDigestedSlab {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("PreDigestedSlab")
-      .field("section_offset", &self.section_offset)
-      .field("section_len", &self.section_len)
-      .field("section_token", &self.section_token)
-      .field("kind", &self.kind)
+      .field("context", &self.context)
       .field("slab_offset", &self.slab_offset)
       .field("len", &self.bytes.len())
       .field("crc32c", &self.crc32c)
-      .field("seal", &RedactedSeal)
-      .finish()
+      .finish_non_exhaustive()
   }
 }
 
@@ -353,36 +400,23 @@ impl PreDigestedSlab {
     self.bytes
   }
 
-  pub(crate) const fn section_offset(&self) -> u64 {
-    self.section_offset
-  }
-
-  pub(crate) const fn section_len(&self) -> u64 {
-    self.section_len
-  }
-
-  pub(crate) const fn section_token(&self) -> u64 {
-    self.section_token
-  }
-
-  pub(crate) const fn kind(&self) -> SectionKind {
-    self.kind
-  }
-
-  pub(crate) const fn seal(&self) -> Seal {
-    self.seal
+  /// The open section this slab was digested for.
+  pub(crate) const fn context(&self) -> &PreDigestContext {
+    &self.context
   }
 
   pub(crate) fn bytes(&self) -> &[u8] {
     &self.bytes
   }
 
-  pub(crate) const fn plain(&self) -> &PlainDigest {
-    &self.plain
+  /// The section's own digests of these bytes.
+  pub(crate) const fn digests(&self) -> &SectionDigests {
+    &self.digests
   }
 
-  pub(crate) const fn blocks(&self) -> &PrecomputedBlocks {
-    &self.blocks
+  /// The whole chunks of its record's keyed identity these bytes cover.
+  pub(crate) const fn identity(&self) -> &IdentityForest {
+    &self.identity
   }
 
   pub(crate) const fn crc32c(&self) -> u32 {
@@ -440,6 +474,201 @@ fn validate_interior_slab(slab_offset: u64, len: usize, len_u64: u64) -> Result<
     )));
   }
   Ok(())
+}
+
+/// A slab's section digests while its bytes pass: both for a keyed section, neither for an unkeyed.
+enum FusedSectionState {
+  Keyed {
+    plain: FusedPlainState,
+    blocks: FusedBlockState,
+  },
+  Unkeyed,
+}
+
+impl FusedSectionState {
+  fn new(
+    ctx: &PreDigestContext,
+    slab_offset: u64,
+    len: usize,
+    is_final: bool,
+  ) -> Result<Self, StoreError> {
+    if !ctx.kind.keyed() {
+      return Ok(Self::Unkeyed);
+    }
+    Ok(Self::Keyed {
+      plain: FusedPlainState::new(slab_offset, len, is_final)?,
+      blocks: FusedBlockState::new(ctx, slab_offset, len, is_final)?,
+    })
+  }
+
+  fn update_chunk(
+    &mut self,
+    ctx: &PreDigestContext,
+    chunk_index: usize,
+    chunk: &[u8],
+  ) -> Result<(), StoreError> {
+    let Self::Keyed { plain, blocks } = self else {
+      return Ok(());
+    };
+    plain.update_chunk(chunk)?;
+    blocks.update_chunk(ctx, chunk_index, chunk)
+  }
+
+  fn finish(self) -> SectionDigests {
+    match self {
+      Self::Keyed { plain, blocks } => SectionDigests::Keyed {
+        plain: plain.finish(),
+        blocks: blocks.finish(),
+      },
+      Self::Unkeyed => SectionDigests::Unkeyed,
+    }
+  }
+}
+
+/// The whole chunks one slab covers in its record's keyed identity stream, as the fewest aligned
+/// subtrees that tile them, left to right. The bytes before the first whole chunk and after the last
+/// one belong to chunks the slab shares with its neighbours, which only the log can finish.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IdentityForest {
+  /// Where the slab's first byte lies in its record's identity stream.
+  stream_offset: u64,
+  /// The slab's bytes before its first whole chunk.
+  lead_len: usize,
+  /// The bytes `subtrees` cover, a whole number of chunks.
+  covered_len: usize,
+  /// Each subtree's chaining value and `log2` of its chunks.
+  subtrees: Vec<(ChainingValue, u8)>,
+}
+
+impl IdentityForest {
+  /// Splits a slab's `bytes` into those before its first whole chunk, and those after its last one.
+  fn edges<'a>(&self, bytes: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+    let (lead, rest) = bytes.split_at_checked(self.lead_len)?;
+    let (_, tail) = rest.split_at_checked(self.covered_len)?;
+    Some((lead, tail))
+  }
+
+  /// The whole chunks covered.
+  fn chunks(&self) -> u64 {
+    let chunks = self.covered_len.checked_div(blake3::CHUNK_LEN);
+    chunks
+      .and_then(|count| u64::try_from(count).ok())
+      .unwrap_or(u64::MAX)
+  }
+}
+
+/// Builds a slab's [`IdentityForest`] as its [`PIECE_BYTES`] pieces pass.
+///
+/// A piece is hashed up to the last [`PIECE_BYTES`] boundary *of the identity stream* it reaches,
+/// the rest left for the next piece: the stream's boundaries never line up with the slab's, and
+/// hashing to every slab boundary would split each piece into subtrees too small to fill BLAKE3's
+/// vector lanes.
+struct IdentityForestBuilder {
+  mode: TreeMode,
+  forest: IdentityForest,
+  /// The slab's bytes passed so far.
+  passed: usize,
+  /// The slab's bytes settled so far: its lead, and the chunks hashed.
+  settled: usize,
+}
+
+impl IdentityForestBuilder {
+  fn new(ctx: &PreDigestContext, slab_offset: u64, len: usize) -> Result<Self, StoreError> {
+    let stream_offset = ctx
+      .identity_offset
+      .checked_add(slab_offset)
+      .ok_or(StoreError::Log(LogError::TooLarge))?;
+    let into_chunk = stream_offset
+      .checked_rem(CHUNK_LEN_U64)
+      .and_then(|rem| usize::try_from(rem).ok())
+      .ok_or(StoreError::Log(LogError::TooLarge))?;
+    // The stream's first chunk is always the log's to finish: alone, it is its own root.
+    let lead_len = if into_chunk == 0 && stream_offset != 0 {
+      0
+    } else {
+      blake3::CHUNK_LEN.saturating_sub(into_chunk).min(len)
+    };
+    let covered_len = len
+      .saturating_sub(lead_len)
+      .checked_div(blake3::CHUNK_LEN)
+      .and_then(|chunks| chunks.checked_mul(blake3::CHUNK_LEN))
+      .ok_or(StoreError::Log(LogError::TooLarge))?;
+    let mut subtrees = Vec::new();
+    subtrees
+      .try_reserve_exact(most_aligned_subtrees(covered_len))
+      .map_err(|_| StoreError::Sizing("pre-digested identity subtrees past memory"))?;
+    Ok(Self {
+      mode: TreeMode::Keyed(ctx.seal),
+      forest: IdentityForest {
+        stream_offset,
+        lead_len,
+        covered_len,
+        subtrees,
+      },
+      passed: 0,
+      settled: lead_len,
+    })
+  }
+
+  /// Takes the next `piece_len` bytes of `slab` as passed and hashes the whole chunks they let it.
+  fn advance(&mut self, slab: &[u8], piece_len: usize) -> Result<(), StoreError> {
+    self.passed = self.passed.saturating_add(piece_len);
+    let until = self.hashable_to(slab.len())?;
+    while let Some(rest) = slab.get(self.settled..until)
+      && !rest.is_empty()
+    {
+      let at = self.stream_position(self.settled)?;
+      let take = next_aligned_subtree_take(at, rest.len())?;
+      let (subtree, _) = rest
+        .split_at_checked(take)
+        .ok_or(StoreError::Log(LogError::TooLarge))?;
+      let cv = hash_aligned_subtree_cv(&self.mode, at, subtree)?;
+      self.push(cv, subtree_level(take)?, at);
+      self.settled = self.settled.saturating_add(take);
+    }
+    Ok(())
+  }
+
+  /// Where in the slab the whole chunks passed may be hashed to: the last one once the whole slab
+  /// passed, else the last [`PIECE_BYTES`] boundary of the stream.
+  fn hashable_to(&self, slab_len: usize) -> Result<usize, StoreError> {
+    if self.passed >= slab_len {
+      return Ok(self.forest.lead_len.saturating_add(self.forest.covered_len));
+    }
+    let piece = u64::try_from(PIECE_BYTES).map_err(|_| StoreError::BadRow)?;
+    let passed_to = self.stream_position(self.passed)?;
+    let past_boundary = passed_to
+      .checked_rem(piece)
+      .and_then(|rem| usize::try_from(rem).ok())
+      .ok_or(StoreError::Log(LogError::TooLarge))?;
+    Ok(self.passed.saturating_sub(past_boundary))
+  }
+
+  fn stream_position(&self, slab_position: usize) -> Result<u64, StoreError> {
+    u64::try_from(slab_position)
+      .ok()
+      .and_then(|at| self.forest.stream_offset.checked_add(at))
+      .ok_or(StoreError::Log(LogError::TooLarge))
+  }
+
+  /// Adds the subtree starting at stream offset `start`, folding it with its left sibling while the
+  /// forest ends in one, so the forest stays the fewest subtrees that tile it.
+  fn push(&mut self, mut cv: ChainingValue, mut level: u8, mut start: u64) {
+    while let Some(&(left, left_level)) = self.forest.subtrees.last()
+      && left_level == level
+      && let Some(left_start) = left_sibling_start(start, level)
+    {
+      self.forest.subtrees.pop();
+      cv = merge_subtrees_non_root(&left, &cv, self.mode.merging());
+      level = level.saturating_add(1);
+      start = left_start;
+    }
+    self.forest.subtrees.push((cv, level));
+  }
+
+  fn finish(self) -> IdentityForest {
+    self.forest
+  }
 }
 
 /// Streaming plain-BLAKE3 accumulator driven in L1D-hot [`PIECE_BYTES`] chunks alongside
@@ -589,6 +818,54 @@ impl FusedBlockState {
   }
 }
 
+/// The mode a BLAKE3 tree is hashed in: plain (`P` rows), or keyed by the store's seal (a record's
+/// identity).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TreeMode {
+  #[default]
+  Plain,
+  Keyed(Seal),
+}
+
+impl TreeMode {
+  fn hasher(&self) -> blake3::Hasher {
+    match self {
+      Self::Plain => blake3::Hasher::new(),
+      Self::Keyed(seal) => blake3::Hasher::new_keyed(&seal.0),
+    }
+  }
+
+  fn merging(&self) -> Mode<'_> {
+    match self {
+      Self::Plain => Mode::Hash,
+      Self::Keyed(seal) => Mode::KeyedHash(&seal.0),
+    }
+  }
+}
+
+/// The most aligned subtrees the fewest that tile `len` bytes of whole chunks can be, whatever the
+/// chunk they start at.
+///
+/// Derived: their sizes rise and then fall, no size twice on either slope, so a run of `n` chunks is
+/// tiled by at most `2 * ceil(log2(n + 1))` of them.
+fn most_aligned_subtrees(len: usize) -> usize {
+  let chunks = len.checked_div(blake3::CHUNK_LEN).unwrap_or(0);
+  let widths = usize::BITS.saturating_sub(chunks.leading_zeros());
+  usize::try_from(widths)
+    .unwrap_or(usize::MAX)
+    .saturating_mul(SUBTREE_SLOPES)
+}
+
+/// Where the left sibling of the subtree of `1 << level` chunks at stream offset `start` starts, or
+/// `None` when the subtree is itself a left child.
+fn left_sibling_start(start: u64, level: u8) -> Option<u64> {
+  let width = CHUNK_LEN_U64.checked_shl(u32::from(level))?;
+  let index = start.checked_div(width)?;
+  (index.checked_rem(2) == Some(1))
+    .then(|| start.checked_sub(width))
+    .flatten()
+}
+
 /// Returns the largest power of two `<= value`, or `0` when `value == 0`.
 fn prev_power_of_two_usize(value: usize) -> usize {
   if value == 0 {
@@ -603,57 +880,57 @@ fn prev_power_of_two_usize(value: usize) -> usize {
 /// Zero-panic equivalent of `blake3::hazmat::max_subtree_len`: returns `Ok(None)` at offset 0,
 /// `Ok(Some(max_bytes))` for any non-zero `1024`-byte aligned offset, and `Err` on misalignment
 /// or overflow.
-fn max_subtree_len_checked(input_offset: u64) -> Result<Option<u64>, StoreError> {
+fn max_subtree_len_checked(input_offset: u64) -> Result<Option<u64>, LogError> {
   if input_offset == 0 {
     return Ok(None);
   }
   if input_offset.checked_rem(CHUNK_LEN_U64) != Some(0) {
-    return Err(StoreError::Log(LogError::OutOfOrder(
-      "unaligned BLAKE3 subtree offset",
-    )));
+    return Err(LogError::OutOfOrder("unaligned BLAKE3 subtree offset"));
   }
   let chunk_index = input_offset
     .checked_div(CHUNK_LEN_U64)
-    .ok_or(StoreError::Log(LogError::TooLarge))?;
+    .ok_or(LogError::TooLarge)?;
   let max_chunks = 1u64
     .checked_shl(chunk_index.trailing_zeros())
-    .ok_or(StoreError::Log(LogError::TooLarge))?;
+    .ok_or(LogError::TooLarge)?;
   let max_bytes = max_chunks
     .checked_mul(CHUNK_LEN_U64)
-    .ok_or(StoreError::Log(LogError::TooLarge))?;
+    .ok_or(LogError::TooLarge)?;
   Ok(Some(max_bytes))
 }
 
 /// Returns `log2(len / CHUNK_LEN)` for a power-of-two `CHUNK_LEN`-aligned `len >= CHUNK_LEN`.
-fn subtree_level(len: usize) -> Result<u8, StoreError> {
+fn subtree_level(len: usize) -> Result<u8, LogError> {
   if len < blake3::CHUNK_LEN || !len.is_power_of_two() {
-    return Err(StoreError::Log(LogError::OutOfOrder(
+    return Err(LogError::OutOfOrder(
       "BLAKE3 subtree length must be a power-of-two multiple of 1024 bytes",
-    )));
+    ));
   }
   let chunks = len
     .checked_div(blake3::CHUNK_LEN)
-    .ok_or(StoreError::Log(LogError::TooLarge))?;
-  u8::try_from(chunks.trailing_zeros()).map_err(|_| StoreError::Log(LogError::TooLarge))
+    .ok_or(LogError::TooLarge)?;
+  u8::try_from(chunks.trailing_zeros()).map_err(|_| LogError::TooLarge)
 }
 
 /// Zero-panic wrapper around `blake3::hazmat::HasherExt` enforcing every non-empty and subtree
 /// alignment precondition before invoking `blake3::hazmat`.
-fn hash_aligned_subtree_cv(offset: u64, bytes: &[u8]) -> Result<ChainingValue, StoreError> {
+fn hash_aligned_subtree_cv(
+  mode: &TreeMode,
+  offset: u64,
+  bytes: &[u8],
+) -> Result<ChainingValue, LogError> {
   if bytes.is_empty() {
-    return Err(StoreError::Log(LogError::OutOfOrder(
-      "empty BLAKE3 subtree",
-    )));
+    return Err(LogError::OutOfOrder("empty BLAKE3 subtree"));
   }
-  let len_u64 = u64::try_from(bytes.len()).map_err(|_| StoreError::Log(LogError::TooLarge))?;
+  let len_u64 = u64::try_from(bytes.len()).map_err(|_| LogError::TooLarge)?;
   if let Some(max_len) = max_subtree_len_checked(offset)?
     && len_u64 > max_len
   {
-    return Err(StoreError::Log(LogError::OutOfOrder(
+    return Err(LogError::OutOfOrder(
       "BLAKE3 subtree exceeds offset alignment bound",
-    )));
+    ));
   }
-  let mut hasher = blake3::Hasher::new();
+  let mut hasher = mode.hasher();
   if offset != 0 {
     hasher.set_input_offset(offset);
   }
@@ -671,7 +948,7 @@ fn decompose_tail_chunk(
 ) -> Result<(), StoreError> {
   while !rest.is_empty() {
     if rest.len() < blake3::CHUNK_LEN {
-      *tail_cv = Some(hash_aligned_subtree_cv(*pos, rest)?);
+      *tail_cv = Some(hash_aligned_subtree_cv(&TreeMode::Plain, *pos, rest)?);
       let step_u64 = u64::try_from(rest.len()).map_err(|_| StoreError::Log(LogError::TooLarge))?;
       *pos = pos
         .checked_add(step_u64)
@@ -683,7 +960,7 @@ fn decompose_tail_chunk(
     let (head, next_rest) = rest
       .split_at_checked(take)
       .ok_or(StoreError::Log(LogError::TooLarge))?;
-    let cv = hash_aligned_subtree_cv(*pos, head)?;
+    let cv = hash_aligned_subtree_cv(&TreeMode::Plain, *pos, head)?;
     complete
       .try_reserve(1)
       .map_err(|_| StoreError::Sizing("pre-digested plain CVs past memory"))?;
@@ -699,7 +976,7 @@ fn decompose_tail_chunk(
 
 /// Largest power-of-two `CHUNK_LEN`-aligned byte length `<= available` that fits inside
 /// `max_subtree_len(pos)`.
-fn next_aligned_subtree_take(pos: u64, available: usize) -> Result<usize, StoreError> {
+fn next_aligned_subtree_take(pos: u64, available: usize) -> Result<usize, LogError> {
   let limit = match max_subtree_len_checked(pos)? {
     Some(max_len) => available.min(usize::try_from(max_len).unwrap_or(usize::MAX)),
     None => available,
@@ -707,116 +984,63 @@ fn next_aligned_subtree_take(pos: u64, available: usize) -> Result<usize, StoreE
   Ok(prev_power_of_two_usize(limit))
 }
 
-/// Streaming plain 256-bit BLAKE3 accumulator accepting both arbitrary byte slices
-/// ([`Self::update`]) and pre-digested [`PreDigestedSlab`] chaining values
-/// ([`Self::push_predigested`]), bit-for-bit equivalent to `blake3::Hasher` with zero panics.
+/// A streaming BLAKE3 tree in one [`TreeMode`], taking raw bytes and whole subtrees' chaining values
+/// in stream order, bit-for-bit equivalent to `blake3::Hasher` with zero panics.
 ///
 /// Maintains a stack of complete power-of-two subtree `(cv, level)` entries (`<= 55` entries)
 /// using lazy equal-pair collapsing: equal-level sibling pairs at the top of the stack are merged
 /// strictly *before* any subsequent subtree, byte, or partial tail arrives, so the top-most root
 /// parent merge is never prematurely folded as a non-root node.
-#[derive(Debug, Default)]
-pub(crate) struct PlainBlake3CvStack {
+#[derive(Clone, Debug, Default)]
+struct SubtreeStack {
+  mode: TreeMode,
   stack: Vec<(ChainingValue, u8)>,
   total_bytes: u64,
   partial_chunk: Vec<u8>,
-  whole_root: Option<Identity>,
-  final_tail_cv: Option<ChainingValue>,
 }
 
-impl PlainBlake3CvStack {
-  /// Creates an empty plain BLAKE3 accumulator.
-  pub(crate) fn new() -> Self {
-    Self::default()
+impl SubtreeStack {
+  fn new(mode: TreeMode) -> Self {
+    Self {
+      mode,
+      ..Self::default()
+    }
   }
 
-  /// Validates that `slab` can be pushed onto this accumulator without mutating state.
-  pub(crate) fn validate_predigested(&self, slab: &PreDigestedSlab) -> Result<(), StoreError> {
-    if slab.slab_offset() != self.total_bytes {
-      return Err(StoreError::Log(LogError::OutOfOrder(
-        "pre-digested slab offset does not match section cursor",
-      )));
-    }
-    if self.whole_root.is_some() || self.final_tail_cv.is_some() {
-      return Err(StoreError::Log(LogError::OutOfOrder(
-        "pre-digested slab past finalized tail",
-      )));
-    }
-    let len_u64 =
-      u64::try_from(slab.bytes().len()).map_err(|_| StoreError::Log(LogError::TooLarge))?;
-    let _ = self
+  /// Whether a whole subtree may come next: the stream stands on a chunk boundary.
+  fn at_chunk_boundary(&self) -> bool {
+    self.partial_chunk.is_empty() || self.partial_chunk.len() == blake3::CHUNK_LEN
+  }
+
+  /// Counts `added` more bytes of the stream.
+  fn advance(&mut self, added: usize) -> Result<(), LogError> {
+    let added = u64::try_from(added).map_err(|_| LogError::TooLarge)?;
+    self.total_bytes = self
       .total_bytes
-      .checked_add(len_u64)
-      .ok_or(StoreError::Log(LogError::TooLarge))?;
-    match slab.plain() {
-      PlainDigest::WholeRoot(_) => {
-        if self.total_bytes != 0 || !self.stack.is_empty() || !self.partial_chunk.is_empty() {
-          return Err(StoreError::Log(LogError::OutOfOrder(
-            "whole-section pre-digested slab not at offset 0",
-          )));
-        }
-      }
-      PlainDigest::Subtrees { complete, tail_cv } => {
-        if !self.partial_chunk.is_empty() && self.partial_chunk.len() != blake3::CHUNK_LEN {
-          return Err(StoreError::Log(LogError::OutOfOrder(
-            "pre-digested slab after unaligned partial chunk",
-          )));
-        }
-        if tail_cv.is_some()
-          && complete.is_empty()
-          && self.stack.is_empty()
-          && self.partial_chunk.is_empty()
-        {
-          return Err(StoreError::Log(LogError::OutOfOrder(
-            "non-root tail CV without preceding chunks",
-          )));
-        }
-      }
-    }
+      .checked_add(added)
+      .ok_or(LogError::TooLarge)?;
     Ok(())
   }
 
-  /// Appends a validated [`PreDigestedSlab`]'s plain BLAKE3 contribution in O(log N) parent merges.
-  pub(crate) fn push_predigested(&mut self, slab: &PreDigestedSlab) -> Result<(), StoreError> {
-    self.validate_predigested(slab)?;
-    let len_u64 =
-      u64::try_from(slab.bytes().len()).map_err(|_| StoreError::Log(LogError::TooLarge))?;
-    match slab.plain() {
-      PlainDigest::WholeRoot(root) => {
-        self.whole_root = Some(*root);
-        self.total_bytes = len_u64;
-        Ok(())
-      }
-      PlainDigest::Subtrees { complete, tail_cv } => {
-        if self.partial_chunk.len() == blake3::CHUNK_LEN {
-          self.flush_partial_chunk()?;
-        }
-        for &(cv, level) in complete {
-          self.push_complete_cv(cv, level)?;
-        }
-        if let Some(tail) = *tail_cv {
-          self.collapse_equal_pairs();
-          self.final_tail_cv = Some(tail);
-        }
-        self.total_bytes = self
-          .total_bytes
-          .checked_add(len_u64)
-          .ok_or(StoreError::Log(LogError::TooLarge))?;
-        Ok(())
-      }
+  /// Takes the next `subtrees`, which cover `len` bytes of whole chunks, in O(log N) parent merges.
+  fn push_subtrees(
+    &mut self,
+    subtrees: &[(ChainingValue, u8)],
+    len: usize,
+  ) -> Result<(), LogError> {
+    if self.partial_chunk.len() == blake3::CHUNK_LEN {
+      self.flush_partial_chunk()?;
     }
+    for &(cv, level) in subtrees {
+      self.push_complete_cv(cv, level)?;
+    }
+    self.advance(len)
   }
 
-  /// Feeds arbitrary raw `bytes` (regular [`crate::store::Store::landing_part`] path or mixed
-  /// mode) into the accumulator using multi-chunk SIMD subtrees whenever possible.
-  pub(crate) fn update(&mut self, mut bytes: &[u8]) -> Result<(), StoreError> {
+  /// Takes the next raw `bytes`, hashing whole aligned subtrees in place wherever they allow it.
+  fn update(&mut self, mut bytes: &[u8]) -> Result<(), LogError> {
     if bytes.is_empty() {
       return Ok(());
-    }
-    if self.whole_root.is_some() || self.final_tail_cv.is_some() {
-      return Err(StoreError::Log(LogError::OutOfOrder(
-        "section bytes past a finalized pre-digested slab",
-      )));
     }
     self.fill_partial_chunk(&mut bytes)?;
     self.push_full_subtrees(&mut bytes)?;
@@ -825,18 +1049,14 @@ impl PlainBlake3CvStack {
         self.flush_partial_chunk()?;
       }
       self.partial_chunk.extend_from_slice(bytes);
-      let added = u64::try_from(bytes.len()).map_err(|_| StoreError::Log(LogError::TooLarge))?;
-      self.total_bytes = self
-        .total_bytes
-        .checked_add(added)
-        .ok_or(StoreError::Log(LogError::TooLarge))?;
+      self.advance(bytes.len())?;
     }
     Ok(())
   }
 
   /// Completes any buffered partial chunk from the front of `bytes`, flushing it as a complete
   /// chunk CV whenever bytes still remain after it.
-  fn fill_partial_chunk(&mut self, bytes: &mut &[u8]) -> Result<(), StoreError> {
+  fn fill_partial_chunk(&mut self, bytes: &mut &[u8]) -> Result<(), LogError> {
     if self.partial_chunk.is_empty() {
       return Ok(());
     }
@@ -845,15 +1065,9 @@ impl PlainBlake3CvStack {
     }
     let room = blake3::CHUNK_LEN.saturating_sub(self.partial_chunk.len());
     let take = bytes.len().min(room);
-    let (head, tail) = bytes
-      .split_at_checked(take)
-      .ok_or(StoreError::Log(LogError::TooLarge))?;
+    let (head, tail) = bytes.split_at_checked(take).ok_or(LogError::TooLarge)?;
     self.partial_chunk.extend_from_slice(head);
-    let added = u64::try_from(take).map_err(|_| StoreError::Log(LogError::TooLarge))?;
-    self.total_bytes = self
-      .total_bytes
-      .checked_add(added)
-      .ok_or(StoreError::Log(LogError::TooLarge))?;
+    self.advance(take)?;
     *bytes = tail;
     if self.partial_chunk.len() == blake3::CHUNK_LEN && !bytes.is_empty() {
       self.flush_partial_chunk()?;
@@ -863,49 +1077,43 @@ impl PlainBlake3CvStack {
 
   /// Hashes aligned power-of-two subtrees directly from `bytes` while leaving `1..=CHUNK_LEN`
   /// trailing bytes for `partial_chunk`.
-  fn push_full_subtrees(&mut self, bytes: &mut &[u8]) -> Result<(), StoreError> {
+  fn push_full_subtrees(&mut self, bytes: &mut &[u8]) -> Result<(), LogError> {
     while bytes.len() > blake3::CHUNK_LEN {
       let max_take = bytes.len().saturating_sub(1);
       let take = next_aligned_subtree_take(self.total_bytes, max_take)?;
       let level = subtree_level(take)?;
-      let (head, tail) = bytes
-        .split_at_checked(take)
-        .ok_or(StoreError::Log(LogError::TooLarge))?;
-      let cv = hash_aligned_subtree_cv(self.total_bytes, head)?;
+      let (head, tail) = bytes.split_at_checked(take).ok_or(LogError::TooLarge)?;
+      let cv = hash_aligned_subtree_cv(&self.mode, self.total_bytes, head)?;
       self.push_complete_cv(cv, level)?;
-      let step_u64 = u64::try_from(take).map_err(|_| StoreError::Log(LogError::TooLarge))?;
-      self.total_bytes = self
-        .total_bytes
-        .checked_add(step_u64)
-        .ok_or(StoreError::Log(LogError::TooLarge))?;
+      self.advance(take)?;
       *bytes = tail;
     }
     Ok(())
   }
 
   /// Flushes a full `CHUNK_LEN`-byte `partial_chunk` into the CV stack as a level-0 subtree.
-  fn flush_partial_chunk(&mut self) -> Result<(), StoreError> {
+  fn flush_partial_chunk(&mut self) -> Result<(), LogError> {
     let offset = self
       .total_bytes
       .checked_sub(CHUNK_LEN_U64)
-      .ok_or(StoreError::Log(LogError::TooLarge))?;
-    let cv = hash_aligned_subtree_cv(offset, &self.partial_chunk)?;
+      .ok_or(LogError::TooLarge)?;
+    let cv = hash_aligned_subtree_cv(&self.mode, offset, &self.partial_chunk)?;
     self.partial_chunk.clear();
     self.push_complete_cv(cv, 0)
   }
 
   /// Collapses any equal-level sibling pairs at the top of `self.stack`, then pushes `(cv, level)`.
-  fn push_complete_cv(&mut self, cv: ChainingValue, level: u8) -> Result<(), StoreError> {
+  fn push_complete_cv(&mut self, cv: ChainingValue, level: u8) -> Result<(), LogError> {
     self.collapse_equal_pairs();
     if let Some(&(_, top_level)) = self.stack.last()
       && level > top_level
     {
-      return Err(StoreError::Log(LogError::OutOfOrder(
+      return Err(LogError::OutOfOrder(
         "BLAKE3 subtree level exceeds stack alignment",
-      )));
+      ));
     }
     if self.stack.len() >= MAX_CV_STACK_DEPTH {
-      return Err(StoreError::Log(LogError::TooLarge));
+      return Err(LogError::TooLarge);
     }
     self.stack.push((cv, level));
     Ok(())
@@ -923,57 +1131,217 @@ impl PlainBlake3CvStack {
       let Some((left_cv, level)) = self.stack.pop() else {
         break;
       };
-      let parent = merge_subtrees_non_root(&left_cv, &right_cv, Mode::Hash);
+      let parent = merge_subtrees_non_root(&left_cv, &right_cv, self.mode.merging());
       self.stack.push((parent, level.saturating_add(1)));
     }
   }
 
-  /// Finalizes the accumulated plain 256-bit BLAKE3 digest with exact parity to `blake3::hash`.
-  pub(crate) fn finalize(mut self) -> Result<Identity, StoreError> {
-    if let Some(root) = self.whole_root {
-      return Ok(root);
+  /// Finalizes the tree's root, its last bytes being `tail_cv`'s where a digested tail ended it.
+  fn finalize(mut self, tail_cv: Option<ChainingValue>) -> Result<Identity, LogError> {
+    if self.stack.is_empty() && tail_cv.is_none() {
+      let mut only_chunk = self.mode.hasher();
+      only_chunk.update(&self.partial_chunk);
+      return Ok(*only_chunk.finalize().as_bytes());
     }
-    if self.stack.is_empty() && self.final_tail_cv.is_none() {
-      return Ok(*blake3::hash(&self.partial_chunk).as_bytes());
-    }
-    let mut right = self.take_rightmost_cv()?;
+    let mut right = self.take_rightmost_cv(tail_cv)?;
     while self.stack.len() > 1 {
       let Some((left, _)) = self.stack.pop() else {
         break;
       };
-      right = merge_subtrees_non_root(&left, &right, Mode::Hash);
+      right = merge_subtrees_non_root(&left, &right, self.mode.merging());
     }
-    let (left, _) = self
-      .stack
-      .pop()
-      .ok_or(StoreError::Log(LogError::OutOfOrder(
-        "incomplete BLAKE3 chaining-value stack",
-      )))?;
-    Ok(*merge_subtrees_root(&left, &right, Mode::Hash).as_bytes())
+    let (left, _) = self.stack.pop().ok_or(LogError::OutOfOrder(
+      "incomplete BLAKE3 chaining-value stack",
+    ))?;
+    Ok(*merge_subtrees_root(&left, &right, self.mode.merging()).as_bytes())
   }
 
   /// Pops or computes the rightmost subtree chaining value for [`Self::finalize`].
-  fn take_rightmost_cv(&mut self) -> Result<ChainingValue, StoreError> {
-    if let Some(tail) = self.final_tail_cv.take() {
+  fn take_rightmost_cv(
+    &mut self,
+    tail_cv: Option<ChainingValue>,
+  ) -> Result<ChainingValue, LogError> {
+    if let Some(tail) = tail_cv {
       return Ok(tail);
     }
     if !self.partial_chunk.is_empty() {
       self.collapse_equal_pairs();
-      let partial_u64 =
-        u64::try_from(self.partial_chunk.len()).map_err(|_| StoreError::Log(LogError::TooLarge))?;
+      let partial = u64::try_from(self.partial_chunk.len()).map_err(|_| LogError::TooLarge)?;
       let offset = self
         .total_bytes
-        .checked_sub(partial_u64)
-        .ok_or(StoreError::Log(LogError::TooLarge))?;
-      return hash_aligned_subtree_cv(offset, &self.partial_chunk);
+        .checked_sub(partial)
+        .ok_or(LogError::TooLarge)?;
+      return hash_aligned_subtree_cv(&self.mode, offset, &self.partial_chunk);
     }
     self
       .stack
       .pop()
       .map(|(cv, _)| cv)
-      .ok_or(StoreError::Log(LogError::OutOfOrder(
-        "empty BLAKE3 chaining-value stack",
-      )))
+      .ok_or(LogError::OutOfOrder("empty BLAKE3 chaining-value stack"))
+  }
+}
+
+/// One keyed section's plain BLAKE3 (its `P` row's identity), taking raw bytes ([`Self::update`]) and
+/// pre-digested [`PreDigestedSlab`] chaining values ([`Self::push_predigested`]).
+#[derive(Debug, Default)]
+pub(crate) struct PlainBlake3CvStack {
+  tree: SubtreeStack,
+  whole_root: Option<Identity>,
+  final_tail_cv: Option<ChainingValue>,
+}
+
+impl PlainBlake3CvStack {
+  /// Creates an empty plain BLAKE3 accumulator.
+  pub(crate) fn new() -> Self {
+    Self::default()
+  }
+
+  /// Validates that `plain`, a slab of `len` bytes at `slab_offset`, can be pushed onto this
+  /// accumulator without mutating state.
+  pub(crate) fn validate_predigested(
+    &self,
+    plain: &PlainDigest,
+    (slab_offset, len): (u64, usize),
+  ) -> Result<(), StoreError> {
+    if slab_offset != self.tree.total_bytes {
+      return Err(StoreError::Log(LogError::OutOfOrder(
+        "pre-digested slab offset does not match section cursor",
+      )));
+    }
+    if self.whole_root.is_some() || self.final_tail_cv.is_some() {
+      return Err(StoreError::Log(LogError::OutOfOrder(
+        "pre-digested slab past finalized tail",
+      )));
+    }
+    let len_u64 = u64::try_from(len).map_err(|_| StoreError::Log(LogError::TooLarge))?;
+    let _ = slab_offset
+      .checked_add(len_u64)
+      .ok_or(StoreError::Log(LogError::TooLarge))?;
+    match plain {
+      PlainDigest::WholeRoot(_) if slab_offset != 0 => Err(StoreError::Log(LogError::OutOfOrder(
+        "whole-section pre-digested slab not at offset 0",
+      ))),
+      PlainDigest::Subtrees { .. } if !self.tree.at_chunk_boundary() => Err(StoreError::Log(
+        LogError::OutOfOrder("pre-digested slab after unaligned partial chunk"),
+      )),
+      PlainDigest::Subtrees { complete, tail_cv }
+        if slab_offset == 0 && complete.is_empty() && tail_cv.is_some() =>
+      {
+        Err(StoreError::Log(LogError::OutOfOrder(
+          "non-root tail CV without preceding chunks",
+        )))
+      }
+      PlainDigest::WholeRoot(_) | PlainDigest::Subtrees { .. } => Ok(()),
+    }
+  }
+
+  /// Appends a validated slab's plain BLAKE3 contribution in O(log N) parent merges.
+  pub(crate) fn push_predigested(
+    &mut self,
+    plain: &PlainDigest,
+    (slab_offset, len): (u64, usize),
+  ) -> Result<(), StoreError> {
+    self.validate_predigested(plain, (slab_offset, len))?;
+    match plain {
+      PlainDigest::WholeRoot(root) => {
+        self.whole_root = Some(*root);
+        self.tree.advance(len)?;
+      }
+      PlainDigest::Subtrees { complete, tail_cv } => {
+        self.tree.push_subtrees(complete, len)?;
+        if tail_cv.is_some() {
+          self.tree.collapse_equal_pairs();
+          self.final_tail_cv = *tail_cv;
+        }
+      }
+    }
+    Ok(())
+  }
+
+  /// Feeds arbitrary raw `bytes` (regular [`crate::store::Store::landing_part`] path or mixed
+  /// mode) into the accumulator using multi-chunk SIMD subtrees whenever possible.
+  pub(crate) fn update(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
+    if !bytes.is_empty() && (self.whole_root.is_some() || self.final_tail_cv.is_some()) {
+      return Err(StoreError::Log(LogError::OutOfOrder(
+        "section bytes past a finalized pre-digested slab",
+      )));
+    }
+    Ok(self.tree.update(bytes)?)
+  }
+
+  /// Finalizes the accumulated plain 256-bit BLAKE3 digest with exact parity to `blake3::hash`.
+  pub(crate) fn finalize(self) -> Result<Identity, StoreError> {
+    match self.whole_root {
+      Some(root) => Ok(root),
+      None => Ok(self.tree.finalize(self.final_tail_cv)?),
+    }
+  }
+}
+
+/// An open record's keyed BLAKE3 identity (by the store's seal), taking the record's own bytes
+/// ([`Self::update`]) and the whole chunks a slab's [`IdentityForest`] covers
+/// ([`Self::push_forest`]), bit-for-bit what `blake3::Hasher::new_keyed` makes of the same stream.
+#[derive(Clone, Debug)]
+pub(crate) struct KeyedBlake3CvStack {
+  tree: SubtreeStack,
+}
+
+impl KeyedBlake3CvStack {
+  /// An empty identity stream keyed by `seal`.
+  pub(crate) fn new(seal: Seal) -> Self {
+    Self {
+      tree: SubtreeStack::new(TreeMode::Keyed(seal)),
+    }
+  }
+
+  /// The bytes taken so far, which is where the next byte lies in the stream.
+  pub(crate) fn position(&self) -> u64 {
+    self.tree.total_bytes
+  }
+
+  /// Takes the stream's next raw `bytes`.
+  pub(crate) fn update(&mut self, bytes: &[u8]) -> Result<(), LogError> {
+    self.tree.update(bytes)
+  }
+
+  /// Validates, changing nothing, that `forest` was made of `bytes` for the place the stream stands
+  /// at.
+  pub(crate) fn validate_forest(
+    &self,
+    bytes: &[u8],
+    forest: &IdentityForest,
+  ) -> Result<(), LogError> {
+    if forest.stream_offset != self.position() || forest.edges(bytes).is_none() {
+      return Err(LogError::OutOfOrder(
+        "a pre-digested slab's identity chunks past the record's place",
+      ));
+    }
+    Ok(())
+  }
+
+  /// Takes the stream's next `bytes` by the whole chunks `forest` covers of them: hashes only the
+  /// bytes before and after those, and folds their subtrees in O(log N) parent merges.
+  pub(crate) fn push_forest(
+    &mut self,
+    bytes: &[u8],
+    forest: &IdentityForest,
+  ) -> Result<(), LogError> {
+    self.validate_forest(bytes, forest)?;
+    let (lead, tail) = forest.edges(bytes).ok_or(LogError::TooLarge)?;
+    self.tree.update(lead)?;
+    if !forest.subtrees.is_empty() {
+      self
+        .tree
+        .push_subtrees(&forest.subtrees, forest.covered_len)?;
+    }
+    self.tree.update(tail)?;
+    IDENTITY_PREDIGESTED_CHUNKS.fetch_add(forest.chunks(), Ordering::Relaxed);
+    Ok(())
+  }
+
+  /// The identity of the stream so far.
+  pub(crate) fn finalize(&self) -> Result<Identity, LogError> {
+    self.tree.clone().finalize(None)
   }
 }
 
@@ -997,6 +1365,31 @@ mod tests {
         u8::try_from(mixed & 0xFF).unwrap_or(0)
       })
       .collect()
+  }
+
+  /// A context for a section of `len` bytes at log offset `offset`, whose body starts where a
+  /// record's first section's does in its identity stream: past its offset, header and label.
+  fn context(
+    offset: u64,
+    len: u64,
+    kind: SectionKind,
+    seal: [u8; SEAL_BYTES],
+    token: u64,
+  ) -> Result<PreDigestContext, StoreError> {
+    let place = SectionPlace {
+      offset,
+      identity_offset: 105,
+      len,
+    };
+    PreDigestContext::new(place, kind, seal, token)
+  }
+
+  /// Pushes `slab`'s plain digest, as its open section does.
+  fn push(stack: &mut PlainBlake3CvStack, slab: &PreDigestedSlab) -> Result<(), StoreError> {
+    let SectionDigests::Keyed { plain, .. } = slab.digests() else {
+      panic!("a keyed section's slab carries its digests");
+    };
+    stack.push_predigested(plain, (slab.slab_offset(), slab.len()))
   }
 
   fn assert_raw_stack_matches(data: &[u8], expected: &Identity) {
@@ -1027,7 +1420,7 @@ mod tests {
       if step > slab_cap {
         continue;
       }
-      let ctx = PreDigestContext::new(
+      let ctx = context(
         160,
         u64::try_from(data.len()).unwrap(),
         SectionKind::Payload,
@@ -1044,7 +1437,7 @@ mod tests {
           .digest_slab(u64::try_from(offset).unwrap(), slice.to_vec())
           .unwrap();
         assert_eq!(slab.crc32c(), mantle_crc::crc32c(slice));
-        stack.push_predigested(&slab).unwrap();
+        push(&mut stack, &slab).unwrap();
         offset += take;
       }
       assert_eq!(
@@ -1111,39 +1504,169 @@ mod tests {
     let seal = [0x33u8; SEAL_BYTES];
     // Case 1: offset 1024 + 2000-byte final tail (`len > max_subtree_len(1024) = 1024`).
     let data = pattern_bytes(3024, 0x22);
-    let ctx = PreDigestContext::new(256, 3024, SectionKind::Payload, seal, 1).unwrap();
+    let ctx = context(256, 3024, SectionKind::Payload, seal, 1).unwrap();
     let mut stack = PlainBlake3CvStack::new();
     let slab0 = ctx.digest_slab(0, data[..1024].to_vec()).unwrap();
     let slab1 = ctx.digest_slab(1024, data[1024..].to_vec()).unwrap();
-    stack.push_predigested(&slab0).unwrap();
-    stack.push_predigested(&slab1).unwrap();
+    push(&mut stack, &slab0).unwrap();
+    push(&mut stack, &slab1).unwrap();
     assert_eq!(stack.finalize().unwrap(), *blake3::hash(&data).as_bytes());
 
     // Case 2: raw 500 + raw 524 (= 1024) -> predigested(1024, 1024) -> predigested(2048, 2048) -> raw 777.
     let mixed = pattern_bytes(4873, 0x44);
-    let ctx2 = PreDigestContext::new(512, 4873, SectionKind::Record, seal, 2).unwrap();
+    let ctx2 = context(512, 4873, SectionKind::Record, seal, 2).unwrap();
     let mut stack2 = PlainBlake3CvStack::new();
     stack2.update(&mixed[..500]).unwrap();
     stack2.update(&mixed[500..1024]).unwrap();
     let s1 = ctx2.digest_slab(1024, mixed[1024..2048].to_vec()).unwrap();
     let s2 = ctx2.digest_slab(2048, mixed[2048..4096].to_vec()).unwrap();
-    stack2.push_predigested(&s1).unwrap();
-    stack2.push_predigested(&s2).unwrap();
+    push(&mut stack2, &s1).unwrap();
+    push(&mut stack2, &s2).unwrap();
     stack2.update(&mixed[4096..]).unwrap();
     assert_eq!(stack2.finalize().unwrap(), *blake3::hash(&mixed).as_bytes());
 
     // Case 3: predigested(0, 2048) -> raw 1 B (exercises lazy equal-pair collapse before tail).
     let edge = pattern_bytes(2049, 0x55);
-    let ctx3 = PreDigestContext::new(512, 2049, SectionKind::Payload, seal, 3).unwrap();
+    let ctx3 = context(512, 2049, SectionKind::Payload, seal, 3).unwrap();
     let mut stack3 = PlainBlake3CvStack::new();
-    stack3
-      .push_predigested(&ctx3.digest_slab(0, edge[..1024].to_vec()).unwrap())
-      .unwrap();
-    stack3
-      .push_predigested(&ctx3.digest_slab(1024, edge[1024..2048].to_vec()).unwrap())
-      .unwrap();
+    let first = ctx3.digest_slab(0, edge[..1024].to_vec()).unwrap();
+    let second = ctx3.digest_slab(1024, edge[1024..2048].to_vec()).unwrap();
+    push(&mut stack3, &first).unwrap();
+    push(&mut stack3, &second).unwrap();
     stack3.update(&edge[2048..]).unwrap();
     assert_eq!(stack3.finalize().unwrap(), *blake3::hash(&edge).as_bytes());
+  }
+
+  /// What `blake3` itself makes of `parts` as one keyed stream: the oracle for a record's identity.
+  fn keyed_oracle(seal: [u8; SEAL_BYTES], parts: &[&[u8]]) -> Identity {
+    let mut hasher = blake3::Hasher::new_keyed(&seal);
+    for part in parts {
+      hasher.update(part);
+    }
+    *hasher.finalize().as_bytes()
+  }
+
+  /// Streams `prefix`, then `body` as an interior slab of `interior` bytes (none where 0) and a
+  /// final slab, then `suffix`, checking the identity against [`keyed_oracle`] as the section ends
+  /// and as the record goes on. Returns the most subtrees a slab's forest held.
+  fn assert_forest_matches_oracle(
+    seal: [u8; SEAL_BYTES],
+    (prefix, body, suffix): (&[u8], &[u8], &[u8]),
+    interior: usize,
+  ) -> usize {
+    let place = SectionPlace {
+      offset: 4096,
+      identity_offset: u64::try_from(prefix.len()).unwrap(),
+      len: u64::try_from(body.len()).unwrap(),
+    };
+    let ctx = PreDigestContext::new(place, SectionKind::Names, seal, 1).unwrap();
+    let mut identity = KeyedBlake3CvStack::new(Seal(seal));
+    identity.update(prefix).unwrap();
+    let (first, last) = body.split_at(interior);
+    let mut most = 0;
+    for (at, part) in [(0, first), (interior, last)] {
+      if part.is_empty() {
+        continue;
+      }
+      let slab = ctx
+        .digest_slab(u64::try_from(at).unwrap(), part.to_vec())
+        .unwrap();
+      most = most.max(slab.identity().subtrees.len());
+      identity.push_forest(slab.bytes(), slab.identity()).unwrap();
+    }
+    let at = (prefix.len(), body.len(), interior);
+    assert_eq!(
+      identity.finalize().unwrap(),
+      keyed_oracle(seal, &[prefix, body]),
+      "the identity at the section's end, at {at:?}"
+    );
+    identity.update(suffix).unwrap();
+    assert_eq!(
+      identity.finalize().unwrap(),
+      keyed_oracle(seal, &[prefix, body, suffix]),
+      "the identity past the section, at {at:?}"
+    );
+    most
+  }
+
+  /// W13.2-C2: Do: stream a section as pre-digested slabs starting at every byte offset `0..=2048` of
+  /// a record's identity stream, with final slabs from 1 byte to several chunks and an interior slab
+  /// before them, and near-cap final slabs whose whole chunks need the most subtrees. Expect: the
+  /// identity is bit-exact with `blake3::Hasher::new_keyed` over the same bytes at the section's end
+  /// and past it, a forest of 20 subtrees or more folds whole, and the non-vacuity counter moves.
+  #[test]
+  fn keyed_blake3_cv_stack_bit_exact_every_alignment_and_final_slab_lengths() {
+    let seal = [0xC2u8; SEAL_BYTES];
+    let slab_cap = predigest_slab_cap().get();
+    let bytes = pattern_bytes(slab_cap * 2, 0x6B);
+    let suffix = &bytes[7..7 + 41];
+    let counted = || IDENTITY_PREDIGESTED_CHUNKS.load(Ordering::Relaxed);
+    let before = counted();
+    for offset in 0..=2048usize {
+      let prefix = &bytes[..offset];
+      for (interior, last) in [
+        (0, 1),
+        (0, 1023),
+        (0, 1024),
+        (0, 2047),
+        (0, 5 * 1024 + 3),
+        (1024, 1025),
+        (4096, 3 * 1024 - 1),
+      ] {
+        let body = &bytes[offset..offset + interior + last];
+        assert_forest_matches_oracle(seal, (prefix, body, suffix), interior);
+      }
+    }
+    assert!(counted() > before, "no identity chunk came from a forest");
+
+    let mut most = 0;
+    for offset in [0usize, 105, 1023, 1024, 1025, 2048] {
+      for last in [
+        PIECE_BYTES - 1,
+        PIECE_BYTES + 1,
+        slab_cap - 2048,
+        slab_cap - 1,
+        slab_cap,
+      ] {
+        let streams = (&bytes[..offset], &bytes[offset..offset + last], suffix);
+        most = most.max(assert_forest_matches_oracle(seal, streams, 0));
+      }
+      let body = &bytes[offset..offset + slab_cap + PIECE_BYTES + 777];
+      assert_forest_matches_oracle(seal, (&bytes[..offset], body, suffix), slab_cap);
+    }
+    let widest = 2 * (slab_cap / blake3::CHUNK_LEN).ilog2();
+    assert!(
+      most + 2 >= usize::try_from(widest).unwrap(),
+      "the near-cap slabs must need about the most subtrees a slab can ({most} of {widest})"
+    );
+  }
+
+  /// W13.2-C2: Do: push a slab's identity chunks where the stream does not stand, or with bytes
+  /// shorter than it was made of. Expect: typed `OutOfOrder` refusals, the identity unchanged.
+  #[test]
+  fn identity_forest_at_another_place_is_refused_unchanged() {
+    let seal = [0x2Du8; SEAL_BYTES];
+    let body = pattern_bytes(4096, 0x19);
+    let slab = context(160, 4096, SectionKind::Names, seal, 1)
+      .unwrap()
+      .digest_slab(0, body.clone())
+      .unwrap();
+    let mut identity = KeyedBlake3CvStack::new(Seal(seal));
+    identity.update(&[7u8; 104]).unwrap();
+    assert!(matches!(
+      identity.push_forest(&body, slab.identity()),
+      Err(LogError::OutOfOrder(_))
+    ));
+    identity.update(&[7u8; 1]).unwrap();
+    assert!(matches!(
+      identity.push_forest(&body[..2048], slab.identity()),
+      Err(LogError::OutOfOrder(_))
+    ));
+    identity.push_forest(&body, slab.identity()).unwrap();
+    assert_eq!(
+      identity.finalize().unwrap(),
+      keyed_oracle(seal, &[&[7u8; 105], &body])
+    );
   }
 
   /// Do: format [`PreDigestContext`] and [`PreDigestedSlab`] with `{:?}` and `{:#?}`. Expect:
@@ -1155,7 +1678,7 @@ mod tests {
       0xD4, 0xE5, 0xF6, 0x77, 0x88, 0x9A, 0xAB, 0xBC, 0xCD, 0xDE, 0xEF, 0xF0, 0x19, 0x28, 0x37,
       0x46, 0x55,
     ];
-    let ctx = PreDigestContext::new(4096, 2048, SectionKind::Payload, seal, 9).unwrap();
+    let ctx = context(4096, 2048, SectionKind::Payload, seal, 9).unwrap();
     let slab = ctx.digest_slab(0, vec![0x11; 2048]).unwrap();
     for rendered in [
       format!("{ctx:?}"),
@@ -1181,9 +1704,9 @@ mod tests {
     ctx: PreDigestContext,
     slab_cap: usize,
   ) {
-    for kind in [SectionKind::Texts, SectionKind::Work, SectionKind::Names] {
+    for kind in [SectionKind::Texts, SectionKind::Work] {
       assert!(matches!(
-        PreDigestContext::new(128, 4096, kind, seal, 1),
+        context(128, 4096, kind, seal, 1),
         Err(StoreError::Log(LogError::OutOfOrder(_)))
       ));
     }
@@ -1228,25 +1751,25 @@ mod tests {
     let mut stack = PlainBlake3CvStack::new();
     let slab_at_1024 = ctx.digest_slab(1024, vec![0u8; 1024]).unwrap();
     assert!(matches!(
-      stack.push_predigested(&slab_at_1024),
+      push(&mut stack, &slab_at_1024),
       Err(StoreError::Log(LogError::OutOfOrder(_)))
     ));
     stack.update(&[1u8; 500]).unwrap();
     assert!(matches!(
-      stack.push_predigested(&slab_at_1024),
+      push(&mut stack, &slab_at_1024),
       Err(StoreError::Log(LogError::OutOfOrder(_)))
     ));
-    let small_ctx = PreDigestContext::new(128, 1000, SectionKind::Payload, seal, 2).unwrap();
+    let small_ctx = context(128, 1000, SectionKind::Payload, seal, 2).unwrap();
     let whole = small_ctx.digest_slab(0, vec![9u8; 1000]).unwrap();
     let mut done_stack = PlainBlake3CvStack::new();
-    done_stack.push_predigested(&whole).unwrap();
+    push(&mut done_stack, &whole).unwrap();
     assert!(matches!(
       done_stack.update(b"extra"),
       Err(StoreError::Log(LogError::OutOfOrder(_)))
     ));
   }
 
-  /// Do: submit hostile inputs (non-keyed/`Texts` kind, empty slab, past-cap slab, misaligned
+  /// Do: submit hostile inputs (`Texts`/`Work` kind, empty slab, past-cap slab, misaligned
   /// offset, non-power-of-two interior slab, unaligned power-of-two interior slab, `u64` overflow,
   /// past-length, out-of-order offset, post-finalized bytes). Expect: typed [`StoreError`]
   /// refusals with zero panics.
@@ -1255,7 +1778,7 @@ mod tests {
     let seal = [0x77u8; SEAL_BYTES];
     let slab_cap = predigest_slab_cap().get();
     let total = u64::try_from(slab_cap * 4).unwrap();
-    let ctx = PreDigestContext::new(128, total, SectionKind::Payload, seal, 1).unwrap();
+    let ctx = context(128, total, SectionKind::Payload, seal, 1).unwrap();
     assert_hostile_kinds_and_sizes(seal, ctx, slab_cap);
     assert_hostile_offsets_and_bounds(ctx, total);
     assert_hostile_interior_lens(ctx);
@@ -1271,7 +1794,7 @@ mod tests {
     let seal = [0x61u8; SEAL_BYTES];
     let slab_len = (PIECE_BYTES * 8).min(predigest_slab_cap().get());
     let data = pattern_bytes(slab_len, 0x3A);
-    let ctx = PreDigestContext::new(
+    let ctx = context(
       512,
       u64::try_from(slab_len * 2).unwrap(),
       SectionKind::Payload,
@@ -1308,9 +1831,9 @@ mod tests {
       .digest_slab_cancellable(0, data, || false)
       .unwrap()
       .unwrap();
-    assert_eq!(actual.plain(), expected.plain());
-    assert_eq!(actual.blocks(), expected.blocks());
+    assert_eq!(actual.digests(), expected.digests());
+    assert_eq!(actual.identity(), expected.identity());
     assert_eq!(actual.crc32c(), expected.crc32c());
-    assert_eq!(actual.section_token(), 42);
+    assert_eq!(actual.context().section_token(), 42);
   }
 }

@@ -81,6 +81,8 @@ use std::fmt;
 use hyper_block::DiskError;
 use hyper_block::block::BlockFile;
 
+use crate::digest::{IdentityForest, KeyedBlake3CvStack};
+
 /// Format: the record header's magic.
 const MAGIC: [u8; 4] = *b"SLCS";
 /// Format: the trailer's commit magic.
@@ -727,7 +729,7 @@ struct OpenRecord {
   chain: RecordChain,
   start: u64,
   at: u64,
-  identity: blake3::Hasher,
+  identity: KeyedBlake3CvStack,
   written: u16,
   closed_sections: Vec<Section>,
   section: Option<OpenSection>,
@@ -971,7 +973,8 @@ impl<F: BlockFile> ChangesetLog<F> {
     let mut bytes = [0u8; HEADER_BYTES];
     encode_header(&header, chain, start, &self.seal.0, &mut bytes);
     self.file.write_all_at(&bytes, start)?;
-    let identity = new_record_hasher(&self.seal.0, start, &bytes);
+    let mut identity = KeyedBlake3CvStack::new(self.seal);
+    identity.update(&identity_opening(start, &bytes))?;
     self.open = Some(OpenRecord {
       header,
       chain,
@@ -1018,6 +1021,14 @@ impl<F: BlockFile> ChangesetLog<F> {
     offset_after(section.head, SECTION_HEAD_BYTES).ok()
   }
 
+  /// Where the currently open section's body starts in its record's identity stream (the bytes
+  /// [`Located::identity`] hashes, in order), if a section is open: what an off-owner helper needs
+  /// to hash the section's whole chunks at their own places ([`crate::digest::IdentityForest`]).
+  pub(crate) fn open_identity_offset(&self) -> Option<u64> {
+    let record = self.open.as_ref()?;
+    record.identity.position().checked_sub(record.section?.done)
+  }
+
   /// Validates that a new section of `len` bytes can be opened on the active open record without
   /// mutating disk: a record is open, any active section has received all declared bytes, fewer
   /// than `header.sections` sections have been opened, and the section head, body, and trailing
@@ -1059,9 +1070,9 @@ impl<F: BlockFile> ChangesetLog<F> {
       .open
       .as_mut()
       .ok_or(LogError::OutOfOrder("a section with no record open"))?;
+    record.identity.update(&section_label(kind, len))?;
     record.at = next_at;
     record.written = record.written.saturating_add(1);
-    record.identity.update(&section_label(kind, len));
     record.section = Some(OpenSection {
       head,
       kind,
@@ -1080,22 +1091,25 @@ impl<F: BlockFile> ChangesetLog<F> {
     self.write_open_piece(bytes, None)
   }
 
-  /// Writes the next `bytes` of an open non-`Texts` section whose raw body CRC-32C (`body_crc`)
-  /// was precomputed inside [`crate::digest::PreDigestedSlab`], combining it via
-  /// `mantle_crc::crc32c_combine` while keeping `record.identity` exact for `FORMAT = 4`.
-  pub(crate) fn open_piece_with_crc(
+  /// Writes the next `bytes` of an open non-`Texts` section whose CRC-32C (`body_crc`) and whole
+  /// identity chunks (`identity_forest`) were computed off the owner
+  /// ([`crate::digest::PreDigestedSlab`]): the CRC is combined (`mantle_crc::crc32c_combine`), the
+  /// chunks' subtrees are folded, and fewer than two chunks of `bytes` are hashed here, with the
+  /// record exactly what [`Self::open_piece`] makes of the same bytes.
+  pub(crate) fn open_piece_predigested(
     &mut self,
     bytes: &[u8],
     body_crc: u32,
+    identity_forest: &IdentityForest,
   ) -> Result<(), LogError> {
-    self.write_open_piece(bytes, Some(body_crc))
+    self.write_open_piece(bytes, Some((body_crc, identity_forest)))
   }
 
-  /// Shared implementation of [`Self::open_piece`] and [`Self::open_piece_with_crc`].
+  /// Shared implementation of [`Self::open_piece`] and [`Self::open_piece_predigested`].
   fn write_open_piece(
     &mut self,
     bytes: &[u8],
-    precomputed_crc: Option<u32>,
+    predigested: Option<(u32, &IdentityForest)>,
   ) -> Result<(), LogError> {
     let record = self
       .open
@@ -1104,10 +1118,13 @@ impl<F: BlockFile> ChangesetLog<F> {
     let Some(mut section) = record.section else {
       return Err(LogError::OutOfOrder("bytes with no section begun"));
     };
-    if precomputed_crc.is_some() && section.kind == SectionKind::Texts {
-      return Err(LogError::OutOfOrder(
-        "pre-digested piece on a Texts section",
-      ));
+    if let Some((_, forest)) = predigested {
+      if section.kind == SectionKind::Texts {
+        return Err(LogError::OutOfOrder(
+          "pre-digested piece on a Texts section",
+        ));
+      }
+      record.identity.validate_forest(bytes, forest)?;
     }
     let count = u64::try_from(bytes.len()).map_err(|_| LogError::TooLarge)?;
     let done = section.done.checked_add(count).ok_or(LogError::TooLarge)?;
@@ -1121,12 +1138,17 @@ impl<F: BlockFile> ChangesetLog<F> {
     {
       buffer.extend_from_slice(bytes);
     }
-    record.at = next_at;
-    record.identity.update(bytes);
-    section.crc = match precomputed_crc {
-      Some(body_crc) => mantle_crc::crc32c_combine(section.crc, body_crc, count),
-      None => mantle_crc::crc32c_extend(section.crc, bytes),
+    section.crc = match predigested {
+      Some((body_crc, forest)) => {
+        record.identity.push_forest(bytes, forest)?;
+        mantle_crc::crc32c_combine(section.crc, body_crc, count)
+      }
+      None => {
+        record.identity.update(bytes)?;
+        mantle_crc::crc32c_extend(section.crc, bytes)
+      }
     };
+    record.at = next_at;
     section.done = done;
     record.section = Some(section);
     Ok(())
@@ -1349,7 +1371,7 @@ impl<F: BlockFile> ChangesetLog<F> {
     let located = Located {
       offset: record.start,
       header,
-      identity: *record.identity.finalize().as_bytes(),
+      identity: record.identity.finalize()?,
       len: past.checked_sub(record.start).ok_or(LogError::TooLarge)?,
       flush_ns: 0,
       durable_end_at_write: record.chain.durable_end_at_write,
@@ -5452,6 +5474,15 @@ fn keyed_offset_crc(seal: &[u8; SEAL_BYTES], offset: u64, covered: &[u8]) -> u32
   mantle_crc::crc32c_extend(crc, covered)
 }
 
+/// Format: the bytes a record's identity begins with, before its first section's label: the file
+/// offset it is bound to, then its header.
+fn identity_opening(offset: u64, head_bytes: &[u8; HEADER_BYTES]) -> [u8; U64 + HEADER_BYTES] {
+  let mut opening = [0u8; U64 + HEADER_BYTES];
+  put_u64(&mut opening, 0, offset);
+  put_bytes(&mut opening, U64, head_bytes);
+  opening
+}
+
 /// Initializes a record's keyed BLAKE3 identity hasher bound to `(seal, offset)` and `head_bytes`.
 fn new_record_hasher(
   seal: &[u8; SEAL_BYTES],
@@ -5459,8 +5490,7 @@ fn new_record_hasher(
   head_bytes: &[u8; HEADER_BYTES],
 ) -> blake3::Hasher {
   let mut identity = blake3::Hasher::new_keyed(seal);
-  identity.update(&offset.to_le_bytes());
-  identity.update(head_bytes);
+  identity.update(&identity_opening(offset, head_bytes));
   identity
 }
 

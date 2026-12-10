@@ -64,8 +64,8 @@ use mantle_engine::trunk::TrunkConfig;
 use slates_land::store_root::{StoreRoot, StoreRootRefusal};
 
 use crate::digest::{
-  PaddedAtomicU64, PlainBlake3CvStack, PreDigestContext, PreDigestedSlab, PrecomputedBlocks,
-  is_predigestable, record_predigested_slab_bytes,
+  PaddedAtomicU64, PlainBlake3CvStack, PlainDigest, PreDigestContext, PreDigestedSlab,
+  PrecomputedBlocks, SectionDigests, SectionPlace, is_predigestable, record_predigested_slab_bytes,
 };
 use crate::log::{
   AnchorFacts, Appending, BoundaryHint, ChangesetLog, HEADER_BYTES, Header, Located, LogAnchor,
@@ -1138,21 +1138,31 @@ impl SectionPlainHasher {
     }
   }
 
-  fn validate_predigested(&self, slab: &PreDigestedSlab) -> Result<(), StoreError> {
+  /// Validates that a slab's `plain` digest, of `place = (slab offset, length)`, comes next.
+  fn validate_predigested(
+    &self,
+    plain: &PlainDigest,
+    place: (u64, usize),
+  ) -> Result<(), StoreError> {
     match self {
       Self::Native(_) => Err(StoreError::Log(LogError::OutOfOrder(
         "pre-digested slab on section opened without section_predigest",
       ))),
-      Self::PreDigest(stack) => stack.validate_predigested(slab),
+      Self::PreDigest(stack) => stack.validate_predigested(plain, place),
     }
   }
 
-  fn push_predigested(&mut self, slab: &PreDigestedSlab) -> Result<(), StoreError> {
+  /// Takes a slab's `plain` digest, of `place = (slab offset, length)`.
+  fn push_predigested(
+    &mut self,
+    plain: &PlainDigest,
+    place: (u64, usize),
+  ) -> Result<(), StoreError> {
     match self {
       Self::Native(_) => Err(StoreError::Log(LogError::OutOfOrder(
         "pre-digested slab on section opened without section_predigest",
       ))),
-      Self::PreDigest(stack) => stack.push_predigested(slab),
+      Self::PreDigest(stack) => stack.push_predigested(plain, place),
     }
   }
 
@@ -1177,11 +1187,66 @@ struct OpenKeyedSection {
   blocks: Option<BlockDigestAccumulator>,
 }
 
-/// The keyed sections of the open landing, hashed incrementally as their pieces are written:
-/// the one under way and every completed section's identity and multi-piece block digests in order.
-/// The log's open record buffers `Texts` sections for the pre-commit decode.
+/// An unkeyed section ([`SectionKind::Names`]) being streamed as pre-digested slabs: the context its
+/// slabs must carry, and how many of its bytes are written. Nothing is kept of the bytes themselves,
+/// since the section writes no `P` or `B` row.
+#[derive(Debug)]
+struct OpenUnkeyedSection {
+  context: PreDigestContext,
+  done: u64,
+}
+
+impl OpenUnkeyedSection {
+  fn validate(&self, slab: &PreDigestedSlab) -> Result<(), StoreError> {
+    if *slab.context() != self.context {
+      return Err(StoreError::Log(LogError::OutOfOrder(
+        "pre-digested slab context does not match open section",
+      )));
+    }
+    if slab.slab_offset() != self.done {
+      return Err(StoreError::Log(LogError::OutOfOrder(
+        "pre-digested slab offset does not match section cursor",
+      )));
+    }
+    Ok(())
+  }
+
+  fn written(&mut self, bytes: usize) {
+    self.done = self
+      .done
+      .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+  }
+}
+
+impl OpenKeyedSection {
+  /// Validates that `context` is the one minted for this section.
+  fn validate_context(&self, context: &PreDigestContext) -> Result<(), StoreError> {
+    if self.predigest_token != Some(context.section_token()) {
+      return Err(StoreError::Log(LogError::OutOfOrder(
+        "pre-digested slab token does not match open section",
+      )));
+    }
+    if context.seal() != self.seal
+      || context.section_offset() != self.offset
+      || context.section_len() != self.len
+      || context.kind() != self.kind
+    {
+      return Err(StoreError::Log(LogError::OutOfOrder(
+        "pre-digested slab context does not match open section",
+      )));
+    }
+    Ok(())
+  }
+}
+
+/// The sections of the open landing, followed as their pieces are written: the keyed one under way,
+/// hashed incrementally, and every completed keyed section's identity and multi-piece block digests
+/// in order, or the unkeyed one under way as slabs. The log's open record buffers `Texts` sections
+/// for the pre-commit decode.
 #[derive(Debug, Default)]
 struct OpenPayloads {
+  /// The unkeyed section being written as pre-digested slabs.
+  unkeyed: Option<OpenUnkeyedSection>,
   /// The keyed section being written.
   active: Option<OpenKeyedSection>,
   /// The completed keyed sections written, in order.
@@ -1200,17 +1265,20 @@ impl OpenPayloads {
     self.begin_section_with(kind, offset, len, seal, None)
   }
 
-  /// Closes any prior keyed section and starts tracking a new pre-digestable section stamped with
-  /// monotonic `token`.
-  fn begin_predigest_section(
-    &mut self,
-    kind: SectionKind,
-    offset: u64,
-    len: u64,
-    seal: [u8; SEAL_BYTES],
-    token: u64,
-  ) -> Result<(), StoreError> {
-    self.begin_section_with(kind, offset, len, seal, Some(token))
+  /// Closes any prior section and starts tracking the pre-digestable section `context` was minted
+  /// for, stamped with its monotonic token.
+  fn begin_predigest_section(&mut self, context: PreDigestContext) -> Result<(), StoreError> {
+    self.begin_section_with(
+      context.kind(),
+      context.section_offset(),
+      context.section_len(),
+      context.seal().0,
+      Some(context.section_token()),
+    )?;
+    if !context.kind().keyed() {
+      self.unkeyed = Some(OpenUnkeyedSection { context, done: 0 });
+    }
+    Ok(())
   }
 
   fn begin_section_with(
@@ -1246,6 +1314,9 @@ impl OpenPayloads {
   /// Feeds `bytes` into the active keyed section's whole-section hasher and multi-piece block
   /// digest accumulator.
   fn push_bytes(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
+    if let Some(unkeyed) = self.unkeyed.as_mut() {
+      unkeyed.written(bytes.len());
+    }
     if let Some(active) = self.active.as_mut() {
       active.hasher.update(bytes)?;
       if let Some(blocks) = active.blocks.as_mut() {
@@ -1255,38 +1326,30 @@ impl OpenPayloads {
     Ok(())
   }
 
-  /// Validates that `slab` belongs to the active predigestable keyed section (including exact
-  /// monotonic `predigest_token` match) and aligns with both its plain BLAKE3 CV stack and its
-  /// block digest accumulator without mutating state.
+  /// Validates that `slab` belongs to the open predigestable section (including exact monotonic
+  /// token match) and stands at its cursor, and that a keyed section's slab aligns with both its
+  /// plain BLAKE3 CV stack and its block digest accumulator, without mutating state.
   fn validate_predigested(&self, slab: &PreDigestedSlab) -> Result<(), StoreError> {
+    if let Some(unkeyed) = &self.unkeyed {
+      return unkeyed.validate(slab);
+    }
     let active = self
       .active
       .as_ref()
       .ok_or(StoreError::Log(LogError::OutOfOrder(
         "pre-digested slab with no active keyed section",
       )))?;
-    if !is_predigestable(active.kind) {
+    active.validate_context(slab.context())?;
+    let SectionDigests::Keyed { plain, blocks } = slab.digests() else {
       return Err(StoreError::Log(LogError::OutOfOrder(
-        "pre-digested slab on non-predigestable section",
+        "unkeyed pre-digested slab on a keyed section",
       )));
-    }
-    if active.predigest_token != Some(slab.section_token()) {
-      return Err(StoreError::Log(LogError::OutOfOrder(
-        "pre-digested slab token does not match open section",
-      )));
-    }
-    if slab.seal() != active.seal
-      || slab.section_offset() != active.offset
-      || slab.section_len() != active.len
-      || slab.kind() != active.kind
-    {
-      return Err(StoreError::Log(LogError::OutOfOrder(
-        "pre-digested slab context does not match open section",
-      )));
-    }
-    active.hasher.validate_predigested(slab)?;
-    match (&active.blocks, slab.blocks()) {
-      (Some(blocks), precomputed) => blocks.validate_precomputed(precomputed),
+    };
+    active
+      .hasher
+      .validate_predigested(plain, (slab.slab_offset(), slab.len()))?;
+    match (&active.blocks, blocks) {
+      (Some(accumulator), precomputed) => accumulator.validate_precomputed(precomputed),
       (None, PrecomputedBlocks::None) => Ok(()),
       (None, _) => Err(StoreError::Log(LogError::OutOfOrder(
         "multi-piece pre-digested slab on single-piece section",
@@ -1294,25 +1357,30 @@ impl OpenPayloads {
     }
   }
 
-  /// Applies a validated [`PreDigestedSlab`] into the active keyed section's plain BLAKE3 CV stack
-  /// and block digest accumulator.
+  /// Applies a validated [`PreDigestedSlab`] to the open section: an unkeyed section's cursor, or a
+  /// keyed one's plain BLAKE3 CV stack and block digest accumulator.
   fn push_predigested(&mut self, slab: &PreDigestedSlab) -> Result<(), StoreError> {
     self.validate_predigested(slab)?;
-    let active = self
-      .active
-      .as_mut()
-      .ok_or(StoreError::Log(LogError::OutOfOrder(
-        "pre-digested slab with no active keyed section",
-      )))?;
-    active.hasher.push_predigested(slab)?;
-    if let Some(blocks) = active.blocks.as_mut() {
-      blocks.push_precomputed(slab.blocks(), slab.bytes())?;
+    if let Some(unkeyed) = self.unkeyed.as_mut() {
+      unkeyed.written(slab.len());
+    }
+    let (Some(active), SectionDigests::Keyed { plain, blocks }) =
+      (self.active.as_mut(), slab.digests())
+    else {
+      return Ok(());
+    };
+    active
+      .hasher
+      .push_predigested(plain, (slab.slab_offset(), slab.len()))?;
+    if let Some(accumulator) = active.blocks.as_mut() {
+      accumulator.push_precomputed(blocks, slab.bytes())?;
     }
     Ok(())
   }
 
-  /// Ends the keyed section under way, if one is, preserving its identity and block digests.
+  /// Ends the section under way, if one is, preserving a keyed one's identity and block digests.
   fn end_section(&mut self) -> Result<(), StoreError> {
+    self.unkeyed = None;
     if let Some(active) = self.active.take() {
       self.finished.push(KnownKeyedSection {
         offset: active.offset,
@@ -1621,10 +1689,10 @@ impl Store {
       .begin_section(kind, offset, len, self.log.seal())
   }
 
-  /// Begins the open landing's next keyed non-`Texts` section (`Payload` or `Record`) and returns
-  /// a sealed [`PreDigestContext`] stamped with a monotonic token authorizing off-owner parallel
-  /// slab pre-digesting (Wave 13.2 `W13.2-C1`). Refuses non-keyed sections and
-  /// [`SectionKind::Texts`] before writing to the log.
+  /// Begins the open landing's next predigestable section (`Payload`, `Record` or `Names`) and
+  /// returns a sealed [`PreDigestContext`] stamped with a monotonic token authorizing off-owner
+  /// parallel slab pre-digesting (Wave 13.2 `W13.2-C1`, `W13.2-C2`). Refuses [`SectionKind::Texts`]
+  /// and [`SectionKind::Work`] before writing to the log.
   pub fn landing_section_predigest(
     &mut self,
     kind: SectionKind,
@@ -1632,7 +1700,7 @@ impl Store {
   ) -> Result<PreDigestContext, StoreError> {
     if !is_predigestable(kind) {
       return Err(StoreError::Log(LogError::OutOfOrder(
-        "pre-digesting requires a Payload or Record section",
+        "pre-digesting requires a Payload, Record or Names section",
       )));
     }
     let token = self
@@ -1640,13 +1708,15 @@ impl Store {
       .checked_add(1)
       .ok_or(StoreError::Log(LogError::TooLarge))?;
     self.log.open_section(kind, len)?;
-    let offset = self.log.open_section_offset().ok_or(StoreError::BadRow)?;
-    let seal = self.log.seal();
+    let place = SectionPlace {
+      offset: self.log.open_section_offset().ok_or(StoreError::BadRow)?,
+      identity_offset: self.log.open_identity_offset().ok_or(StoreError::BadRow)?,
+      len,
+    };
     self.next_predigest_token = token;
-    self
-      .open_payloads
-      .begin_predigest_section(kind, offset, len, seal, token)?;
-    PreDigestContext::new(offset, len, kind, seal, token)
+    let context = PreDigestContext::new(place, kind, self.log.seal(), token)?;
+    self.open_payloads.begin_predigest_section(context)?;
+    Ok(context)
   }
 
   /// Writes the next `bytes` of the open landing's section.
@@ -1655,13 +1725,15 @@ impl Store {
     self.open_payloads.push_bytes(bytes)
   }
 
-  /// Writes a sealed off-owner [`PreDigestedSlab`] into the open landing's active keyed section,
+  /// Writes a sealed off-owner [`PreDigestedSlab`] into the open landing's active section,
   /// validating context, offset, and alignment before touching disk, combining the precomputed
-  /// plain BLAKE3 CV, per-block `B`-row digests, and CRC-32C with exact `FORMAT = 4` parity, and
-  /// returning the emptied slab buffer for reuse.
+  /// record-identity subtrees and CRC-32C and, for a keyed section, its plain BLAKE3 CV and per-block
+  /// `B`-row digests, with exact `FORMAT = 4` parity, and returning the emptied slab buffer for reuse.
   pub fn landing_part_predigested(&mut self, slab: PreDigestedSlab) -> Result<Vec<u8>, StoreError> {
     self.open_payloads.validate_predigested(&slab)?;
-    self.log.open_piece_with_crc(slab.bytes(), slab.crc32c())?;
+    self
+      .log
+      .open_piece_predigested(slab.bytes(), slab.crc32c(), slab.identity())?;
     self.open_payloads.push_predigested(&slab)?;
     let written = u64::try_from(slab.len()).unwrap_or(u64::MAX);
     record_predigested_slab_bytes(written);
@@ -7838,7 +7910,9 @@ mod keyed_spill_tests {
 #[cfg(test)]
 mod w13_2_c1_tests {
   use super::*;
-  use crate::digest::{STORE_PREDIGESTED_SLAB_BYTES, predigest_slab_cap};
+  use crate::digest::{
+    IDENTITY_PREDIGESTED_CHUNKS, STORE_PREDIGESTED_SLAB_BYTES, predigest_slab_cap,
+  };
   use hyper_block::sim::SimFile;
 
   struct PairHarness {
@@ -7990,11 +8064,77 @@ mod w13_2_c1_tests {
       .unwrap()
     }
 
+    /// Streams `bytes` into the open section a piece at a time, as `Store::landing_part` does.
+    fn feed_raw(&mut self, open_payloads: &mut OpenPayloads, bytes: &[u8]) {
+      for piece in bytes.chunks(PIECE_BYTES) {
+        self.log.open_piece(piece).unwrap();
+        open_payloads.push_bytes(piece).unwrap();
+      }
+    }
+
+    /// Commits the open record as one synchronous landing.
+    fn commit(&mut self, open_payloads: &mut OpenPayloads) -> Located {
+      commit_open_landing_in(
+        &mut self.log,
+        &mut self.rows,
+        (open_payloads, &mut self.pending, &mut self.applied_spans),
+        SyncPolicy::Sync,
+        (self.page_size, self.memory_budget, self.memory_budget),
+        &mut self.value,
+        (
+          &mut self.corrupt_rows_skipped,
+          &mut self.index_state,
+          &mut self.buffered_landings_synced,
+        ),
+      )
+      .unwrap()
+    }
+
+    /// Recovers the log from `image` and replays each record it verifies into this harness's rows,
+    /// as a cold open does.
+    fn recover_from(&mut self, image: &[u8]) {
+      let align = hyper_block::buf::Alignment::BYTE;
+      let file = SimFile::new(align, align, 77).unwrap();
+      file.write_all_at(image, 0).unwrap();
+      file.sync_data().unwrap();
+      let preamble_len = u64::try_from(SEAL_PREAMBLE_BYTES).unwrap();
+      let (rows, value) = (&mut self.rows, &mut self.value);
+      let (seal, page_size, memory_budget) = (self.seal, self.page_size, self.memory_budget);
+      let (skipped, index_state) = (&mut self.corrupt_rows_skipped, &mut self.index_state);
+      self.log = ChangesetLog::recover_sealed(file, preamble_len, seal, |file, located| {
+        let bounds = committed_log_bounds(located.end()).unwrap();
+        let mut staged = StagedRows::new(rows, bounds, memory_budget);
+        put_rows_from_log(
+          &mut staged,
+          file,
+          (located.end(), &seal, page_size),
+          located,
+          (value, &mut Vec::new()),
+          None,
+          (skipped, index_state),
+        )
+        .unwrap();
+        staged.commit_to_base().unwrap();
+      })
+      .unwrap();
+    }
+
+    /// The context `Store::landing_section_predigest` mints for the open section.
+    fn mint_context(&mut self, kind: SectionKind, len: u64) -> PreDigestContext {
+      self.next_predigest_token = self.next_predigest_token.checked_add(1).unwrap();
+      let place = SectionPlace {
+        offset: self.log.open_section_offset().unwrap(),
+        identity_offset: self.log.open_identity_offset().unwrap(),
+        len,
+      };
+      PreDigestContext::new(place, kind, self.seal, self.next_predigest_token).unwrap()
+    }
+
     fn push_slab(&mut self, open_payloads: &mut OpenPayloads, slab: &PreDigestedSlab) {
       open_payloads.validate_predigested(slab).unwrap();
       self
         .log
-        .open_piece_with_crc(slab.bytes(), slab.crc32c())
+        .open_piece_predigested(slab.bytes(), slab.crc32c(), slab.identity())
         .unwrap();
       open_payloads.push_predigested(slab).unwrap();
       record_predigested_slab_bytes(u64::try_from(slab.len()).unwrap());
@@ -8087,13 +8227,8 @@ mod w13_2_c1_tests {
 
       let len = u64::try_from(payload.len()).unwrap();
       self.log.open_section(SectionKind::Payload, len).unwrap();
-      let off = self.log.open_section_offset().unwrap();
-      self.next_predigest_token = self.next_predigest_token.checked_add(1).unwrap();
-      let token = self.next_predigest_token;
-      open_payloads
-        .begin_predigest_section(SectionKind::Payload, off, len, self.seal, token)
-        .unwrap();
-      let ctx = PreDigestContext::new(off, len, SectionKind::Payload, self.seal, token).unwrap();
+      let ctx = self.mint_context(SectionKind::Payload, len);
+      open_payloads.begin_predigest_section(ctx).unwrap();
       let start = if mixed && payload.len() > 4096 {
         self.feed_mixed_prefix(&mut open_payloads, ctx, payload)
       } else {
@@ -8181,6 +8316,86 @@ mod w13_2_c1_tests {
     );
   }
 
+  /// Lands `names` and `payload` as one record on `harness`, each a slab (or, for `names`, a raw
+  /// prefix then slabs) where `predigested`, else a piece at a time.
+  fn land_names(
+    harness: &mut PairHarness,
+    (names, payload): (&[u8], &[u8]),
+    predigested: bool,
+  ) -> Located {
+    let header = Header {
+      tool: Tool::Git,
+      repository: 42,
+      sequence: 1,
+      judged_over: 0,
+      grant: 1,
+      work: 1,
+      time_ns: 1000,
+      sections: 2,
+    };
+    harness.log.open_record(header).unwrap();
+    let mut open = OpenPayloads::default();
+    for (kind, bytes) in [(SectionKind::Names, names), (SectionKind::Payload, payload)] {
+      let len = u64::try_from(bytes.len()).unwrap();
+      harness.log.open_section(kind, len).unwrap();
+      if !predigested {
+        let offset = harness.log.open_section_offset().unwrap();
+        open.begin_section(kind, offset, len, harness.seal).unwrap();
+        harness.feed_raw(&mut open, bytes);
+        continue;
+      }
+      let ctx = harness.mint_context(kind, len);
+      open.begin_predigest_section(ctx).unwrap();
+      let raw = if kind == SectionKind::Names {
+        PIECE_BYTES
+      } else {
+        0
+      };
+      harness.feed_raw(&mut open, &bytes[..raw]);
+      harness.feed_remaining_slabs(&mut open, ctx, bytes, raw);
+    }
+    harness.commit(&mut open)
+  }
+
+  /// W13.2-C2: Do: land a multi-slab `Names` section (a raw piece, then pre-digested slabs) and a
+  /// pre-digested `Payload` in one record, the same bytes serially in a store of the same seal, then
+  /// recover the log's durable image and replay its rows into an empty engine. Expect: the two logs
+  /// match byte for byte, the only `P` row is the payload's and the only `B` rows are its blocks',
+  /// and the recovered record and replayed rows are the landed ones.
+  #[test]
+  fn predigested_names_emits_zero_p_b_rows_and_recovers() {
+    let seal = [0x4Eu8; SEAL_BYTES];
+    let names = synth(predigest_slab_cap().get() + PIECE_BYTES * 3 + 777, 5);
+    let payload = synth(PIECE_BYTES * 2 + 33, 9);
+    let mut serial = PairHarness::new(seal);
+    let mut fast = PairHarness::new(seal);
+    let before = IDENTITY_PREDIGESTED_CHUNKS.load(Ordering::Relaxed);
+    let expected = land_names(&mut serial, (&names, &payload), false);
+    let landed = land_names(&mut fast, (&names, &payload), true);
+    assert!(IDENTITY_PREDIGESTED_CHUNKS.load(Ordering::Relaxed) > before);
+    assert_eq!(landed, expected);
+    assert_eq!(fast.raw_log_bytes(), serial.raw_log_bytes());
+
+    let contents = fast.dump_rows_by_tag(CONTENTS);
+    let payload_key = content_key(blake3::hash(&payload).as_bytes());
+    let keys: Vec<&[u8]> = contents.iter().map(|(key, _)| key.as_slice()).collect();
+    assert_eq!(keys, vec![payload_key.as_slice()]);
+    let blocks = fast.dump_rows_by_tag(BLOCK_DIGESTS);
+    assert_eq!(blocks.len(), payload.len().div_ceil(PIECE_BYTES));
+    assert_eq!(blocks, serial.dump_rows_by_tag(BLOCK_DIGESTS));
+
+    let mut replayed = PairHarness::new(seal);
+    let image = fast.log.file().durable_image().unwrap();
+    replayed.recover_from(&image);
+    assert_eq!(replayed.log.durable_end(), landed.end());
+    assert_eq!(replayed.dump_rows_by_tag(CONTENTS), contents);
+    assert_eq!(replayed.dump_rows_by_tag(BLOCK_DIGESTS), blocks);
+    assert_eq!(
+      replayed.dump_rows_by_tag(CHANGESETS),
+      fast.dump_rows_by_tag(CHANGESETS)
+    );
+  }
+
   /// Do: submit slabs built from a wrong token, wrong seal, wrong section offset, wrong section
   /// length, wrong section kind, or wrong offset into `OpenPayloads::validate_predigested`.
   /// Expect: typed `OutOfOrder` refusals with zero state mutation.
@@ -8188,33 +8403,36 @@ mod w13_2_c1_tests {
   fn wrong_context_and_out_of_order_slabs_refuse_before_write() {
     let seal = [0xA5u8; SEAL_BYTES];
     let other_seal = [0x5Au8; SEAL_BYTES];
+    let context_at =
+      |offset: u64, len: u64, kind: SectionKind, seal: [u8; SEAL_BYTES], token: u64| {
+        let place = SectionPlace {
+          offset,
+          identity_offset: 105,
+          len,
+        };
+        PreDigestContext::new(place, kind, seal, token).unwrap()
+      };
     let mut open = OpenPayloads::default();
     open
-      .begin_predigest_section(SectionKind::Payload, 200, 4096, seal, 7)
+      .begin_predigest_section(context_at(200, 4096, SectionKind::Payload, seal, 7))
       .unwrap();
 
-    let wrong_token = PreDigestContext::new(200, 4096, SectionKind::Payload, seal, 8)
-      .unwrap()
+    let wrong_token = context_at(200, 4096, SectionKind::Payload, seal, 8)
       .digest_slab(0, vec![1u8; 1024])
       .unwrap();
-    let wrong_seal = PreDigestContext::new(200, 4096, SectionKind::Payload, other_seal, 7)
-      .unwrap()
+    let wrong_seal = context_at(200, 4096, SectionKind::Payload, other_seal, 7)
       .digest_slab(0, vec![1u8; 1024])
       .unwrap();
-    let wrong_offset = PreDigestContext::new(300, 4096, SectionKind::Payload, seal, 7)
-      .unwrap()
+    let wrong_offset = context_at(300, 4096, SectionKind::Payload, seal, 7)
       .digest_slab(0, vec![1u8; 1024])
       .unwrap();
-    let wrong_len = PreDigestContext::new(200, 8192, SectionKind::Payload, seal, 7)
-      .unwrap()
+    let wrong_len = context_at(200, 8192, SectionKind::Payload, seal, 7)
       .digest_slab(0, vec![1u8; 1024])
       .unwrap();
-    let wrong_kind = PreDigestContext::new(200, 4096, SectionKind::Record, seal, 7)
-      .unwrap()
+    let wrong_kind = context_at(200, 4096, SectionKind::Record, seal, 7)
       .digest_slab(0, vec![1u8; 1024])
       .unwrap();
-    let out_of_order = PreDigestContext::new(200, 4096, SectionKind::Payload, seal, 7)
-      .unwrap()
+    let out_of_order = context_at(200, 4096, SectionKind::Payload, seal, 7)
       .digest_slab(1024, vec![1u8; 1024])
       .unwrap();
 
@@ -8259,10 +8477,7 @@ mod w13_2_c1_tests {
       .log
       .open_section(SectionKind::Payload, 2048)
       .unwrap();
-    let off1 = harness.log.open_section_offset().unwrap();
-    harness.next_predigest_token = harness.next_predigest_token.checked_add(1).unwrap();
-    let token1 = harness.next_predigest_token;
-    let ctx1 = PreDigestContext::new(off1, 2048, SectionKind::Payload, seal, token1).unwrap();
+    let ctx1 = harness.mint_context(SectionKind::Payload, 2048);
     let abandoned_slab = ctx1.digest_slab(0, vec![0xAA; 2048]).unwrap();
     harness.log.abandon_open();
 
@@ -8272,23 +8487,21 @@ mod w13_2_c1_tests {
       .log
       .open_section(SectionKind::Payload, 2048)
       .unwrap();
-    let off2 = harness.log.open_section_offset().unwrap();
-    assert_eq!(off2, off1, "abandoned landing must reuse exact log offset");
-    harness.next_predigest_token = harness.next_predigest_token.checked_add(1).unwrap();
-    let token2 = harness.next_predigest_token;
-    assert_ne!(token2, token1);
+    let ctx2 = harness.mint_context(SectionKind::Payload, 2048);
+    let off2 = ctx2.section_offset();
+    assert_eq!(
+      off2,
+      ctx1.section_offset(),
+      "abandoned landing must reuse exact log offset"
+    );
+    assert_ne!(ctx2, ctx1);
     let mut open2 = OpenPayloads::default();
-    open2
-      .begin_predigest_section(SectionKind::Payload, off2, 2048, seal, token2)
-      .unwrap();
+    open2.begin_predigest_section(ctx2).unwrap();
     assert!(matches!(
       open2.validate_predigested(&abandoned_slab),
       Err(StoreError::Log(LogError::OutOfOrder(_)))
     ));
-    let fresh_slab = PreDigestContext::new(off2, 2048, SectionKind::Payload, seal, token2)
-      .unwrap()
-      .digest_slab(0, vec![0xBB; 2048])
-      .unwrap();
+    let fresh_slab = ctx2.digest_slab(0, vec![0xBB; 2048]).unwrap();
     open2.push_predigested(&fresh_slab).unwrap();
     harness.log.abandon_open();
 
