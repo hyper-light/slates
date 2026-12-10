@@ -8982,8 +8982,42 @@ mod w12c_tests {
     (pack_bearing, packless)
   }
 
-  /// Drives `ReceivePack` until `AnswerState::Deciding` is reached (awaiting landing off-shard),
-  /// returning `(push, dec)` ready for deterministic `dec.step_with` inspection.
+  /// One turn of `push`'s answer as [`ReceivePack::answer_turn`] takes it, but ended where its seal hands over the
+  /// decision, its homing begun and no command judged: the decision, once it is there. An answer's own step goes on to
+  /// judge, so it may answer a push whose one command meets nothing to wait for.
+  fn turned_to_deciding(
+    state: &mut ShardState,
+    push: &mut ReceivePack<Unpresented>,
+  ) -> Option<Box<DecidingPush>> {
+    let ns = state.config.step_quantum_ns();
+    match core::mem::replace(&mut push.answer, AnswerState::Done) {
+      AnswerState::Unbegun if !push.check_turn(state, ns).expect("checked") => {
+        push.answer = AnswerState::Unbegun;
+        None
+      }
+      AnswerState::Unbegun => match push.begin(state, false, &mut Vec::new()).expect("begun") {
+        Begun::Sealing(sealing) => {
+          push.answer = AnswerState::Sealing(sealing);
+          None
+        }
+        Begun::Answering(_) => panic!("answered before its seal"),
+      },
+      AnswerState::Sealing(sealing) => match push.seal_turn(state, *sealing, ns).expect("sealed") {
+        Sealed::Deciding(mut decision) => {
+          let _ = push
+            .homing_turn(state, &mut decision)
+            .expect("homing begun");
+          Some(decision)
+        }
+        Sealed::Turned => None,
+        _ => panic!("refused or hooked before deciding"),
+      },
+      _ => panic!("past its seal"),
+    }
+  }
+
+  /// Drives `ReceivePack` until its decision is reached (awaiting landing off-shard), returning `(push, dec)` ready
+  /// for deterministic `dec.step_with` inspection, none of its commands judged.
   async fn enter_deciding(
     repo: RepositoryId,
     req: &[u8],
@@ -8997,28 +9031,13 @@ mod w12c_tests {
       push.end(state).expect("end");
       push
     });
-    let mut answer = Vec::new();
     loop {
-      let ready = tests::on_state(|state| {
-        if matches!(push.answer, AnswerState::Deciding(_)) {
-          return true;
-        }
-        match push.answer_step(state, &mut answer).expect("step") {
-          Answering::Turned => matches!(push.answer, AnswerState::Deciding(_)),
-          other => panic!("unexpected before deciding: {other:?}"),
-        }
-      });
-      if ready {
-        break;
+      if let Some(dec) = tests::on_state(|state| turned_to_deciding(state, &mut push)) {
+        return (push, dec);
       }
       slates_rt::futures::yield_now().await;
       tests::carry_awaited(&mut push).await.expect("carry");
     }
-    let dec = match core::mem::replace(&mut push.answer, AnswerState::Done) {
-      AnswerState::Deciding(dec) => dec,
-      _ => panic!("expected Deciding"),
-    };
-    (push, dec)
   }
 
   /// Runs a single `dec.step_with` turn on the shard state.
