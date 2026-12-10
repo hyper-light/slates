@@ -10052,6 +10052,7 @@ mod parallel_chunk_tests {
   fn bulk_packing_gives_the_shard_up_where_another_task_waits() {
     const DELTAS: usize = 32;
     crate::test_store::run_on_stored_shard(|| async move {
+      PEER.set((0, false));
       let budget = crate::state::with_state(|state| {
         let quantum = crate::vcs_store::hg_import::quantum_of(state);
         state.config.copy_slice_bytes_within(quantum)

@@ -3546,7 +3546,9 @@ pub(crate) fn republish_discovery(id: RepositoryId) {
     let stored = hg_cache::publish_small(key, entry, cap_bytes, max_shared);
     cached = cached.saturating_add(u64::from(stored));
   }
-  let _ = crate::state::with_state(|state| state.count(HG_DISCOVERY_REPUBLISHED, cached));
+  if cached > 0 {
+    let _ = crate::state::with_state(|state| state.count(HG_DISCOVERY_REPUBLISHED, cached));
+  }
 }
 
 /// Builds a [`BulkKey`] for cacheable full-clone streams (`stream_out`, `stream2`, or full-history

@@ -3125,36 +3125,65 @@ mod tests {
     BarrierFalse,
   }
 
-  /// Ends `kept`'s push as `ends` says.
-  async fn ended_unnamed(repository: RepositoryId, kept: KeptBack, ends: EndsUnnamed) {
-    let KeptBack {
-      mut run, sequence, ..
-    } = kept;
-    let hold = matches!(ends, EndsUnnamed::DroppedBeforeItLanded);
-    let unpublished = matches!(ends, EndsUnnamed::BarrierFalse).then_some(0);
+  /// Starts `run`'s list landing with test hooks configured for `hold` and `unpublished`.
+  async fn start_unnamed_landing(
+    run: &mut super::Run,
+    repository: RepositoryId,
+    hold: bool,
+    unpublished: Option<u32>,
+  ) -> super::PendingListLand {
     super::TEST_HOLD_LIST_LAND.with(|held| held.set(hold));
     crate::verbs::PUBLICATIONS_LEFT.with(|left| left.set(unpublished));
-    let mut pending = landing(&mut run, repository).await;
+    let pending = landing(run, repository).await;
     super::TEST_HOLD_LIST_LAND.with(|held| held.set(false));
-    if hold {
-      drop(pending);
-      drop(run);
-      return;
-    }
+    pending
+  }
+
+  /// Starts `run`'s list landing and waits for its changeset `sequence` to land on the store.
+  async fn start_and_land_unnamed(
+    run: &mut super::Run,
+    repository: RepositoryId,
+    sequence: u64,
+    unpublished: Option<u32>,
+  ) -> super::PendingListLand {
+    let pending = start_unnamed_landing(run, repository, false, unpublished).await;
     until("the changeset landed", async || {
       on_the_store(repository, sequence).await
     })
     .await;
-    if matches!(ends, EndsUnnamed::DroppedOnceLanded) {
-      // The store's answer waited for and put back, so it is there unread as the push drops.
-      let (answer, unread) = slates_rt::sync::channel(1).expect("a channel");
-      let landed = pending.outcome.recv().await.expect("the store's answer");
-      assert!(landed && answer.try_send(landed).is_ok());
-      pending.outcome = unread;
-      drop(pending);
-      drop(run);
-      return;
-    }
+    pending
+  }
+
+  /// Holds the list landing and drops `pending` and `run` before the store lands the changeset.
+  async fn drop_before_it_landed(repository: RepositoryId, kept: KeptBack) {
+    let KeptBack { mut run, .. } = kept;
+    let pending = start_unnamed_landing(&mut run, repository, true, None).await;
+    drop(pending);
+    drop(run);
+  }
+
+  /// Waits for the store's landing answer and puts it back unread before dropping `pending` and `run`.
+  async fn drop_once_landed(repository: RepositoryId, kept: KeptBack) {
+    let KeptBack {
+      mut run, sequence, ..
+    } = kept;
+    let mut pending = start_and_land_unnamed(&mut run, repository, sequence, None).await;
+    // The store's answer waited for and put back, so it is there unread as the push drops.
+    let (answer, unread) = slates_rt::sync::channel(1).expect("a channel");
+    let landed = pending.outcome.recv().await.expect("the store's answer");
+    assert!(landed);
+    assert!(answer.try_send(landed).is_ok());
+    pending.outcome = unread;
+    drop(pending);
+    drop(run);
+  }
+
+  /// Finishes a landing whose home keep was never published and abandons `run`.
+  async fn end_refused_by_barrier(repository: RepositoryId, kept: KeptBack) {
+    let KeptBack {
+      mut run, sequence, ..
+    } = kept;
+    let pending = start_and_land_unnamed(&mut run, repository, sequence, Some(0)).await;
     let finished = super::finish_list_landed(&mut run, pending).await;
     crate::verbs::PUBLICATIONS_LEFT.with(|left| left.set(None));
     assert_eq!(
@@ -3164,6 +3193,15 @@ mod tests {
       )))
     );
     on(|state| run.abandon(state));
+  }
+
+  /// Ends `kept`'s push as `ends` says.
+  async fn ended_unnamed(repository: RepositoryId, kept: KeptBack, ends: EndsUnnamed) {
+    match ends {
+      EndsUnnamed::DroppedBeforeItLanded => drop_before_it_landed(repository, kept).await,
+      EndsUnnamed::DroppedOnceLanded => drop_once_landed(repository, kept).await,
+      EndsUnnamed::BarrierFalse => end_refused_by_barrier(repository, kept).await,
+    }
   }
 
   /// R1 blocker 3. Do: home a push's record and its list for another repository's records too, then end the push with its
