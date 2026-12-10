@@ -16030,6 +16030,229 @@ fn git_push_drain_on_shard_take_leaves_nothing_owed_or_uncounted() {
   assert_eq!(cut, ([1, 0], Vec::new()), "forgotten as ever");
 }
 
+/// W13.2-E Tier-2 merge wiring + R3 P4 hardening: `state::take()` must drain `git_push` TLS state
+/// unconditionally and zero `unnamed.bound` so an in-flight `UnpublishedLanding` dropped after
+/// `state::take()` drops its `StoreHandle` immediately instead of re-populating `UNNAMED.owed`,
+/// while a subsequent shard's `landing_admitted(state)` restores `unnamed.bound` cleanly.
+#[test]
+fn git_push_drain_on_shard_take_via_state_take_zeroes_bound_for_post_take_drop() {
+  let (store, daemon) = crate::test_store::audit_daemon_of_stored(1);
+  let ended = git_repository_on(&daemon, "take-ended");
+  let reused = git_repository_on(&daemon, "take-reused");
+  let create = chain()[0].0.request.to_vec();
+  let disk = store.handle();
+  let (expected_bound, pre_take, after_take, after_drop, leaked_sorted, restored_bound, cut) =
+    crate::test_store::run_on_first(
+      &daemon,
+      move || async move {
+        let expected_bound = on_state(|state| super::forget_bound(state));
+        let (push, landing) = w13_2_e_asked_to_land(ended, &create).await;
+        dropped_in_a_step(push);
+        let sorted = slates_vcs::index::HelperAnswer::Sorted(vec![0; 3]);
+        super::parallel_write::note_sealed_beside(&sorted);
+        super::FORGETTING.set(true);
+        w13_2_e_owed(&disk, (ended, u64::MAX));
+        let in_flight = super::UnpublishedLanding::of(&landing);
+        let pre_take = (
+          super::unnamed_len(),
+          super::with_unnamed(|unnamed| (unnamed.landing, unnamed.bound)),
+        );
+        let taken = crate::state::take().expect("shard state installed");
+        let after_take = (
+          super::unnamed_len(),
+          super::with_unnamed(|unnamed| unnamed.bound),
+          super::FORGETTING.get(),
+        );
+        drop(in_flight);
+        let after_drop = (
+          super::unnamed_len(),
+          super::with_unnamed(|unnamed| (unnamed.landing, unnamed.bound)),
+          super::FORGETTING.get(),
+        );
+        crate::state::install(taken);
+        let [before_sorted] = w13_2_e_counts([super::PARALLEL_SORTED_ENTRIES]);
+        on_state(super::parallel_write::count_sealed_beside);
+        let leaked_sorted = w13_2_e_counts([super::PARALLEL_SORTED_ENTRIES])[0] - before_sorted;
+        let cut = w13_2_e_cut_landing(&disk, reused, &create, W132ECut::Asked).await;
+        let restored_bound = super::with_unnamed(|unnamed| unnamed.bound);
+        (
+          expected_bound,
+          pre_take,
+          after_take,
+          after_drop,
+          leaked_sorted,
+          restored_bound,
+          cut,
+        )
+      },
+      HISTORY_PATIENCE,
+    );
+  daemon.stop();
+  assert!(expected_bound > 0);
+  assert_eq!(
+    (pre_take, after_take),
+    ((1, Some((1, expected_bound))), (0, Some(0), false)),
+    "state::take drains UNNAMED, zeroes unnamed.bound, and clears FORGETTING"
+  );
+  assert_eq!(
+    (after_drop, leaked_sorted),
+    ((0, Some((0, 0)), false), 0),
+    "post-take UnpublishedLanding drop leaves UNNAMED.owed empty and SEALED_BESIDE drained"
+  );
+  assert_eq!(
+    (restored_bound, cut),
+    (Some(expected_bound), ([1, 0], Vec::new())),
+    "subsequent shard landing_admitted restores unnamed.bound and forgets dropped landings cleanly"
+  );
+}
+
+/// Opens a sliced landing of sequence 1 for `repository` on `disk`, all written but uncommitted.
+async fn w13_2_e_open_sliced_landing(
+  disk: &slates_store::owner::StoreHandle,
+  repository: RepositoryId,
+) -> slates_store::owner::SlicedLanding {
+  use slates_store::log::{Header, SectionKind, Tool};
+  let header = Header {
+    tool: Tool::Git,
+    repository: u128::from_be_bytes(repository.bytes),
+    sequence: 1,
+    judged_over: 0,
+    grant: disk.grant(),
+    work: 0,
+    time_ns: slates_rt::futures::now_ns(),
+    sections: 1,
+  };
+  let mut sliced = disk.begin(header).await.expect("sliced landing opens");
+  sliced
+    .section(SectionKind::Record, 4)
+    .await
+    .expect("sliced section");
+  let _ = sliced.part(b"open".to_vec()).await.expect("sliced part");
+  sliced
+}
+
+/// Waits until `forget_owed` finishes and nothing remains owed on this shard.
+async fn w13_2_e_wait_forgetting_idle(
+  disk: &slates_store::owner::StoreHandle,
+  repository: RepositoryId,
+) {
+  for _ in 0..SETTLE_TURNS {
+    if !super::FORGETTING.get() && super::unnamed_len() == 0 {
+      return;
+    }
+    slates_rt::futures::yield_now().await;
+    w13_2_e_changesets(disk, repository).await;
+  }
+}
+
+/// Observable counts and added sequences from [`w13_2_e_drop_small_behind_open_sliced`].
+struct W132EForgetBehindOpen {
+  small_lands: u64,
+  while_open: (usize, bool, [u64; 2]),
+  after_commit: (usize, bool, [u64; 2]),
+  open_added: Vec<u64>,
+  small_added: Vec<u64>,
+}
+
+/// Drives a dropped small `git_push` landing behind an open sliced landing on `disk` and returns
+/// observable before/after counts and added store sequences.
+async fn w13_2_e_drop_small_behind_open_sliced(
+  disk: &slates_store::owner::StoreHandle,
+  open_repo: RepositoryId,
+  small_repo: RepositoryId,
+  create: &[u8],
+) -> W132EForgetBehindOpen {
+  let open_before = w13_2_e_changesets(disk, open_repo).await;
+  let small_before_seqs = w13_2_e_changesets(disk, small_repo).await;
+  let sliced = w13_2_e_open_sliced_landing(disk, open_repo).await;
+  let (push, landing) = w13_2_e_asked_to_land(small_repo, create).await;
+  let [small_before] = w13_2_e_counts([super::SMALL_SINGLE_MESSAGE_LANDS]);
+  let mut landing = w13_2_e_landing(W132ECut::Asked, landing);
+  assert!(w13_2_e_polled_once(landing.as_mut()).await.is_none());
+  let [small_after] = w13_2_e_counts([super::SMALL_SINGLE_MESSAGE_LANDS]);
+  assert_eq!(
+    w13_2_e_changesets(disk, small_repo).await,
+    small_before_seqs
+  );
+  drop(landing);
+  dropped_in_a_step(push);
+  w13_2_e_turned().await;
+  assert_eq!(
+    w13_2_e_changesets(disk, small_repo).await,
+    small_before_seqs
+  );
+  w13_2_e_turned().await;
+  let while_open = (
+    super::unnamed_len(),
+    super::FORGETTING.get(),
+    w13_2_e_unhomed(),
+  );
+  let _ = sliced.commit().await.expect("sliced landing commits");
+  w13_2_e_wait_forgetting_idle(disk, small_repo).await;
+  let after_commit = (
+    super::unnamed_len(),
+    super::FORGETTING.get(),
+    w13_2_e_unhomed(),
+  );
+  let mut open_added = w13_2_e_changesets(disk, open_repo).await;
+  open_added.retain(|seq| !open_before.contains(seq));
+  let mut small_added = w13_2_e_changesets(disk, small_repo).await;
+  small_added.retain(|seq| !small_before_seqs.contains(seq));
+  W132EForgetBehindOpen {
+    small_lands: small_after - small_before,
+    while_open,
+    after_commit,
+    open_added,
+    small_added,
+  }
+}
+
+/// W13.2-E + A-991 end-to-end FIFO guard: a small `git_push` landing dropped mid-homing while
+/// another sliced landing is open on the same `StoreHandle` must exercise `A-991`'s
+/// `Request::Forget` FIFO guard without bypassing the waiting `Request::Land` or wedging
+/// `forget_owed`.
+#[test]
+fn git_push_forget_waits_behind_open_sliced_landing_without_bypassing_land() {
+  let (store, daemon) = crate::test_store::audit_daemon_of_stored(1);
+  let open_repo = git_repository_on(&daemon, "forget-open-sliced");
+  let small_repo = git_repository_on(&daemon, "forget-small-held");
+  let follow_up_repo = git_repository_on(&daemon, "forget-follow-up");
+  let create = chain()[0].0.request.to_vec();
+  let disk = store.handle();
+  let (observed, follow_up, idle_after) = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      let observed =
+        w13_2_e_drop_small_behind_open_sliced(&disk, open_repo, small_repo, &create).await;
+      let follow_up = w13_2_e_cut_landing(&disk, follow_up_repo, &create, W132ECut::Answered).await;
+      w13_2_e_wait_forgetting_idle(&disk, follow_up_repo).await;
+      let idle_after = (super::unnamed_len(), super::FORGETTING.get());
+      (observed, follow_up, idle_after)
+    },
+    HISTORY_PATIENCE,
+  );
+  daemon.stop();
+  assert_eq!(
+    (
+      observed.small_lands,
+      observed.while_open,
+      observed.after_commit
+    ),
+    (1, (0, true, [0, 0]), (0, false, [0, 0])),
+    "small Request::Land held behind open sliced landing; Request::Forget waits and drains cleanly"
+  );
+  assert_eq!(
+    (observed.open_added, observed.small_added),
+    (vec![1], Vec::new()),
+    "sliced landing commits while waiting Request::Land is cancelled unwritten behind Forget"
+  );
+  assert_eq!(
+    (follow_up, idle_after),
+    (([1, 0], Vec::new()), (0, false)),
+    "forget_owed remains unwedged and returns to idle for subsequent dropped landings"
+  );
+}
+
 /// W13.2-E review R1, P3 (R1 of the budget: nothing a push holds is uncounted). Do: hash a push's names of several
 /// windows on the bulk helpers ([`super::parallel_write::hash_windows`]), looking at the shard's room once the first
 /// wave of copies is out; then again with the shard's budget all but a window taken. Expect: the copies out of the

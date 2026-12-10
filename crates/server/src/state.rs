@@ -1793,8 +1793,9 @@ pub fn install(state: ShardState) {
 
 /// Takes the state off the calling shard thread (shutdown), clearing its active `(shard,
 /// generation)` incarnation, restoring any settled cancelled `parallel_read` budget reservations
-/// and dropped-during-borrow credits into the taken state, and orphaning unsettled entries off
-/// thread-local storage so a reused thread can never credit a subsequent `ShardState`.
+/// and dropped-during-borrow credits into the taken state, orphaning unsettled entries off
+/// thread-local storage, and draining `git_push`'s thread-local forget queue, bound, task mark,
+/// and helper counters so a reused thread can never credit or leak into a subsequent `ShardState`.
 pub fn take() -> Option<ShardState> {
   let mut taken = STATE.with(|cell| cell.borrow_mut().take());
   let taken_owner = ACTIVE_STATE_OWNER.with(std::cell::Cell::take);
@@ -1804,6 +1805,7 @@ pub fn take() -> Option<ShardState> {
     }
     _ => crate::vcs_store::parallel_read::orphan_all_pending_cancellations(),
   }
+  crate::git_push::drain_on_shard_take();
   taken
 }
 

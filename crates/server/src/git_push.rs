@@ -1464,10 +1464,16 @@ fn with_unnamed<R>(with: impl FnOnce(&mut Unnamed) -> R) -> Option<R> {
 
 /// Lets go what this thread keeps of its shard's pushes outside the shard's state, as `state::take` ends the shard here:
 /// the changesets owed the store's forgetting, logged, their rows left for the store's own scrub as a crash leaves them;
-/// the forget task's mark; and what the bulk helpers did for seals and no seal counted. The next shard on this thread
-/// begins owing nothing. A landing still under way stays counted, and takes itself off as it drops.
+/// the forget bound, zeroed so an in-flight [`UnpublishedLanding`] dropped after `state::take` drops its `StoreHandle`
+/// at once instead of repopulating `UNNAMED.owed` (restored by [`landing_admitted`] on the next shard); the forget
+/// task's mark; and what the bulk helpers did for seals and no seal counted. The next shard on this thread begins owing
+/// nothing. A landing still under way stays counted, and takes itself off as it drops.
 pub(crate) fn drain_on_shard_take() {
-  let owed = with_unnamed(|unnamed| core::mem::take(&mut unnamed.owed)).unwrap_or_default();
+  let owed = with_unnamed(|unnamed| {
+    unnamed.bound = 0;
+    core::mem::take(&mut unnamed.owed)
+  })
+  .unwrap_or_default();
   if !owed.is_empty() {
     slates_machine::log_line!(
       "slates-server: {} changesets of git pushes, landed while their homing fell short, were not forgotten: their \
