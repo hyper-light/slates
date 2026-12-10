@@ -10,6 +10,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::mem::{size_of, take};
+use std::task::{Context, Poll};
 
 use crate::content::{ContentId, ContentRefused, ContentStore, Form, Stored};
 use crate::filter::{FilterBuilder, FilterPlan, KeyFilter, KeyHash};
@@ -91,6 +92,124 @@ impl PrebuiltTable {
   }
 }
 
+/// Where the parts of one row of [`TableRows`] end, and the contents it names there.
+#[derive(Clone, Copy, Debug)]
+struct GatheredRow {
+  /// The end of its key.
+  key: usize,
+  /// The end of its payload.
+  payload: usize,
+  /// Its contents, from the first to past the last.
+  contents: (usize, usize),
+}
+
+/// The rows of one table of a run, gathered in key order away from the store that will hold it, for any thread to build
+/// the table of ([`TableRows::build`]): a run whose rows are of no one shape, where no row but the last tells where its
+/// table ends. They are cut where [`SortedRunBuilder::push`] cuts, so the tables are the ones it would flush.
+#[derive(Debug, Default)]
+pub struct TableRows {
+  /// The rows' keys, one after another.
+  keys: Vec<u8>,
+  /// The rows' payloads, one after another.
+  payloads: Vec<u8>,
+  /// The contents the rows name, those a row shares with the row before it once.
+  contents: Vec<ContentId>,
+  /// The rows, in key order.
+  rows: Vec<GatheredRow>,
+  /// The bytes the rows take in a table.
+  bytes: usize,
+}
+
+impl TableRows {
+  /// The rows gathered.
+  pub fn len(&self) -> usize {
+    self.rows.len()
+  }
+
+  /// Whether none is gathered.
+  pub fn is_empty(&self) -> bool {
+    self.rows.is_empty()
+  }
+
+  /// Lets every row go, its buffers kept for the next table's.
+  pub fn clear(&mut self) {
+    self.keys.clear();
+    self.payloads.clear();
+    self.contents.clear();
+    self.rows.clear();
+    self.bytes = 0;
+  }
+
+  /// Gathers `row`, the next in key order, where the table the rows make in a store of `window` bytes has room for it:
+  /// whether it had. The first row always has, one too long for any table refused as its table is built.
+  ///
+  /// # Errors
+  /// [`TableRefused::TooLarge`] for lengths past the integers.
+  pub fn gather(&mut self, window: usize, row: NewRow<'_>) -> Result<bool, IndexRefused> {
+    let row_bytes = body_len(row.contents.len(), row.payload.len())
+      .and_then(|body| row_len(row.key.len(), body))
+      .ok_or(TableRefused::TooLarge)?;
+    let table_len = TABLE_FRAME_BYTES.saturating_add(self.bytes);
+    if begins_table(window, (!self.rows.is_empty(), table_len), row_bytes) {
+      return Ok(false);
+    }
+    self.keys.extend_from_slice(row.key);
+    self.payloads.extend_from_slice(row.payload);
+    let named = self.rows.last().map_or((0, 0), |last| last.contents);
+    let contents = if self.contents.get(named.0..named.1) == Some(row.contents) {
+      named
+    } else {
+      let first = self.contents.len();
+      self.contents.extend_from_slice(row.contents);
+      (first, self.contents.len())
+    };
+    self.rows.push(GatheredRow {
+      key: self.keys.len(),
+      payload: self.payloads.len(),
+      contents,
+    });
+    self.bytes = self.bytes.saturating_add(row_bytes);
+    Ok(true)
+  }
+
+  /// The row gathered at `at`, none past the last.
+  pub fn row(&self, at: usize) -> Option<NewRow<'_>> {
+    let row = self.rows.get(at)?;
+    let before = at.checked_sub(1).and_then(|before| self.rows.get(before));
+    let (key, payload) = before.map_or((0, 0), |before| (before.key, before.payload));
+    Some(NewRow {
+      key: self.keys.get(key..row.key)?,
+      contents: self.contents.get(row.contents.0..row.contents.1)?,
+      payload: self.payloads.get(payload..row.payload)?,
+    })
+  }
+
+  /// Builds the table of the rows ([`SortedRunBuilder::build_tables_for_slice`]).
+  ///
+  /// # Errors
+  /// [`SortedRunBuilder::push`]'s refusals of a row: its order, its length.
+  pub fn build(&self, window: usize) -> Result<Vec<PrebuiltTable>, IndexRefused> {
+    let rows = (0..self.len()).filter_map(|at| self.row(at));
+    let tables = SortedRunBuilder::build_tables_for_slice(
+      window,
+      rows.map(|row| (row.key, row.contents, row.payload)),
+    )?;
+    let built = tables
+      .iter()
+      .fold(0_u64, |built, table| built.saturating_add(table.rows));
+    if u64::try_from(self.len()).ok() != Some(built) {
+      return Err(IndexRefused::LayerMissing);
+    }
+    Ok(tables)
+  }
+}
+
+/// Whether a row of `row_bytes` is the first of a table of its own in a store of `window` bytes, behind a table
+/// `table_len` bytes long that holds rows (`has_rows`): the one rule every run's tables are cut by.
+fn begins_table(window: usize, (has_rows, table_len): (bool, usize), row_bytes: usize) -> bool {
+  has_rows && table_len.saturating_add(row_bytes) > window
+}
+
 /// A piece of a bulk staging's work that owns everything it reads, so it runs on any thread.
 pub type HelperJob = Box<dyn FnOnce() -> HelperAnswer + Send>;
 
@@ -99,8 +218,9 @@ pub type HelperJob = Box<dyn FnOnce() -> HelperAnswer + Send>;
 pub enum HelperAnswer {
   /// The places of entries, in the order of their keys.
   Sorted(Vec<u32>),
-  /// A stretch of a run's tables ([`SortedRunBuilder::build_tables_for_slice`]).
-  Tables(Result<Vec<PrebuiltTable>, IndexRefused>),
+  /// A stretch of a run's tables ([`SortedRunBuilder::build_tables_for_slice`]), and the rows they were built of where
+  /// they were gathered ([`TableRows::build`]), let go, for their buffers to gather the next.
+  Tables(Result<Vec<PrebuiltTable>, IndexRefused>, TableRows),
 }
 
 /// The oldest job [`Helpers`] hold, as it stands ([`Helpers::take`]).
@@ -115,14 +235,22 @@ pub enum Taken {
 }
 
 /// Threads beside a shard that run a bulk staging's jobs, as the shard's owner lends them: each job's answer comes back
-/// in the order the jobs were handed, whichever ended first.
+/// in the order the jobs were handed, whichever ended first. Every job handed is answered or lost, whatever the width
+/// is by then: one no thread takes runs as its answer is taken.
 pub trait Helpers: std::fmt::Debug + Send {
-  /// How many jobs may be out at once; none run while it is zero.
+  /// How many jobs are worth having out at once, as it stands: it may differ at every look, and fall to none as the
+  /// threads go, when whoever hands the jobs still hands them one after another.
   fn width(&self) -> usize;
   /// Hands `job` over, its answer to be taken behind those of the jobs before it.
   fn hand(&mut self, job: HelperJob);
   /// The oldest job handed and not yet answered: never waits.
   fn take(&mut self) -> Taken;
+  /// Ready once [`Helpers::take`] has more to say than that the oldest job runs, or none is out: what a staging's owner
+  /// awaits between its turns, so it is woken by the job's end rather than asking again and again. Ready at once where
+  /// nothing can wake it, the owner then asking at its next turn.
+  fn poll_ended(&mut self, _waiting: &mut Context<'_>) -> Poll<()> {
+    Poll::Ready(())
+  }
 }
 
 /// Streaming builder for one fresh sorted [`Run`] (module docs).
@@ -224,9 +352,6 @@ impl SortedRunBuilder {
     contents_len: usize,
     payload_len: usize,
   ) -> bool {
-    if self.rows == 0 {
-      return false;
-    }
     let Some(row_bytes) =
       body_len(contents_len, payload_len).and_then(|body| row_len(key_len, body))
     else {
@@ -235,7 +360,12 @@ impl SortedRunBuilder {
     let Some(alone) = TABLE_FRAME_BYTES.checked_add(row_bytes) else {
       return false;
     };
-    alone <= window && self.table_len().saturating_add(row_bytes) > window
+    alone <= window && begins_table(window, self.active(), row_bytes)
+  }
+
+  /// Whether the active table holds rows, and its length if finalized now: what [`begins_table`] asks of it.
+  fn active(&self) -> (bool, usize) {
+    (self.rows > 0, self.table_len())
   }
 
   /// Whether table 0's planned [`KeyFilter`] exceeds one store window and has not yet finished
@@ -313,7 +443,7 @@ impl SortedRunBuilder {
   pub fn push(&mut self, store: &mut ContentStore, row: NewRow<'_>) -> Result<(), IndexRefused> {
     let window = store.window();
     let valid = self.validate_row(window, row)?;
-    if self.rows > 0 && self.table_len().saturating_add(valid.row_bytes) > window {
+    if begins_table(window, self.active(), valid.row_bytes) {
       if !row.contents.iter().all(|content| store.contains(content)) {
         return Err(ContentRefused::NotHeld.into());
       }
@@ -379,7 +509,7 @@ impl SortedRunBuilder {
         payload: payload.as_ref(),
       };
       let valid = active.validate_row(window, row)?;
-      if active.rows > 0 && active.table_len().saturating_add(valid.row_bytes) > window {
+      if begins_table(window, active.active(), valid.row_bytes) {
         tables.push(active.take_table()?);
       }
       let entry_start = u64::try_from(active.entries.len()).map_err(|_| TableRefused::TooLarge)?;

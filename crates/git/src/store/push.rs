@@ -1480,6 +1480,8 @@ impl Push {
   /// [`Push::extend_pack`], hashing none of `bytes`: each window of the pack they fill is handed out to be hashed
   /// elsewhere (`ContentStore::put_window_prehashed`) and kept once its hash comes back ([`Push::keep_pack_window`]),
   /// its bytes the pack's to read meanwhile. A pack begun by [`Push::extend_pack`] hands none out and is hashed here.
+  /// Either way a window the store holds let go is brought back by the bytes put again, so a replay's push needs no
+  /// other form of it ([`Push::bringing_back`]).
   ///
   /// # Errors
   /// The store's refusal of the put.
@@ -1501,7 +1503,8 @@ impl Push {
   }
 
   /// Hands out the pack's last window, its every byte put, to be hashed as the others were; none where nothing is left
-  /// to hash elsewhere (`ContentStore::end_prehashed`).
+  /// to hash elsewhere (`ContentStore::end_prehashed`). What a store short of room keeps here instead is pinned against
+  /// a let-go, as every window kept is.
   ///
   /// # Errors
   /// The store's refusal of the put.
@@ -1509,10 +1512,12 @@ impl Push {
     &mut self,
     store: &mut ContentStore,
   ) -> Result<Option<WindowWork>, ContentRefused> {
-    match self.pack.as_mut() {
-      Some(writing) => store.end_prehashed(writing),
-      None => Ok(None),
-    }
+    let Some(writing) = self.pack.as_mut() else {
+      return Ok(None);
+    };
+    let work = store.end_prehashed(writing)?;
+    self.pin_kept(store)?;
+    Ok(work)
   }
 
   /// Keeps the oldest window of the pack waiting for its hash under `digest`, and pins it against a let-go as every
@@ -4053,6 +4058,56 @@ mod tests {
         .iter()
         .any(|&off| off_a.hash_one(off) != off_b.hash_one(off)),
       "distinct OffsetBuildHasher instances must use independent random seeds"
+    );
+  }
+
+  /// W13.2-E review R1, P1 (B10 of the landed let-go's lift). Do: put a push's pack of two windows and a part, its
+  /// windows hashed elsewhere, in a store with no room for a copy of the last, so ending the pack keeps it at once; then
+  /// another repository's landing of the same bytes marks every window landed and lets it go. Expect: no window is let
+  /// go while the push is unlanded, the last one too, and the pack reads whole; once the push lands each may go. Red
+  /// before: the last window was kept unpinned, and the let-go took it.
+  #[test]
+  fn end_pack_prehashed_inline_flush_must_pin_tail_window_against_b10_eviction() {
+    use slates_vcs::ContentId;
+    use slates_vcs::content::{LetGoRefused, WindowWork};
+    /// Shape: the shortest window whose hash joins its object's.
+    const WINDOW: usize = 1024;
+    let pack: Vec<u8> = (0..2 * WINDOW + WINDOW / 2)
+      .map(|at| u8::try_from(at % 251).unwrap())
+      .collect();
+    let len = crate::to_u64(pack.len());
+    // Room for the pack and all but a byte of its last window's copy.
+    let mut store = ContentStore::new(len + crate::to_u64(WINDOW / 2) - 1, WINDOW).unwrap();
+    let mut push = Push::new(ObjectFormat::Sha1);
+    for piece in pack.chunks(WINDOW) {
+      let works = push.extend_pack_prehashed(&mut store, piece).unwrap();
+      for digest in works.into_iter().map(WindowWork::hash) {
+        push.keep_pack_window(&mut store, digest).unwrap();
+      }
+    }
+    let last = push.end_pack_prehashed(&mut store).unwrap();
+    assert!(last.is_none(), "no room for a copy, so it is kept here");
+    let windows: Vec<ContentId> = pack.chunks(WINDOW).map(ContentId::of).collect();
+    let lettings = |store: &mut ContentStore| -> Vec<Result<u64, LetGoRefused>> {
+      let mut letting = Vec::new();
+      for window in &windows {
+        assert!(store.mark_landed(window));
+        letting.push(store.let_go(window));
+      }
+      letting
+    };
+    assert_eq!(
+      lettings(&mut store),
+      [Err(LetGoRefused::Unlanded); 3],
+      "no window goes while the push is unlanded"
+    );
+    push.finish_pack(&mut store).unwrap();
+    let (identity, _) = push.stored_pack().unwrap();
+    assert_eq!(store.object_bytes(&identity, len), Some(pack));
+    push.landed(&mut store);
+    assert!(
+      lettings(&mut store).iter().all(Result::is_ok),
+      "once landed, each may go"
     );
   }
 }

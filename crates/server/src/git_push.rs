@@ -101,6 +101,7 @@
 //! tag of a tag.
 
 use core::convert::Infallible;
+use core::task::Poll;
 use slates_vfs::clock::Clock as _;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -941,17 +942,9 @@ enum Homing {
   NamesWaiting(u64),
   /// The names hashed off the shard, and their count: their homing asked at the decision's next turn.
   NamesHashed(Box<slates_vcs::content::HashedWindows>, u64),
-  /// Asked: pre-hashed names and held pack ready for the edge to home concurrently (S5c2, S5d).
-  PairAsked {
-    /// Local-origin pre-hashed names rows, moved into homing and returned intact for `landing_of`.
-    names: crate::vcs_store::homes::HomeSource,
-    /// The names' verified identity and row count.
-    named: (slates_vcs::ContentId, u64),
-    /// The pack held whole in the origin content store (`HomeSource::Held`).
-    pack: crate::vcs_store::homes::HomeSource,
-    /// The pack's verified identity and length (held for the record).
-    packed: (slates_vcs::ContentId, u64),
-  },
+  /// Asked: pre-hashed names and held pack ready for the edge to home concurrently (S5c2, S5d); boxed, as the states
+  /// beside it are, since their bytes and hashes are far larger than any other's.
+  PairAsked(Box<HomingPair>),
   /// Taken by the edge: both homings in flight, awaited together before `Land`.
   PairWaiting {
     /// The names' expected identity and row count.
@@ -969,6 +962,19 @@ enum Homing {
   Unlanded(Unlanded),
   /// Done, or never asked: the decision goes on.
   Done,
+}
+
+/// A push's names and pack as they are asked of the edge to home at once ([`Homing::PairAsked`]).
+#[derive(Debug)]
+struct HomingPair {
+  /// Local-origin pre-hashed names rows, moved into homing and returned intact for `landing_of`.
+  names: crate::vcs_store::homes::HomeSource,
+  /// The names' verified identity and row count.
+  named: (slates_vcs::ContentId, u64),
+  /// The pack held whole in the origin content store (`HomeSource::Held`).
+  pack: crate::vcs_store::homes::HomeSource,
+  /// The pack's verified identity and length (held for the record).
+  packed: (slates_vcs::ContentId, u64),
 }
 
 /// A push's changeset as the edge lands it on the node's changeset store (A-767 C5), a piece at a time through the
@@ -1162,31 +1168,215 @@ pub(crate) async fn carry(origin: u16, shards: &[u16], carry: Carry) -> Carried 
 }
 
 /// Lands `landing` on the node's store while its homes publish what they kept of its names and pack: the store's answer
-/// where every home published, and where the store refused it. Where it landed and a home did not publish, the
-/// changeset is forgotten (`StoreHandle::forget`): no record will name it, and a row left behind would answer reads of
-/// content the region never held durable.
+/// where every home published, and at once where the store refused it, whatever its homes do. Where it landed and a home
+/// did not publish, the changeset is forgotten (`StoreHandle::forget`): no record will name it, and a row left behind
+/// would answer reads of content the region never held durable. Dropped before either is known (the push's client gone,
+/// its edge's task reaped), the changeset is forgotten all the same ([`UnpublishedLanding`]).
 async fn landed_and_published(origin: u16, shards: &[u16], mut landing: Landing) -> Carried {
   let tickets = core::mem::take(&mut landing.tickets);
-  let disk = landing.disk.clone();
-  let (repository, sequence) = (landing.header.repository, landing.header.sequence);
-  let (landed, published) =
-    join_two(landed_in_pieces(landing), tickets.published(origin, shards)).await;
-  if published || landed.is_err() {
-    return Carried::Landed(landed);
-  }
-  let forgotten = disk.forget(repository, sequence).await;
-  let _ = crate::state::with_state(|state| match forgotten {
-    Ok(_) => state.count(PUSH_UNHOMED_FORGOTTEN, 1),
-    Err(refused) => {
-      state.count(PUSH_UNHOMED_KEPT, 1);
-      slates_machine::log_line!(
-        "slates-server: partition {}: a git push's changeset {sequence}, landed while its homing fell short, was not \
-         forgotten: {refused:?}",
-        state.partition
-      );
+  landed_beside(landing, tickets.published(origin, shards)).await
+}
+
+/// [`landed_and_published`], `publishing` answering whether every home published what it kept.
+async fn landed_beside(landing: Landing, publishing: impl Future<Output = bool>) -> Carried {
+  let mut unpublished = UnpublishedLanding::of(&landing);
+  match landing_end(landed_in_pieces(landing), publishing).await {
+    LandingEnd::Published(located) => {
+      unpublished.settled();
+      Carried::Landed(Ok(located))
     }
-  });
-  Carried::LandedUnhomed
+    LandingEnd::Refused(refused) => {
+      unpublished.settled();
+      Carried::Landed(Err(refused))
+    }
+    LandingEnd::Unpublished => {
+      unpublished.forget().await;
+      Carried::LandedUnhomed
+    }
+  }
+}
+
+/// How a changeset's landing and its homes' publication of what it names, under way together, ended ([`landing_end`]).
+enum LandingEnd {
+  /// The store refused it: nothing landed, so its homes were not waited for.
+  Refused(slates_store::owner::OwnerError),
+  /// It landed, and every home published what it kept.
+  Published(slates_store::log::Located),
+  /// It landed, and a home never published what it kept.
+  Unpublished,
+}
+
+/// Drives `landing` and `publishing` together on the calling task, as [`join_two`] does, to the first moment their end
+/// is known: `landing` refused, or both done.
+async fn landing_end(
+  landing: impl Future<Output = Result<slates_store::log::Located, slates_store::owner::OwnerError>>,
+  publishing: impl Future<Output = bool>,
+) -> LandingEnd {
+  let mut landing = core::pin::pin!(landing);
+  let mut publishing = core::pin::pin!(publishing);
+  let mut landed = None;
+  let mut published = None;
+  core::future::poll_fn(|waiting| {
+    if landed.is_none()
+      && let Poll::Ready(answered) = landing.as_mut().poll(waiting)
+    {
+      match answered {
+        Ok(located) => landed = Some(located),
+        Err(refused) => return Poll::Ready(LandingEnd::Refused(refused)),
+      }
+    }
+    if published.is_none()
+      && let Poll::Ready(every_home) = publishing.as_mut().poll(waiting)
+    {
+      published = Some(every_home);
+    }
+    both_known(&mut landed, published)
+  })
+  .await
+}
+
+/// The end of a landing the store answered at `landed` and whose homes answered `published`, once both have.
+fn both_known(
+  landed: &mut Option<slates_store::log::Located>,
+  published: Option<bool>,
+) -> Poll<LandingEnd> {
+  let Some(every_home) = published else {
+    return Poll::Pending;
+  };
+  match landed.take() {
+    Some(located) if every_home => Poll::Ready(LandingEnd::Published(located)),
+    Some(_) => Poll::Ready(LandingEnd::Unpublished),
+    None => Poll::Pending,
+  }
+}
+
+/// A changeset of a push no record will name, for the store to forget: the store, the repository and the sequence.
+#[derive(Debug)]
+struct UnnamedChangeset {
+  disk: slates_store::owner::StoreHandle,
+  repository: u128,
+  sequence: u64,
+}
+
+impl UnnamedChangeset {
+  /// Asks the store to forget it, and counts what came of it: forgotten, or kept and logged. One that never landed
+  /// leaves nothing to forget, and counts as neither.
+  async fn forget(&self) {
+    let forgotten = self.disk.forget(self.repository, self.sequence).await;
+    let sequence = self.sequence;
+    let _ = crate::state::with_state_counted(|state| match forgotten {
+      Ok(0) => {}
+      Ok(_) => state.count(PUSH_UNHOMED_FORGOTTEN, 1),
+      Err(refused) => {
+        state.count(PUSH_UNHOMED_KEPT, 1);
+        slates_machine::log_line!(
+          "slates-server: partition {}: a git push's changeset {sequence}, landed while its homing fell short, was not \
+           forgotten: {refused:?}",
+          state.partition
+        );
+      }
+    });
+  }
+}
+
+/// A push's changeset from its asking of the store until its landing's end is known: meanwhile it may be in the store,
+/// or on its way there, with no record to name it. Dropped so, it is owed to be forgotten ([`forget_later`]): the store
+/// answers in the order it is asked, so the forgetting finds a landing that was still on its way.
+struct UnpublishedLanding {
+  /// The changeset; none once its landing's end is known and settled.
+  changeset: Option<UnnamedChangeset>,
+}
+
+impl UnpublishedLanding {
+  /// `landing`'s changeset, about to be asked of the store.
+  fn of(landing: &Landing) -> UnpublishedLanding {
+    UnpublishedLanding {
+      changeset: Some(UnnamedChangeset {
+        disk: landing.disk.clone(),
+        repository: landing.header.repository,
+        sequence: landing.header.sequence,
+      }),
+    }
+  }
+
+  /// Its landing's end is known, and leaves nothing unnamed in the store: refused there, or published for its record.
+  fn settled(&mut self) {
+    self.changeset = None;
+  }
+
+  /// Forgets the changeset now, its landing's end known: still owed until the store has answered.
+  async fn forget(&mut self) {
+    if let Some(changeset) = &self.changeset {
+      changeset.forget().await;
+    }
+    self.settled();
+  }
+}
+
+impl Drop for UnpublishedLanding {
+  fn drop(&mut self) {
+    if let Some(changeset) = self.changeset.take() {
+      forget_later(changeset);
+    }
+  }
+}
+
+std::thread_local! {
+  /// The changesets this shard owes the store's forgetting ([`forget_later`]), settled by one task ([`forget_owed`]) a
+  /// changeset at a time. One a push at most, so bounded by the pushes this shard has landing at once.
+  static UNNAMED: core::cell::RefCell<std::collections::VecDeque<UnnamedChangeset>> =
+    const { core::cell::RefCell::new(std::collections::VecDeque::new()) };
+  /// Whether the task forgetting [`UNNAMED`] runs.
+  static FORGETTING: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// The one task forgetting [`UNNAMED`]: [`FORGETTING`] while it lives, however it ends.
+struct ForgetTask;
+
+impl Drop for ForgetTask {
+  fn drop(&mut self) {
+    let _ = FORGETTING.try_with(|forgetting| forgetting.set(false));
+  }
+}
+
+/// Owes `changeset` to be forgotten, and starts the task that forgets what this shard owes where none runs
+/// (`vcs_store::homes::settle_later`'s way with the region's holds): what a drop, which cannot wait for the store, leaves
+/// to be waited for and counted. Where no task can be started (counted, [`PUSH_FORGET_TASK_REFUSED`]), what is owed
+/// waits for the next that is. On a thread ending with its shard nothing can be owed any more: the row stays, as one a
+/// crash there leaves does, for the store's own scrub.
+fn forget_later(changeset: UnnamedChangeset) {
+  let _ = owed_changesets(|unnamed| unnamed.push_back(changeset));
+  if FORGETTING
+    .try_with(|forgetting| forgetting.replace(true))
+    .unwrap_or(true)
+  {
+    return;
+  }
+  if slates_rt::futures::spawn_detached(forget_owed(ForgetTask)).is_err() {
+    let _ = crate::state::with_state_counted(|state| state.count(PUSH_FORGET_TASK_REFUSED, 1));
+  }
+}
+
+/// Forgets what this shard owes ([`UNNAMED`]), each changeset's answer awaited and counted, until nothing is owed.
+async fn forget_owed(_task: ForgetTask) {
+  while let Some(changeset) = owed_changesets(std::collections::VecDeque::pop_front).flatten() {
+    changeset.forget().await;
+  }
+}
+
+/// Runs `with` over what this shard owes ([`UNNAMED`]): none on a thread whose storage is gone.
+fn owed_changesets<R>(
+  with: impl FnOnce(&mut std::collections::VecDeque<UnnamedChangeset>) -> R,
+) -> Option<R> {
+  UNNAMED
+    .try_with(|unnamed| {
+      unnamed
+        .try_borrow_mut()
+        .ok()
+        .map(|mut unnamed| with(&mut unnamed))
+    })
+    .ok()
+    .flatten()
 }
 
 /// Fills `buffer` up to `PIECE_BYTES` (or remaining `len - *at`) from the origin shard's content
@@ -1334,8 +1524,13 @@ impl<P> ReceivePack<P> {
   }
 
   /// Brings back the let-go window the push's last step met ([`ReceivePack::take_waited`]), held for its next step's
-  /// read (`vcs_store::read_through::Reading`), as its driver does between steps.
-  pub(crate) async fn bring_back_waited(&self) {
+  /// read (`vcs_store::read_through::Reading`), as its driver does between steps. Where the step ended with its seal
+  /// waiting for the bulk helpers, waits for the job it waits for, woken by that job's end, so the shard is free
+  /// meanwhile rather than asking again beside them.
+  pub(crate) async fn bring_back_waited(&mut self) {
+    if let AnswerState::Sealing(answer) = &mut self.answer {
+      core::future::poll_fn(|waiting| answer.sealing.poll_helped(waiting)).await;
+    }
     let waited = self.take_waited();
     let held = crate::vcs_store::upload::brought_back_own(waited).await;
     self.reading.set(held.unwrap_or_default());
@@ -2904,15 +3099,23 @@ impl<P> ReceivePack<P> {
       RawInputStep::Ready => Some(Ok(true)),
       RawInputStep::More => Some(Ok(false)),
       RawInputStep::PackBytes { pack_start } => {
-        self.hash_pack_windows(lender, false).await?;
-        let pack_slice = bytes.get(pack_start..).unwrap_or_default();
-        self.ensure_inflate_pump(lender, pack_slice.len()).await?;
-        if let Some(finished) = self.feed_inflate_chunk(lender, pack_slice).await? {
-          return Some(finished);
-        }
-        Some(Ok(false))
+        let pack = bytes.get(pack_start..).unwrap_or_default();
+        self.read_pack_bytes(lender, pack).await
       }
     }
+  }
+
+  /// Reads `pack`, the next bytes of the push's pack: the windows they filled sent on to be hashed, and their entries
+  /// inflated and verified beside the shard. What [`Self::input_pipelined`] answers.
+  async fn read_pack_bytes<L: crate::vcs_http::git::ShardLender>(
+    &mut self,
+    lender: &mut L,
+    pack: &[u8],
+  ) -> Option<Result<bool, PushFailed>> {
+    self.hash_pack_windows(lender, false).await?;
+    self.ensure_inflate_pump(lender, pack.len()).await?;
+    let finished = self.feed_inflate_chunk(lender, pack).await?;
+    Some(finished.unwrap_or(Ok(false)))
   }
 
   /// Hands the pack's windows filled since the last call to the bulk helpers, and keeps those whose hashes came back:
@@ -4277,12 +4480,12 @@ fn ask_homing_pair(
     decision.sealed.release_homed(state);
     return Err(PushFailed::Unlanded(Unlanded::PackNotHeld));
   };
-  decision.homing = Homing::PairAsked {
+  decision.homing = Homing::PairAsked(Box::new(HomingPair {
     names: names.into_source(),
     named: (identity, count),
     pack,
     packed,
-  };
+  }));
   Ok(())
 }
 
@@ -4348,13 +4551,9 @@ impl<P> ReceivePack<P> {
       }
       // Asked and not taken by the turn after: no edge carries it, so both holds are given back
       // and the push refused (C5 part 2b).
-      Homing::PairAsked {
-        named: (names_id, _),
-        packed: (pack_id, _),
-        ..
-      } => {
-        decision.sealed.release_unhomed(state, &names_id);
-        decision.sealed.release_unhomed(state, &pack_id);
+      Homing::PairAsked(pair) => {
+        decision.sealed.release_unhomed(state, &pair.named.0);
+        decision.sealed.release_unhomed(state, &pair.packed.0);
         crate::vcs_store::homes::count_untaken(state);
         decision.sealed.release_homed(state);
         Err(PushFailed::Unlanded(Unlanded::HomingUntaken))
@@ -4382,19 +4581,22 @@ impl<P> ReceivePack<P> {
   }
 
   /// Whether the edge must step out after `answer_step` to bring back a let-go window, run a
-  /// homing/landing carry task off the shard, or yield immediately to a sibling shard task
-  /// (`green_ready` materialization behind P2's door).
+  /// homing/landing carry task off the shard, wait for the bulk helpers its seal waits for
+  /// ([`Self::bring_back_waited`]), or yield immediately to a sibling shard task (`green_ready`
+  /// materialization behind P2's door).
   fn needs_edge_io(&self) -> bool {
-    let deciding_wait = matches!(
-      &self.answer,
-      AnswerState::Deciding(decision)
-        if decision.door.is_some()
+    let waits = match &self.answer {
+      AnswerState::Sealing(answer) => answer.sealing.is_waiting(),
+      AnswerState::Deciding(decision) => {
+        decision.door.is_some()
           || matches!(
             decision.homing,
-            Homing::NamesAsked { .. } | Homing::PairAsked { .. } | Homing::LandAsked(..)
+            Homing::NamesAsked { .. } | Homing::PairAsked(..) | Homing::LandAsked(..)
           )
-    );
-    deciding_wait || self.waits.peek().is_some()
+      }
+      _ => false,
+    };
+    waits || self.waits.peek().is_some()
   }
 
   /// Whether `answer_step_paced` should return `Answering::Turned` after a step (output produced,
@@ -4431,21 +4633,17 @@ impl<P> ReceivePack<P> {
         decision.homing = Homing::NamesWaiting(count);
         Some(Carry::HashNames(names, window))
       }
-      Homing::PairAsked {
-        names,
-        named,
-        pack,
-        packed,
-      } => {
+      Homing::PairAsked(pair) => {
         let Some(owner) = decision.sealed.owner_now() else {
-          decision.homing = Homing::PairAsked {
-            names,
-            named,
-            pack,
-            packed,
-          };
+          decision.homing = Homing::PairAsked(pair);
           return None;
         };
+        let HomingPair {
+          names,
+          named,
+          pack,
+          packed,
+        } = *pair;
         decision.homing = Homing::PairWaiting { named, packed };
         Some(Carry::HomePair { names, pack, owner })
       }
@@ -4548,8 +4746,8 @@ fn log_homed_short(
 /// rather than in their seal's turns. Format: a counter name.
 pub(crate) const PARALLEL_SORTED_ENTRIES: &str = "vcs.git.push.parallel_radix_sorted_entries";
 
-/// Counter: index tables of pushes' position rows built by the bulk helpers ([`parallel_write::SealHelpers`]) rather
-/// than in their seal's turns. Format: a counter name.
+/// Counter: index tables of pushes' object and position rows built by the bulk helpers
+/// ([`parallel_write::SealHelpers`]) rather than in their seal's turns. Format: a counter name.
 pub(crate) const PARALLEL_INDEX_TABLES: &str = "vcs.git.push.parallel_index_tables";
 
 /// Counter: windows of pushes' packs kept under a hash the bulk helpers made ([`parallel_write::PackHashing`]), the
@@ -4570,13 +4768,17 @@ pub(crate) const PUSH_UNLANDED: &str = "git_push.unlanded";
 /// ([`landed_in_one_message`]) rather than a sliced landing's six. Format: a counter name.
 pub(crate) const SMALL_SINGLE_MESSAGE_LANDS: &str = "vcs.git.push.small_single_message_lands";
 
-/// Counter: changesets forgotten because a home never published what it kept of them ([`landed_and_published`]).
-/// Format: a counter name.
+/// Counter: changesets forgotten because a home never published what it kept of them, or their push went away before one
+/// had ([`landed_and_published`]). Format: a counter name.
 pub(crate) const PUSH_UNHOMED_FORGOTTEN: &str = "vcs.git.push.unhomed_lands_forgotten";
 
 /// Counter: such changesets the store refused to forget, each logged: a row no record names, left for the store's own
 /// scrub. Format: a counter name.
 pub(crate) const PUSH_UNHOMED_KEPT: &str = "vcs.git.push.unhomed_lands_kept";
+
+/// Counter: the task forgetting the changesets this shard owes not started ([`forget_later`]): they wait for the next
+/// that is. Format: a counter name.
+pub(crate) const PUSH_FORGET_TASK_REFUSED: &str = "vcs.git.push.forget_task_refused";
 
 /// Counted most: the largest pack slab buffer one landing allocated ([`landed_in_pieces`],
 /// [`parallel_write::land_payload_parallel`]), at most
@@ -4985,12 +5187,14 @@ impl<P> Drop for ReceivePack<P> {
 /// reaching `Homing::Done` (S5d): until its names are put it holds nothing, and `Done` may already
 /// have committed its record holds, so neither is touched.
 fn release_homing_on_drop(state: &mut ShardState, sealed: &mut SealedPush, homing: Homing) {
+  let mut release_pair = |named: slates_vcs::ContentId, packed: slates_vcs::ContentId| {
+    sealed.release_unhomed(state, &named);
+    sealed.release_unhomed(state, &packed);
+    sealed.release_homed(state);
+  };
   match homing {
-    Homing::PairAsked { named, packed, .. } | Homing::PairWaiting { named, packed } => {
-      sealed.release_unhomed(state, &named.0);
-      sealed.release_unhomed(state, &packed.0);
-      sealed.release_homed(state);
-    }
+    Homing::PairAsked(pair) => release_pair(pair.named.0, pair.packed.0),
+    Homing::PairWaiting { named, packed } => release_pair(named.0, packed.0),
     Homing::LandDue(_) | Homing::LandAsked(_) | Homing::LandWaiting(_) | Homing::Unlanded(_) => {
       sealed.release_homed(state);
     }

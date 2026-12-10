@@ -3606,9 +3606,10 @@ impl GitPush {
   }
 
   /// Seals the push whole: [`GitPush::sealing`]'s turns run to their end in one step (a commit the server makes, whose
-  /// push is a version's few objects). Refused, the push is abandoned and its holds given back.
+  /// push is a version's few objects), all of it in them, since a step that waited for a helper would hold its shard.
+  /// Refused, the push is abandoned and its holds given back.
   pub(crate) fn seal(self, state: &mut ShardState) -> Result<SealedPush, GitRefused> {
-    let mut sealing = self.sealing(state)?;
+    let mut sealing = self.sealing_beside(state, None)?;
     loop {
       match sealing.turn(state, u64::MAX)? {
         SealTurn::More(more) => sealing = *more,
@@ -3619,10 +3620,19 @@ impl GitPush {
 
   /// The push's seal begun (A-722 part 4, `slates_git::store::Repository::sealing`): every commit's generation number,
   /// its parents read from the push or the repository (A-614), then its rows written for its landing to adopt (A-722
-  /// part 3), a turn at a time ([`SealingPush::turn`]), its sort and its position tables on the bulk helpers where the
+  /// part 3), a turn at a time ([`SealingPush::turn`]), its sort and its index's tables on the bulk helpers where the
   /// shard has any (`slates_git::store::Staging::helped_by`). Each append then admits its own moves
   /// ([`SealedPush::admit`]). Refused, the push is abandoned and its holds given back.
-  pub(crate) fn sealing(mut self, state: &mut ShardState) -> Result<SealingPush, GitRefused> {
+  pub(crate) fn sealing(self, state: &mut ShardState) -> Result<SealingPush, GitRefused> {
+    self.sealing_beside(state, crate::git_push::seal_helpers())
+  }
+
+  /// [`GitPush::sealing`] with `helpers`, or in its turns alone for none.
+  fn sealing_beside(
+    mut self,
+    state: &mut ShardState,
+    helpers: Option<Box<dyn slates_vcs::index::Helpers>>,
+  ) -> Result<SealingPush, GitRefused> {
     let repository = self.repository;
     let push = &mut self.push;
     let begun = within_budget(state, 0, |stores| match stores.git(repository) {
@@ -3632,7 +3642,7 @@ impl GitPush {
           .repository
           .sealing(content, push)
           .map(|staging| {
-            let helped = staging.helped_by(crate::git_push::seal_helpers());
+            let helped = staging.helped_by(helpers);
             (helped, store.repository.stage_room(push))
           })
           .map_err(GitRefused::Store)
@@ -3695,6 +3705,20 @@ pub(crate) enum SealTurn {
 }
 
 impl SealingPush {
+  /// Whether its last turn ended with nothing to do until a bulk helper ends a job of it: its turns wait for
+  /// [`SealingPush::poll_helped`].
+  pub(crate) fn is_waiting(&self) -> bool {
+    self.staging.is_waiting()
+  }
+
+  /// Ready once its next turn has something to do (`slates_git::store::Staging::poll_helped`).
+  pub(crate) fn poll_helped(
+    &mut self,
+    waiting: &mut core::task::Context<'_>,
+  ) -> core::task::Poll<()> {
+    self.staging.poll_helped(waiting)
+  }
+
   /// One turn of the seal, held to `ns` of the shard's clock and a unit at least, its rows' room lent. Refused, the push
   /// and its staging are given back.
   pub(crate) fn turn(mut self, state: &mut ShardState, ns: u64) -> Result<SealTurn, GitRefused> {

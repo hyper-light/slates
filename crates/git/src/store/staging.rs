@@ -11,10 +11,15 @@
 //! position.
 //!
 //! **Beside the shard.** Two parts of the work read nothing of the store: putting a pack's objects in the order of
-//! their ids, and building the tables of the position rows, which are all of one shape, so where each table is cut is
-//! known before any is built. Where the owner lends [`Helpers`] ([`Staging::helped_by`]) both run there, a bucket's or
-//! a table's worth a job, their answers taken in the order the jobs were handed while the turns go on; where it lends
-//! none, the same jobs' work runs in the turns. The order and the tables are the same either way.
+//! their ids, and building the run's tables, framed and hashed. Where the owner lends [`Helpers`]
+//! ([`Staging::helped_by`]) both run there, a bucket's or a table's worth a job, their answers taken in the order the
+//! jobs were handed while the turns go on; where it lends none, the same work runs in the turns. The position rows are
+//! all of one shape, so a table's worth of them is known by count and a job takes their ids alone; an object row's
+//! length is its own, and it names positions only the turns read, so the turns encode it and gather the rows up to
+//! where a table ends ([`TableRows`]). The last rows of objects, which fill no table, go to the run's own builder,
+//! where the first position rows join them. The order and the tables are the same either way, and whatever the helpers
+//! do meanwhile: their width is read afresh at each job, and one job goes out even where it is none, so a staging whose
+//! helpers are gone goes on as its own turns would.
 //!
 //! **Pacing.** Within one turn, units of a step run in place in adaptive batches sized from the measured clock rate so
 //! the shard clock is sampled O(log N) times per turn rather than once per object, while `quantum.ns == 0` still runs
@@ -29,9 +34,13 @@
 //! **Given back.** A staging refused gives back its fork and sorted-run builder; one abandoned before its end is given
 //! back by [`Staging::abandon`].
 
+use core::task::{Context, Poll};
+
 use slates_vcs::IndexRefused;
-use slates_vcs::index::{HelperAnswer, Helpers, SortedRunBuilder, Taken};
-use slates_vcs::{ContentId, ContentStore, Index, NewRow};
+use slates_vcs::index::{
+  HelperAnswer, HelperJob, Helpers, PrebuiltTable, SortedRunBuilder, TableRows, Taken,
+};
+use slates_vcs::{ContentId, ContentRefused, ContentStore, Index, NewRow};
 
 use super::super::hook_view::Quantum;
 use super::super::learn::Clock;
@@ -199,7 +208,7 @@ impl TurnPace {
         self.adapt(ran, elapsed, self.deadline.saturating_sub(now));
         return !self.allow_flush();
       }
-      BatchOutcome::FilterChunk => {}
+      BatchOutcome::OffStride => {}
       BatchOutcome::Transitioned => return now >= self.transition_cap,
       BatchOutcome::YieldForFlush | BatchOutcome::Waiting | BatchOutcome::Ended => return true,
     }
@@ -237,9 +246,10 @@ enum BatchOutcome {
   /// Stopped before a flushing row at batch start because insufficient quantum remains on this
   /// turn; yields immediately so the flush starts on a fresh turn.
   YieldForFlush,
-  /// Pre-warmed one bounded chunk (`store.window()` bytes) of table 0's [`KeyFilter`] while more
-  /// chunks remain; preserves `stride` and yields once the turn deadline is reached.
-  FilterChunk,
+  /// Executed one bounded unit of another kind than `stride` counts (a chunk of table 0's [`KeyFilter`] pre-warmed
+  /// while more remain, a table handed to a helper or adopted from one); preserves `stride` and yields once the turn
+  /// deadline is reached.
+  OffStride,
   /// Nothing to do until a helper ends a job: yields at once, its stride kept.
   Waiting,
   /// Executed one phase-transition, kind-transition, seal/pack/fork, or final filter-prep unit.
@@ -270,19 +280,30 @@ fn check_pre_flush(
   if ran > 0 {
     return Ok(PreFlush::Stop(BatchOutcome::BeforeFlush(ran)));
   }
-  if builder.flushed_tables() == 0 && builder.needs_filter_prep(store) {
-    let more = builder.prepare_filter_chunk(store, store.window())?;
-    let outcome = if more {
-      BatchOutcome::FilterChunk
-    } else {
-      BatchOutcome::Transitioned
-    };
+  if let Some(outcome) = warm_filter(store, builder)? {
     return Ok(PreFlush::Stop(outcome));
   }
   if !allow_flush {
     return Ok(PreFlush::Stop(BatchOutcome::YieldForFlush));
   }
   Ok(PreFlush::Push)
+}
+
+/// Pre-warms one bounded chunk of the [`KeyFilter`] the run's table 0 brings with it, where that table is still to come
+/// and the filter is longer than a window; none once it is ready.
+fn warm_filter(
+  store: &ContentStore,
+  builder: &mut SortedRunBuilder,
+) -> Result<Option<BatchOutcome>, StoreRefused> {
+  if builder.flushed_tables() > 0 || !builder.needs_filter_prep(store) {
+    return Ok(None);
+  }
+  let more = builder.prepare_filter_chunk(store, store.window())?;
+  Ok(Some(if more {
+    BatchOutcome::OffStride
+  } else {
+    BatchOutcome::Transitioned
+  }))
 }
 
 /// A push's seal and stage under way (module docs).
@@ -298,9 +319,11 @@ pub struct Staging {
   /// Measured elapsed nanoseconds of the most recent table flush, used by `TurnPace::allow_flush`
   /// so a flush never starts with less remaining quantum than the observed flush cost.
   flush_ns: u64,
-  /// The threads that sort its objects and build its position rows' tables beside the shard (module docs); none where
-  /// its turns do.
+  /// The threads that sort its objects and build its run's tables beside the shard (module docs); none where its turns
+  /// do.
   helpers: Option<Box<dyn Helpers>>,
+  /// Whether its last turn ended with nothing to do until a helper ends a job.
+  waiting: bool,
 }
 
 /// Outcome of inspecting one slot in [`Step::PositionRows`].
@@ -418,31 +441,32 @@ impl PositionCursor {
   }
 }
 
-/// The position rows whose tables the helpers build, from the row that began the first of them on.
-#[derive(Debug)]
-struct PositionsApart {
-  /// The rows a table holds.
-  rows: usize,
-  /// The position of the first row in `ids`.
-  first: u64,
-  /// The ids of the rows of the next table, in position order, as far as they are taken.
-  ids: Vec<ObjectId>,
-  /// Whether every row is taken.
-  taken: bool,
-  /// The tables out to be built.
+/// What a turn does next of a run's rows whose tables the helpers build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApartStep {
+  /// Gathers the next table's rows.
+  Gather,
+  /// Hands the rows gathered, a table's, to a helper.
+  Hand,
+  /// Waits for the oldest table out.
+  Wait,
+  /// Every row is gathered and every table handed over adopted: what is gathered still fills no table.
+  Rest,
+}
+
+/// The tables of a run out to be built by the helpers, in the run's order.
+#[derive(Debug, Default)]
+struct TablesOut {
+  /// How many are out.
   out: usize,
-  /// What the tables out charge the store until they are adopted, a window each: a table's most.
+  /// What they and the rows gathered for the next charge the store until they are adopted, a window each: a table's
+  /// most.
   charged: u64,
 }
 
-impl PositionsApart {
-  /// Whether the rows in `ids` are a table's: as many as fill one, or the last.
-  fn is_table(&self) -> bool {
-    !self.ids.is_empty() && (self.taken || self.ids.len() >= self.rows)
-  }
-
-  /// Charges `store` for one more table out: whether it may go. One always may, so a store with no room to spare
-  /// builds them one after another, as its own turns would.
+impl TablesOut {
+  /// Charges `store` for one more table: whether it may be made beside those out. One always may, so a store with no
+  /// room to spare builds them one after another, as its own turns would.
   fn admit(&mut self, store: &mut ContentStore) -> bool {
     let window = crate::to_u64(store.window());
     let charged = store.charge(window).is_ok();
@@ -450,6 +474,61 @@ impl PositionsApart {
       self.charged = self.charged.saturating_add(window);
     }
     charged || self.out == 0
+  }
+
+  /// Whether helpers `width` wide have room for one more table: one always, whatever their width ([`Helpers::hand`]).
+  fn has_room(&self, width: usize) -> bool {
+    self.out < width.max(1)
+  }
+
+  /// Hands `job`, which builds the next table, to `helpers`.
+  fn hand(&mut self, helpers: &mut (dyn Helpers + 'static), job: HelperJob) {
+    helpers.hand(job);
+    self.out = self.out.saturating_add(1);
+  }
+
+  /// Adopts the oldest table out into `builder`'s run, where its helper has built it: the rows it was gathered in,
+  /// emptied, or none where none is built yet.
+  fn adopt(
+    &mut self,
+    store: &mut ContentStore,
+    helpers: &mut (dyn Helpers + 'static),
+    builder: &mut SortedRunBuilder,
+  ) -> Result<Option<TableRows>, StoreRefused> {
+    if self.out == 0 {
+      return Ok(None);
+    }
+    let Some(answer) = answered(helpers)? else {
+      return Ok(None);
+    };
+    let HelperAnswer::Tables(tables, rows) = answer else {
+      return Err(IndexRefused::LayerMissing.into());
+    };
+    self.out = self.out.saturating_sub(1);
+    self.give_back(store, false)?;
+    for table in &tables? {
+      self.adopt_one(store, builder, table)?;
+    }
+    Ok(Some(rows))
+  }
+
+  /// Adopts `table` into `builder`'s run. A store with no room for it beside what the tables still out charge lets
+  /// those charges go first, so it refuses nothing the turns alone would have put there.
+  fn adopt_one(
+    &mut self,
+    store: &mut ContentStore,
+    builder: &mut SortedRunBuilder,
+    table: &PrebuiltTable,
+  ) -> Result<(), StoreRefused> {
+    let table = core::slice::from_ref(table);
+    match builder.adopt_prebuilt_tables(store, table) {
+      Err(IndexRefused::Content(ContentRefused::OverBudget { .. })) if self.charged > 0 => {
+        self.give_back(store, true)?;
+        builder.adopt_prebuilt_tables(store, table)?;
+      }
+      adopted => adopted?,
+    }
+    Ok(())
   }
 
   /// Gives back what one table out charged, as it is adopted, or every one's where `all` are given up.
@@ -464,6 +543,176 @@ impl PositionsApart {
       .discharge(given)
       .map_err(|refused| IndexRefused::from(refused).into())
   }
+}
+
+/// The position rows whose tables the helpers build, from the row that began the first of them on.
+#[derive(Debug)]
+struct PositionsApart {
+  /// The rows a table holds.
+  rows: usize,
+  /// The position of the first row in `ids`.
+  first: u64,
+  /// The ids of the rows of the next table, in position order, as far as they are taken.
+  ids: Vec<ObjectId>,
+  /// Whether every row is taken.
+  taken: bool,
+  /// The tables out to be built.
+  tables: TablesOut,
+}
+
+impl PositionsApart {
+  /// What comes next, the helpers `width` wide. Every row is in a table adopted at [`ApartStep::Rest`]: none is left
+  /// gathered, to be taken, or out.
+  fn next(&mut self, store: &mut ContentStore, width: usize) -> ApartStep {
+    if !self.taken && self.ids.len() < self.rows {
+      return ApartStep::Gather;
+    }
+    if self.ids.is_empty() {
+      return if self.taken && self.tables.out == 0 {
+        ApartStep::Rest
+      } else {
+        ApartStep::Wait
+      };
+    }
+    if self.tables.has_room(width) && self.tables.admit(store) {
+      ApartStep::Hand
+    } else {
+      ApartStep::Wait
+    }
+  }
+}
+
+/// The object rows whose tables the helpers build: each encoded by the turns, in the ids' order, and gathered up to
+/// where its table ends.
+#[derive(Debug, Default)]
+struct ObjectsApart {
+  /// The rows gathered for the next table.
+  rows: TableRows,
+  /// Whether they fill it: the next object's row begins the table after it.
+  full: bool,
+  /// Of the last rows, which fill no table, how many the run's own builder has.
+  rest: usize,
+  /// The emptied rows of a table adopted, for their buffers to gather the next.
+  spare: TableRows,
+  /// The tables out to be built.
+  tables: TablesOut,
+}
+
+impl ObjectsApart {
+  /// What comes next, the helpers `width` wide, with objects still to encode where `more`.
+  fn next(&mut self, store: &mut ContentStore, (more, width): (bool, usize)) -> ApartStep {
+    if self.full {
+      return if self.tables.has_room(width) {
+        ApartStep::Hand
+      } else {
+        ApartStep::Wait
+      };
+    }
+    if more {
+      return if !self.rows.is_empty() || self.tables.admit(store) {
+        ApartStep::Gather
+      } else {
+        ApartStep::Wait
+      };
+    }
+    if self.tables.out > 0 {
+      ApartStep::Wait
+    } else {
+      ApartStep::Rest
+    }
+  }
+
+  /// Gathers `row`, or ends the table before it: what ends the batch, `ran` units in, where the table is full.
+  fn gather(
+    &mut self,
+    window: usize,
+    row: NewRow<'_>,
+    ran: usize,
+  ) -> Result<Option<BatchOutcome>, StoreRefused> {
+    self.full = !self.rows.gather(window, row)?;
+    Ok(self.full.then(|| BatchOutcome::Worked(ran.max(1))))
+  }
+
+  /// Hands the rows gathered to `helpers`, to build the table they fill of a store of `window` bytes.
+  fn hand(&mut self, window: usize, helpers: &mut (dyn Helpers + 'static)) {
+    let mut rows = core::mem::replace(&mut self.rows, core::mem::take(&mut self.spare));
+    self.full = false;
+    self.tables.hand(
+      helpers,
+      Box::new(move || {
+        let built = rows.build(window);
+        rows.clear();
+        HelperAnswer::Tables(built, rows)
+      }),
+    );
+  }
+
+  /// Gives up to `stride` of the last rows to the run's own `builder`, every table before them adopted: how many, none
+  /// once it has them all.
+  fn give_rest(
+    &mut self,
+    store: &mut ContentStore,
+    builder: &mut SortedRunBuilder,
+    stride: usize,
+  ) -> Result<usize, StoreRefused> {
+    // The builder charges each row it takes, in place of what the gathered ones were charged for.
+    self.tables.give_back(store, true)?;
+    let mut ran = 0_usize;
+    while ran < stride
+      && let Some(row) = self.rows.row(self.rest)
+    {
+      builder.push(store, row)?;
+      self.rest = self.rest.saturating_add(1);
+      ran = ran.saturating_add(1);
+    }
+    Ok(ran)
+  }
+}
+
+/// Where the turns put the object rows they encode.
+enum RowSink<'a> {
+  /// The run's builder, which flushes a table as the next row would pass it.
+  Run(&'a mut SortedRunBuilder),
+  /// The rows of the next table, for a helper to build it.
+  Apart(&'a mut ObjectsApart),
+}
+
+impl RowSink<'_> {
+  /// Takes `row`, `ran` units into a batch that may flush a table where `allow_flush`; or leaves it, and answers what
+  /// ends the batch before it.
+  fn take(
+    &mut self,
+    store: &mut ContentStore,
+    row: NewRow<'_>,
+    (ran, allow_flush): (usize, bool),
+  ) -> Result<Option<BatchOutcome>, StoreRefused> {
+    let builder = match self {
+      RowSink::Run(builder) => builder,
+      RowSink::Apart(apart) => return apart.gather(store.window(), row, ran),
+    };
+    let lengths = (row.key.len(), row.contents.len(), row.payload.len());
+    if let PreFlush::Stop(outcome) = check_pre_flush(store, builder, lengths, (ran, allow_flush))? {
+      return Ok(Some(outcome));
+    }
+    builder.push(store, row)?;
+    Ok(None)
+  }
+
+  /// The tables flushed here so far: none where the helpers build them.
+  fn flushed_tables(&self) -> u64 {
+    match self {
+      RowSink::Run(builder) => builder.flushed_tables(),
+      RowSink::Apart(_) => 0,
+    }
+  }
+}
+
+/// The buffers the turns encode an object row in, reused from row to row: its payload, and a commit's parents'
+/// positions.
+#[derive(Debug, Default)]
+struct RowBuffers {
+  payload: Vec<u8>,
+  parents: Vec<u64>,
 }
 
 /// A staging's step.
@@ -544,10 +793,10 @@ enum Step {
     fork: Index,
     /// Streaming sorted-run builder flushing full tables directly to the store.
     builder: SortedRunBuilder,
-    /// Reused row-payload scratch buffer avoiding per-object `Vec<u8>` allocations.
-    payload_buf: Vec<u8>,
-    /// Reused commit-parent position buffer avoiding per-commit `Vec<u64>` allocations.
-    parents_buf: Vec<u64>,
+    /// The rows whose tables the helpers build; none where the turns do. Boxed, since no other step is as large.
+    apart: Option<Box<ObjectsApart>>,
+    /// What each row is encoded in.
+    buffers: RowBuffers,
   },
   /// Pass 2: each new object's `b'p'` row streamed in ascending position order (by `kinds`) into
   /// `builder`.
@@ -596,12 +845,26 @@ impl Clock for Unbounded {
 }
 
 impl Staging {
-  /// The staging with `helpers` to sort its objects and build its position rows' tables beside the shard (module docs);
-  /// none, or helpers of no width, leaves both to its turns.
+  /// The staging with `helpers` to sort its objects and build its run's tables beside the shard (module docs); none, or
+  /// helpers of no width, leaves both to its turns.
   pub fn helped_by(self, helpers: Option<Box<dyn Helpers>>) -> Staging {
     Staging {
       helpers: helpers.filter(|helpers| helpers.width() > 0),
       ..self
+    }
+  }
+
+  /// Whether its last turn ended with nothing to do until a helper ends a job: the turns after it do nothing either
+  /// until [`Staging::poll_helped`] is ready.
+  pub fn is_waiting(&self) -> bool {
+    self.waiting
+  }
+
+  /// Ready once the staging's next turn has something to do ([`Helpers::poll_ended`]).
+  pub fn poll_helped(&mut self, waiting: &mut Context<'_>) -> Poll<()> {
+    match self.helpers.as_deref_mut().filter(|_| self.waiting) {
+      Some(helpers) => helpers.poll_ended(waiting),
+      None => Poll::Ready(()),
     }
   }
 
@@ -667,22 +930,33 @@ fn abandon_step(step: &mut Step, store: &mut ContentStore) -> Result<(), StoreRe
       builder,
       apart,
       ..
-    } => {
-      let charged = apart.map_or(Ok(()), |mut apart| apart.give_back(store, true));
-      let run = builder.abort(store).and(fork.release(store));
-      charged.and(run.map_err(StoreRefused::from))
-    }
-    Step::Rows { fork, builder, .. } | Step::Sealing { fork, builder, .. } => {
-      let first = builder.abort(store);
-      let second = fork.release(store);
-      first.and(second).map_err(StoreRefused::from)
-    }
+    } => abandon_run(store, (fork, builder), apart.map(|apart| apart.tables)),
+    Step::Rows {
+      fork,
+      builder,
+      apart,
+      ..
+    } => abandon_run(store, (fork, builder), apart.map(|apart| apart.tables)),
+    Step::Sealing { fork, builder, .. } => abandon_run(store, (fork, builder), None),
     Step::Ordering { .. }
     | Step::Generations { .. }
     | Step::Packing
     | Step::Forking
     | Step::Ended => Ok(()),
   }
+}
+
+/// Gives back a run under way: what its `tables` out charge, its builder's holds and charges, and its fork. Goes on past
+/// a refusal and answers the first.
+fn abandon_run(
+  store: &mut ContentStore,
+  (fork, builder): (Index, SortedRunBuilder),
+  tables: Option<TablesOut>,
+) -> Result<(), StoreRefused> {
+  let charged = tables.map_or(Ok(()), |mut tables| tables.give_back(store, true));
+  let built = builder.abort(store);
+  let forked = fork.release(store);
+  charged.and(built.and(forked).map_err(StoreRefused::from))
 }
 
 impl Repository {
@@ -710,6 +984,7 @@ impl Repository {
       stride: 1,
       flush_ns: 0,
       helpers: None,
+      waiting: false,
     })
   }
 
@@ -732,6 +1007,7 @@ impl Repository {
       stride: 1,
       flush_ns: 0,
       helpers: None,
+      waiting: false,
     })
   }
 
@@ -764,6 +1040,7 @@ impl Repository {
           return Err(refused);
         }
       };
+      staging.waiting = matches!(outcome, BatchOutcome::Waiting);
       if matches!(outcome, BatchOutcome::Ended) {
         staging.stride = 1;
         return Ok(true);
@@ -810,7 +1087,10 @@ impl Repository {
       Step::Packing => packing_step(store, push, step),
       Step::Forking => self.forking_step(store, push, step),
       Step::Fresh { .. } => self.fresh_batch(store, push, step, stride),
-      Step::Positions { .. } => positions_batch(step, stride),
+      Step::Positions { .. } => positions_batch(step, (stride, helpers.is_some())),
+      Step::Rows { apart: Some(_), .. } => {
+        self.rows_apart_batch(store, push, (step, helpers), stride)
+      }
       Step::Rows { .. } => self.rows_batch(store, push, step, (stride, allow_flush)),
       Step::PositionRows { apart: Some(_), .. } => positions_apart_batch(store, (step, helpers)),
       Step::PositionRows { .. } => {
@@ -1059,37 +1339,91 @@ impl Repository {
     step: &mut Step,
     budget: (usize, bool),
   ) -> Result<BatchOutcome, StoreRefused> {
+    match self.encode_rows(store, push, step, budget)? {
+      Some(outcome) => Ok(outcome),
+      None => transition_after_object_rows(step),
+    }
+  }
+
+  /// [`Self::rows_batch`] where the helpers build the tables: the oldest one built adopted into the run, the rows of the
+  /// next encoded and gathered, or those that fill it handed over; then the last rows, which fill none, given to the
+  /// run's builder. The run's first table brings its filter with it, pre-warmed before the first row is gathered.
+  fn rows_apart_batch(
+    &self,
+    store: &mut ContentStore,
+    push: &mut Push,
+    (step, helpers): (&mut Step, Beside<'_>),
+    stride: usize,
+  ) -> Result<BatchOutcome, StoreRefused> {
     let Step::Rows {
       fresh,
       at,
-      positions,
       builder,
-      payload_buf,
-      parents_buf,
+      apart: Some(apart),
       ..
     } = step
     else {
       return Ok(BatchOutcome::Ended);
     };
-    let outcome = match (!push.has_loose(), push.stored_pack()) {
-      (true, Some((pack_id, _))) => self.rows_placed_batch(
-        store,
-        push,
-        pack_id,
-        (fresh, at, positions, builder, payload_buf, parents_buf),
-        budget,
-      )?,
-      _ => self.rows_mixed_batch(
-        store,
-        push,
-        (fresh, at, positions, builder, payload_buf, parents_buf),
-        budget,
-      )?,
-    };
-    if let Some(outcome) = outcome {
+    let helpers = helpers.ok_or(IndexRefused::LayerMissing)?;
+    if *at == 0
+      && let Some(outcome) = warm_filter(store, builder)?
+    {
       return Ok(outcome);
     }
-    transition_after_object_rows(step)
+    if let Some(rows) = apart.tables.adopt(store, helpers, builder)? {
+      apart.spare = rows;
+      return Ok(BatchOutcome::OffStride);
+    }
+    match apart.next(store, (*at < fresh.len(), helpers.width())) {
+      ApartStep::Wait => Ok(BatchOutcome::Waiting),
+      ApartStep::Hand => {
+        apart.hand(store.window(), helpers);
+        Ok(BatchOutcome::OffStride)
+      }
+      ApartStep::Rest => match apart.give_rest(store, builder, stride)? {
+        0 => transition_after_object_rows(step),
+        ran => Ok(BatchOutcome::Worked(ran)),
+      },
+      ApartStep::Gather => {
+        let gathered = self.encode_rows(store, push, step, (stride, true))?;
+        Ok(gathered.unwrap_or(BatchOutcome::Transitioned))
+      }
+    }
+  }
+
+  /// Encodes the rows of up to `budget.0` objects from the next on into the step's [`RowSink`]: what ended the batch,
+  /// none once every object's row is encoded.
+  fn encode_rows(
+    &self,
+    store: &mut ContentStore,
+    push: &mut Push,
+    step: &mut Step,
+    budget: (usize, bool),
+  ) -> Result<Option<BatchOutcome>, StoreRefused> {
+    let Step::Rows {
+      fresh,
+      at,
+      positions,
+      builder,
+      apart,
+      buffers,
+      ..
+    } = step
+    else {
+      return Ok(Some(BatchOutcome::Ended));
+    };
+    let mut sink = match apart {
+      Some(apart) => RowSink::Apart(apart),
+      None => RowSink::Run(builder),
+    };
+    let into = (&mut sink, buffers);
+    match (!push.has_loose(), push.stored_pack()) {
+      (true, Some((pack_id, _))) => {
+        self.rows_placed_batch(store, push, pack_id, (fresh, at, positions), into, budget)
+      }
+      _ => self.rows_mixed_batch(store, push, (fresh, at, positions), into, budget),
+    }
   }
 
   /// Pack-only fast path for [`Self::rows_batch`]: starts directly at `fresh[*at]` via its exact
@@ -1101,14 +1435,8 @@ impl Repository {
     store: &mut ContentStore,
     push: &mut Push,
     pack_id: ContentId,
-    (fresh, at, positions, builder, payload_buf, parents_buf): (
-      &[FreshItem],
-      &mut usize,
-      &PositionMap,
-      &mut SortedRunBuilder,
-      &mut Vec<u8>,
-      &mut Vec<u64>,
-    ),
+    (fresh, at, positions): (&[FreshItem], &mut usize, &PositionMap),
+    (sink, buffers): (&mut RowSink<'_>, &mut RowBuffers),
     (stride, allow_flush): (usize, bool),
   ) -> Result<Option<BatchOutcome>, StoreRefused> {
     let Some(first_item) = fresh.get(*at).copied() else {
@@ -1118,7 +1446,7 @@ impl Repository {
     let mut ran = 0usize;
     let mut has_external = false;
     let mut stop = None;
-    let flushed_before = builder.flushed_tables();
+    let flushed_before = sink.flushed_tables();
     {
       let mut placed_iter = push.placed_after(cursor.as_ref());
       while ran < stride {
@@ -1143,7 +1471,7 @@ impl Repository {
           push,
           positions,
           (item, pack_id, len, Some(entry)),
-          (builder, payload_buf, parents_buf),
+          (sink, buffers),
           (ran, allow_flush),
         )? {
           stop = Some(outcome);
@@ -1152,7 +1480,7 @@ impl Repository {
         has_external |= external_ref;
         *at = at.saturating_add(1);
         ran = ran.saturating_add(1);
-        if builder.flushed_tables() > flushed_before {
+        if sink.flushed_tables() > flushed_before {
           break;
         }
       }
@@ -1160,7 +1488,7 @@ impl Repository {
     if has_external {
       push.note_external_ref_deltas(true);
     }
-    let flushed = builder.flushed_tables() > flushed_before;
+    let flushed = sink.flushed_tables() > flushed_before;
     Ok(stop.or_else(|| batch_progress(ran, flushed)))
   }
 
@@ -1187,18 +1515,12 @@ impl Repository {
     &self,
     store: &mut ContentStore,
     push: &mut Push,
-    (fresh, at, positions, builder, payload_buf, parents_buf): (
-      &[FreshItem],
-      &mut usize,
-      &PositionMap,
-      &mut SortedRunBuilder,
-      &mut Vec<u8>,
-      &mut Vec<u64>,
-    ),
+    (fresh, at, positions): (&[FreshItem], &mut usize, &PositionMap),
+    (sink, buffers): (&mut RowSink<'_>, &mut RowBuffers),
     (stride, allow_flush): (usize, bool),
   ) -> Result<Option<BatchOutcome>, StoreRefused> {
     let mut ran = 0usize;
-    let flushed_before = builder.flushed_tables();
+    let flushed_before = sink.flushed_tables();
     while ran < stride {
       let Some(item) = fresh.get(*at).copied() else {
         break;
@@ -1212,31 +1534,28 @@ impl Repository {
         push,
         positions,
         (item, content, held.len, pack),
-        (builder, payload_buf, parents_buf),
+        (sink, buffers),
         (ran, allow_flush),
       )? {
         return Ok(Some(outcome));
       }
       *at = at.saturating_add(1);
       ran = ran.saturating_add(1);
-      if builder.flushed_tables() > flushed_before {
+      if sink.flushed_tables() > flushed_before {
         break;
       }
     }
-    Ok(batch_progress(
-      ran,
-      builder.flushed_tables() > flushed_before,
-    ))
+    Ok(batch_progress(ran, sink.flushed_tables() > flushed_before))
   }
 
-  /// Encodes `object`'s `b'o'` row into `payload_buf` and returns its stack key.
+  /// Encodes `object`'s `b'o'` row's payload into `buffers` and returns its stack key.
   fn encode_object_row(
     &self,
     store: &ContentStore,
     push: &Push,
     positions: &PositionMap,
     (object, len, offset): (FreshItem, u64, Option<InPackFresh>),
-    (payload_buf, parents_buf): (&mut Vec<u8>, &mut Vec<u64>),
+    RowBuffers { payload, parents }: &mut RowBuffers,
   ) -> Result<rows::RowKey, StoreRefused> {
     let FreshItem { id, kind, position } = object;
     let pack = match offset {
@@ -1258,46 +1577,31 @@ impl Repository {
       None
     };
     let commit = self
-      .commit_parts_into(store, push, positions, (&id, kind), parents_buf)?
-      .map(|(tree, date, generation)| (tree, date, generation, parents_buf.as_slice()));
-    rows::encode_parts_into((kind, len, position), pack, commit, tag_target, payload_buf);
+      .commit_parts_into(store, push, positions, (&id, kind), parents)?
+      .map(|(tree, date, generation)| (tree, date, generation, parents.as_slice()));
+    rows::encode_parts_into((kind, len, position), pack, commit, tag_target, payload);
     Ok(rows::object_key(&id))
   }
 
-  /// Encodes `object`'s `b'o'` row, checks pre-flush pacing / table-0 filter pre-warming, and
-  /// pushes it into `builder`. Returns `Some(outcome)` when pre-flush pacing stops the batch
-  /// before pushing.
+  /// Encodes `object`'s `b'o'` row and puts it in `sink`. Returns `Some(outcome)` when what it meets
+  /// there (pre-flush pacing, table-0 filter pre-warming, a full table) stops the batch before it.
   fn try_push_object_row(
     &self,
     store: &mut ContentStore,
     push: &Push,
     positions: &PositionMap,
     (object, content, len, offset): (FreshItem, ContentId, u64, Option<InPackFresh>),
-    (builder, payload_buf, parents_buf): (&mut SortedRunBuilder, &mut Vec<u8>, &mut Vec<u64>),
+    (sink, buffers): (&mut RowSink<'_>, &mut RowBuffers),
     pacing: (usize, bool),
   ) -> Result<Option<BatchOutcome>, StoreRefused> {
-    let key = self.encode_object_row(
-      store,
-      push,
-      positions,
-      (object, len, offset),
-      (payload_buf, parents_buf),
-    )?;
-    if let PreFlush::Stop(outcome) =
-      check_pre_flush(store, builder, (key.len(), 1, payload_buf.len()), pacing)?
-    {
-      return Ok(Some(outcome));
-    }
+    let key = self.encode_object_row(store, push, positions, (object, len, offset), buffers)?;
     let contents = [content];
-    builder.push(
-      store,
-      NewRow {
-        key: &key,
-        contents: &contents,
-        payload: payload_buf,
-      },
-    )?;
-    Ok(None)
+    let row = NewRow {
+      key: &key,
+      contents: &contents,
+      payload: &buffers.payload,
+    };
+    sink.take(store, row, pacing)
   }
 }
 
@@ -1363,7 +1667,8 @@ fn ordering_batch(
 }
 
 /// One unit of [`Step::Ordering`] on the helpers: an answer taken, its places after those before it, or buckets of
-/// `least` objects at least handed over. None once every object is sorted.
+/// `least` objects at least handed over, one job at a time where the helpers have no width now. None once every object
+/// is sorted: no bucket is left and no job out.
 fn order_beside(
   helpers: &mut (dyn Helpers + 'static),
   order: &mut RadixOrder,
@@ -1380,7 +1685,7 @@ fn order_beside(
     *out = out.saturating_sub(1);
     return Ok(Some(BatchOutcome::Worked(1)));
   }
-  if *out < helpers.width()
+  if *out < helpers.width().max(1)
     && let Some(buckets) = order.next_buckets(least)
   {
     helpers.hand(Box::new(move || {
@@ -1394,8 +1699,8 @@ fn order_beside(
 
 /// One unit of [`Step::PositionRows`] once its tables are built by the helpers: the oldest table built adopted into the
 /// run, or the ids of the next one's rows taken and, once they fill it or are the last, handed over. The rows are all of
-/// one shape, so a table is cut after as many as the serial builder would put in it, and the run is the same. Then
-/// seals.
+/// one shape, so a table is cut after as many as the serial builder would put in it, and the run is the same. Seals once
+/// every row is in a table adopted.
 fn positions_apart_batch(
   store: &mut ContentStore,
   (step, helpers): (&mut Step, Beside<'_>),
@@ -1412,31 +1717,23 @@ fn positions_apart_batch(
     return Ok(BatchOutcome::Ended);
   };
   let helpers = helpers.ok_or(IndexRefused::LayerMissing)?;
-  if apart.out > 0
-    && let Some(answer) = answered(helpers)?
-  {
-    let HelperAnswer::Tables(tables) = answer else {
-      return Err(IndexRefused::LayerMissing.into());
-    };
-    apart.out = apart.out.saturating_sub(1);
-    apart.give_back(store, false)?;
-    builder.adopt_prebuilt_tables(store, &tables?)?;
-    return Ok(BatchOutcome::Worked(1));
+  if apart.tables.adopt(store, helpers, builder)?.is_some() {
+    return Ok(BatchOutcome::OffStride);
   }
-  if !apart.taken && !apart.is_table() {
-    // Derived: the slots of a table's rows were they of one kind, a kind's worth at most passed over a row.
-    let slots = apart.rows.saturating_mul(KIND_COUNT);
-    apart.taken = cursor.collect(fresh, kinds, &mut apart.ids, (apart.rows, slots));
-    return Ok(BatchOutcome::Worked(1));
+  match apart.next(store, helpers.width()) {
+    ApartStep::Gather => {
+      // Derived: the slots of a table's rows were they of one kind, a kind's worth at most passed over a row.
+      let slots = apart.rows.saturating_mul(KIND_COUNT);
+      apart.taken = cursor.collect(fresh, kinds, &mut apart.ids, (apart.rows, slots));
+      Ok(BatchOutcome::Worked(1))
+    }
+    ApartStep::Hand => {
+      hand_positions(store.window(), helpers, apart);
+      Ok(BatchOutcome::OffStride)
+    }
+    ApartStep::Wait => Ok(BatchOutcome::Waiting),
+    ApartStep::Rest => Ok(transition_to_sealing(step)),
   }
-  if apart.is_table() && apart.out < helpers.width() && apart.admit(store) {
-    hand_positions(store.window(), helpers, apart);
-    return Ok(BatchOutcome::Worked(1));
-  }
-  if apart.out > 0 {
-    return Ok(BatchOutcome::Waiting);
-  }
-  Ok(transition_to_sealing(step))
 }
 
 /// Hands the rows `apart` has taken to `helpers`, to build the table they fill.
@@ -1448,14 +1745,17 @@ fn hand_positions(
   let ids = core::mem::take(&mut apart.ids);
   let first = apart.first;
   apart.first = first.saturating_add(crate::to_u64(ids.len()));
-  apart.out = apart.out.saturating_add(1);
-  helpers.hand(Box::new(move || {
-    let positions = (first..).zip(&ids);
-    HelperAnswer::Tables(SortedRunBuilder::build_tables_for_slice(
-      window,
-      positions.map(|(position, id)| (rows::position_key(position), &[][..], id.as_bytes())),
-    ))
-  }));
+  apart.tables.hand(
+    helpers,
+    Box::new(move || {
+      let positions = (first..).zip(&ids);
+      let built = SortedRunBuilder::build_tables_for_slice(
+        window,
+        positions.map(|(position, id)| (rows::position_key(position), &[][..], id.as_bytes())),
+      );
+      HelperAnswer::Tables(built, TableRows::default())
+    }),
+  );
 }
 
 /// Transitions [`Step::Rows`] to [`Step::PositionRows`] (dropping object-row scratch buffers),
@@ -1594,8 +1894,7 @@ fn positions_apart(
     first: next.position,
     ids: Vec::new(),
     taken: false,
-    out: 0,
-    charged: 0,
+    tables: TablesOut::default(),
   })
 }
 
@@ -1640,8 +1939,12 @@ fn packing_step(
   Ok(BatchOutcome::Transitioned)
 }
 
-/// Executes up to `stride` position-assignment units in place, or begins [`Step::Rows`].
-fn positions_batch(step: &mut Step, stride: usize) -> Result<BatchOutcome, StoreRefused> {
+/// Executes up to `stride` position-assignment units in place, or begins [`Step::Rows`], its tables built by the
+/// helpers where the staging has any (`helped`).
+fn positions_batch(
+  step: &mut Step,
+  (stride, helped): (usize, bool),
+) -> Result<BatchOutcome, StoreRefused> {
   let Step::Positions {
     fresh,
     at,
@@ -1698,23 +2001,32 @@ fn positions_batch(step: &mut Step, stride: usize) -> Result<BatchOutcome, Store
     positions,
     fork,
     builder: SortedRunBuilder::new(expected_rows),
-    payload_buf: Vec::new(),
-    parents_buf: Vec::new(),
+    apart: helped.then(Box::default),
+    buffers: RowBuffers::default(),
   };
   Ok(BatchOutcome::Transitioned)
 }
 
 /// One unit of [`Step::Sealing`]: flushes the final buffered table of `builder` into `fork` and
-/// publishes [`Staged`].
+/// publishes [`Staged`]. A run without both rows of every object given a position is refused, never published.
 fn sealing_step(
   store: &mut ContentStore,
   push: &mut Push,
   step: &mut Step,
 ) -> Result<BatchOutcome, StoreRefused> {
-  let Step::Sealing { fork, builder, .. } = step else {
+  let Step::Sealing {
+    positions,
+    fork,
+    builder,
+    ..
+  } = step
+  else {
     return Ok(BatchOutcome::Ended);
   };
-  builder.finish_into(fork, store)?;
+  let rows = builder.finish_into(fork, store)?;
+  if rows != crate::to_u64(positions.len()).saturating_mul(ROWS_PER_OBJECT) {
+    return Err(IndexRefused::LayerMissing.into());
+  }
   let Step::Sealing {
     base,
     kinds,
@@ -3125,6 +3437,51 @@ mod tests {
     }
   }
 
+  /// Helpers that come and go, as a shard's bulk helpers do: four wide for the first `live` looks at their width, then
+  /// of none for good, or of none and four by turns where they revive. A job handed is answered whatever the width is by
+  /// then, as [`Helpers`] promises.
+  #[derive(Debug)]
+  struct FlickeringHelpers {
+    live: usize,
+    revives: bool,
+    looks: std::cell::Cell<usize>,
+    answers: std::collections::VecDeque<HelperAnswer>,
+  }
+
+  impl FlickeringHelpers {
+    /// Shape: how many jobs may be out while the helpers are there.
+    const WIDTH: usize = 4;
+
+    fn boxed(live: usize, revives: bool) -> Box<dyn Helpers> {
+      Box::new(FlickeringHelpers {
+        live,
+        revives,
+        looks: std::cell::Cell::new(0),
+        answers: std::collections::VecDeque::new(),
+      })
+    }
+  }
+
+  impl Helpers for FlickeringHelpers {
+    fn width(&self) -> usize {
+      let look = self.looks.get();
+      self.looks.set(look + 1);
+      let there = look < self.live || (self.revives && (look - self.live) % 2 == 1);
+      if there { Self::WIDTH } else { 0 }
+    }
+
+    fn hand(&mut self, job: slates_vcs::index::HelperJob) {
+      self.answers.push_back(job());
+    }
+
+    fn take(&mut self) -> Taken {
+      self
+        .answers
+        .pop_front()
+        .map_or(Taken::Running, Taken::Answered)
+    }
+  }
+
   /// What a staging of the same push leaves: its rows, its run's tables, the positions it gave and what the store then
   /// holds and counts.
   type StagedRun = (
@@ -3134,23 +3491,39 @@ mod tests {
     (u64, u64, u64, slates_vcs::ContentCensus),
   );
 
-  /// `objects` pushed in the order given, sealed and staged a turn of `quantum_ns` at a time with `helpers`: what it
-  /// left, and the tables put under the identity helpers built them with.
+  /// `objects` pushed in the order given in a pack, sealed and staged a turn of `quantum_ns` at a time with `helpers`:
+  /// what it left, and the tables put under the identity helpers built them with.
   fn staged_with(
     objects: &[FixtureObject],
     helpers: Option<Box<dyn Helpers>>,
     quantum_ns: u64,
   ) -> (StagedRun, u64) {
+    staged_in(TEST_BUDGET, (objects, true), helpers, quantum_ns).unwrap()
+  }
+
+  /// [`staged_with`] in a store of `budget`, the objects in a pack where `packed` and each held whole otherwise; or the
+  /// staging's refusal, everything given back.
+  fn staged_in(
+    budget: u64,
+    (objects, packed): (&[FixtureObject], bool),
+    helpers: Option<Box<dyn Helpers>>,
+    quantum_ns: u64,
+  ) -> Result<(StagedRun, u64), StoreRefused> {
     let mut store = ContentStore::new(TEST_BUDGET, TEST_WINDOW).unwrap();
     let mut repo = Repository::new(ObjectFormat::Sha1);
-    let mut push = admit_packed_objects(&mut store, objects);
+    let mut push = if packed {
+      admit_packed_objects(&mut store, objects)
+    } else {
+      admit_objects(&mut store, &repo, objects)
+    };
+    store.set_budget(budget);
     let mut staging = repo
       .sealing(&mut store, &mut push)
       .unwrap()
       .helped_by(helpers);
     let mut clock = StepClock(0);
-    while !repo
-      .stage_turn(
+    loop {
+      let turn = repo.stage_turn(
         &mut store,
         &mut push,
         &mut staging,
@@ -3158,15 +3531,32 @@ mod tests {
           clock: &mut clock,
           ns: quantum_ns,
         },
-      )
-      .unwrap()
-    {}
+      );
+      match turn {
+        Ok(false) => {}
+        Ok(true) => break,
+        Err(refused) => {
+          push.abandon(&mut store).unwrap();
+          repo.release(&mut store).unwrap();
+          assert_eq!((store.len(), store.used(), store.charged()), (0, 0, 0));
+          return Err(refused);
+        }
+      }
+    }
     let staged = push.take_staged().unwrap();
-    let rows = staged
+    let rows: Vec<(Vec<u8>, Vec<u8>)> = staged
       .fork
       .iter(&store)
       .map(|row| (row.key().to_vec(), row.body().to_vec()))
       .collect();
+    for (key, body) in &rows {
+      let found = staged.fork.get(&store, key);
+      assert_eq!(
+        found.map(|row| row.body().to_vec()).as_ref(),
+        Some(body),
+        "every row is found by its key, through the run's filter"
+      );
+    }
     let tables = (
       staged.fork.run_tables(),
       [
@@ -3177,27 +3567,24 @@ mod tests {
     );
     let mut positions: Vec<_> = staged.positions.iter().map(|(id, at)| (*id, *at)).collect();
     positions.sort_unstable();
-    let pack = push.stored_pack().unwrap().0;
-    let held = (
-      store.used(),
-      store.charged(),
-      store.holders(&pack),
-      store.census(),
-    );
+    let holders = push
+      .stored_pack()
+      .map_or(0, |(pack, _)| store.holders(&pack));
+    let held = (store.used(), store.charged(), holders, store.census());
     let apart = store.counters().prehashed_tables;
     push.set_staged(staged);
     push.abandon(&mut store).unwrap();
     repo.release(&mut store).unwrap();
     assert_eq!((store.len(), store.used(), store.charged()), (0, 0, 0));
-    ((rows, tables, positions, held), apart)
+    Ok(((rows, tables, positions, held), apart))
   }
 
   /// W13.2-E item 3 (A-722, §4.17.2). Do: stage a push of more objects than the sort has buckets, of four kinds, its
   /// objects arriving in their own order and in the reverse of it, with no helpers, and with helpers one job and
   /// sixteen wide, each answer some asks late, in unit turns and in one. Expect: every staging leaves the same rows in
-  /// the ids' order, the same tables, positions, holds and charges, and its ids ascending whatever order they came in;
-  /// the position rows' tables built by the helpers where there are any, and none where there are none; nothing held
-  /// once the push is abandoned.
+  /// the ids' order, each found by its key, the same tables, positions, holds and charges, and its ids ascending
+  /// whatever order they came in; every table of objects' and positions' rows but the one that holds both built by the
+  /// helpers where there are any, and none where there are none; nothing held once the push is abandoned.
   #[test]
   fn radix_sort_and_parallel_sorted_run_match_serial_metadata_and_filter_oracle() {
     let mut objects = multi_kind_fixture("radix", 60, None);
@@ -3211,8 +3598,8 @@ mod tests {
     for ((key, _), id) in object_rows.iter().zip(&ids) {
       assert_eq!(key.get(1..), Some(id.as_bytes()), "the ids' order");
     }
-    let position_tables = u64::try_from(objects.len()).unwrap()
-      / u64::try_from(super::position_rows_a_table(TEST_WINDOW, 20).unwrap()).unwrap();
+    // The one table that holds the last objects' rows and the first positions' is the turns'.
+    let built_apart = tables.1[1] - 1;
     for (width, lag, quantum_ns) in [(1, 0, u64::MAX), (1, 3, 0), (16, 0, 0), (16, 5, u64::MAX)] {
       let helpers = || Some(Box::new(LateHelpers::new(width, lag)) as Box<dyn Helpers>);
       let (run, apart) = staged_with(&objects, helpers(), quantum_ns);
@@ -3222,7 +3609,7 @@ mod tests {
         (rows.clone(), tables.clone(), positions.clone(), held),
         "{label}"
       );
-      assert!(apart >= position_tables - 1, "{label}: {apart} built apart");
+      assert_eq!(apart, built_apart, "{label}: every other table built apart");
     }
     // The same objects the other way round lie elsewhere in their pack, so their rows differ, but not in order.
     objects.reverse();
@@ -3236,6 +3623,98 @@ mod tests {
       keys(&rows),
       "one order whatever came first"
     );
+  }
+
+  /// W13.2-E review R1, P1 (A-722, §4.17.2): a shard's helpers may all be gone at any look at their width. Do: stage a
+  /// push of more objects than the sort has buckets with helpers gone for good after one look, a few, and so on to past
+  /// the last job, and with helpers that come and go at every look. Expect: each staging leaves the rows, tables,
+  /// positions, holds and charges a staging with no helpers leaves, every object found by its name and by its position.
+  /// Red before: the first look at no width with position rows left sealed the run without them.
+  #[test]
+  fn dynamic_zero_helper_width_must_not_truncate_order_or_position_tables() {
+    let mut objects = multi_kind_fixture("flicker", 20, None);
+    objects.extend(make_sha1_blobs("flicker-blob", RADIX_BUCKETS));
+    let (serial, _) = staged_with(&objects, None, u64::MAX);
+    assert_eq!(
+      serial.0.len(),
+      2 * objects.len(),
+      "an object row and a position row an object"
+    );
+    // Past the most looks a staging takes: one a job of each kind, and one a wait.
+    for live in (1..2 * objects.len()).step_by(13) {
+      let (run, _) = staged_with(
+        &objects,
+        Some(FlickeringHelpers::boxed(live, false)),
+        u64::MAX,
+      );
+      assert_eq!(
+        run.0.len(),
+        serial.0.len(),
+        "gone after {live} looks: rows lost"
+      );
+      assert_eq!(run, serial, "gone after {live} looks");
+    }
+    for quantum_ns in [0, u64::MAX] {
+      let (run, _) = staged_with(
+        &objects,
+        Some(FlickeringHelpers::boxed(1, true)),
+        quantum_ns,
+      );
+      assert_eq!(run, serial, "coming and going, {quantum_ns} ns a turn");
+    }
+  }
+
+  /// W13.2-E item 3 beyond a pack. Do: stage a push of objects each held whole, of four kinds, with no helpers and with
+  /// helpers one job and sixteen wide. Expect: the same rows, tables, positions, holds and charges each way, its tables
+  /// built by the helpers where there are any.
+  #[test]
+  fn objects_held_whole_leave_the_same_tables_with_helpers() {
+    let mut objects = multi_kind_fixture("whole", 60, None);
+    objects.extend(make_sha1_blobs("whole-blob", RADIX_BUCKETS));
+    let loose = (objects.as_slice(), false);
+    let (serial, apart) = staged_in(TEST_BUDGET, loose, None, u64::MAX).unwrap();
+    assert_eq!(apart, 0);
+    for (width, lag, quantum_ns) in [(1, 2, u64::MAX), (16, 1, 0)] {
+      let helpers: Box<dyn Helpers> = Box::new(LateHelpers::new(width, lag));
+      let (run, apart) = staged_in(TEST_BUDGET, loose, Some(helpers), quantum_ns).unwrap();
+      assert_eq!(run, serial, "{width} wide");
+      assert!(apart > 0, "{width} wide: no table built apart");
+    }
+  }
+
+  /// W13.2-E item 3 in a store with no room to spare. Do: find the least budget a push's staging with no helpers is
+  /// taken in, then stage the same push in it with helpers one job and sixteen wide, and in one byte less. Expect: the
+  /// helpers' stagings are taken too and leave the same, what their tables out charge never standing in the way; a byte
+  /// less is refused typed either way, everything given back.
+  #[test]
+  fn helpers_take_every_budget_the_turns_alone_take() {
+    let objects = make_sha1_blobs("tight-blob", RADIX_BUCKETS + 40);
+    let pack = (objects.as_slice(), true);
+    let alone = |budget| staged_in(budget, pack, None, u64::MAX);
+    let (mut refused, mut taken) = (0, TEST_BUDGET);
+    while taken - refused > 1 {
+      let budget = refused + (taken - refused) / 2;
+      match alone(budget) {
+        Ok(_) => taken = budget,
+        Err(_) => refused = budget,
+      }
+    }
+    let (serial, _) = alone(taken).unwrap();
+    for width in [1, 16] {
+      let helpers = || Some(Box::new(LateHelpers::new(width, 1)) as Box<dyn Helpers>);
+      let (run, apart) = staged_in(taken, pack, helpers(), u64::MAX).unwrap();
+      assert_eq!(run, serial, "{width} wide");
+      assert!(apart > 0, "{width} wide: no table built apart");
+      assert!(
+        matches!(
+          staged_in(refused, pack, helpers(), u64::MAX),
+          Err(StoreRefused::Index(IndexRefused::Content(
+            ContentRefused::OverBudget { .. }
+          )))
+        ),
+        "{width} wide, a byte short"
+      );
+    }
   }
 
   /// W13.2-E item 3 abandoned. Do: stage a push a unit a turn with helpers whose answers come late, and abandon it at
@@ -3254,7 +3733,7 @@ mod tests {
     let out = |step: &super::Step| match step {
       super::Step::PositionRows {
         apart: Some(apart), ..
-      } => (apart.out, apart.charged),
+      } => (apart.tables.out, apart.tables.charged),
       _ => (0, 0),
     };
     step_until(&mut repo, &mut store, &mut push, &mut staging, |step| {

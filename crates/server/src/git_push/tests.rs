@@ -15464,12 +15464,13 @@ fn git_push_hashes_every_window_of_its_pack_on_the_bulk_helpers() {
 /// beside its commit, tree and file: past two tables of position rows at a 256 KiB window.
 const W13_2_E_OBJECTS: usize = 16_000;
 
-/// W13.2-E item 3 (A-722 part 3): a large push's objects are put in order and its position rows' tables built beside
-/// its shard, and the store it leaves is the one its own turns make. Do: push a commit of one file with
+/// W13.2-E item 3 (A-722 part 3): a large push's objects are put in order and its index's tables built beside its
+/// shard, and the store it leaves is the one its own turns make. Do: push a commit of one file with
 /// [`W13_2_E_OBJECTS`] more small blobs in its pack, as an edge drives it, to one repository with the shard's bulk
 /// helpers and to another with none. Expect: both land; where the shard has helpers every object of the first was
-/// ordered by them and some of its tables built by them, and neither of the second's; and each object stands at the
-/// same position, by type and then id, in both.
+/// ordered by them and every table but the one that holds both kinds of row built by them, and neither of the second's;
+/// every object is found by its name and by its position in both, at the same one; and the second's tables are the
+/// first's, byte for byte, so the store they share keeps no table more for it.
 #[test]
 fn git_push_orders_its_objects_and_builds_its_position_tables_on_the_bulk_helpers() {
   use slates_git::object_name::{Kind, name_of};
@@ -15507,6 +15508,12 @@ fn git_push_orders_its_objects_and_builds_its_position_tables_on_the_bulk_helper
             .map(|name| state.refusals.get(name).copied().unwrap_or(0))
         })
       };
+      let tables = |repository| {
+        on_state(|state| {
+          let (content, _) = state.vcs_stores.git_ref(repository).expect("its store");
+          content.census().tables
+        })
+      };
       let workers = crate::bulk_pool::batch_worker_slots();
       let mut sealed = Vec::new();
       for repository in [helped, alone] {
@@ -15518,6 +15525,7 @@ fn git_push_orders_its_objects_and_builds_its_position_tables_on_the_bulk_helper
         sealed.push((
           reasons(&received),
           [after[0] - before[0], after[1] - before[1]],
+          tables(repository),
         ));
       }
       let positions = [helped, alone].map(|repository| {
@@ -15527,6 +15535,8 @@ fn git_push_orders_its_objects_and_builds_its_position_tables_on_the_bulk_helper
             .iter()
             .map(|id| {
               let held = store.repository.object(content, id).expect("every object");
+              let there = store.repository.id_at(content, held.position);
+              assert_eq!(there, Some(*id), "found by its position too");
               held.position
             })
             .collect::<Vec<u64>>()
@@ -15548,6 +15558,10 @@ fn git_push_orders_its_objects_and_builds_its_position_tables_on_the_bulk_helper
     "no helper, nothing sealed beside the shard"
   );
   assert_eq!(positions[0], positions[1], "one order however it was made");
+  assert_eq!(
+    beside.2, alone.2,
+    "the same tables, so the store keeps none more for the second"
+  );
   if workers == 0 {
     eprintln!(
       "SKIPPED: this host leaves no CPU for a bulk helper, so none can seal beside the shard"
@@ -15556,5 +15570,409 @@ fn git_push_orders_its_objects_and_builds_its_position_tables_on_the_bulk_helper
   }
   let objects = u64::try_from(W13_2_E_OBJECTS).unwrap() + 3;
   assert_eq!(beside.1[0], objects, "every object ordered by the helpers");
-  assert!(beside.1[1] > 0, "tables built by the helpers");
+  assert!(beside.2 > 2, "{} tables", beside.2);
+  assert_eq!(
+    beside.1[1],
+    beside.2 - 1,
+    "every table built by them but the one of both kinds of row"
+  );
+}
+
+/// Polls `future` once: what it answered, none where it waits.
+async fn w13_2_e_polled_once<F: Future + ?Sized>(
+  mut future: core::pin::Pin<&mut F>,
+) -> Option<F::Output> {
+  core::future::poll_fn(|waiting| match future.as_mut().poll(waiting) {
+    core::task::Poll::Ready(output) => core::task::Poll::Ready(Some(output)),
+    core::task::Poll::Pending => core::task::Poll::Ready(None),
+  })
+  .await
+}
+
+/// `request` pushed to `repository` as an edge drives it up to its landing: the push, and the landing it asks of its
+/// edge.
+async fn w13_2_e_asked_to_land(
+  repository: RepositoryId,
+  request: &[u8],
+) -> (ReceivePack, Box<super::Landing>) {
+  let (_, mut push) = on_state(|state| started(state, repository));
+  on_state(|state| push.input(state, request)).expect("taken");
+  on_state(|state| push.end(state)).expect("ended");
+  loop {
+    let step = on_state(|state| push.answer_step(state, &mut Vec::new())).expect("a step");
+    assert!(
+      matches!(step, Answering::Turned),
+      "answered before it landed"
+    );
+    push.bring_back_waited().await;
+    slates_rt::futures::yield_now().await;
+    match push.take_homing() {
+      Some(super::Carry::Land(landing)) => return (push, landing),
+      Some(asked) => {
+        let (origin, shards) = on_state(|state| (state.shard, state.shards.clone()));
+        let carried = super::carry(origin, &shards, asked).await;
+        on_state(|state| push.homed(state, carried));
+      }
+      None => {}
+    }
+  }
+}
+
+/// The sequences of `repository`'s changesets on the node's store: asked of its thread behind whatever was asked before.
+async fn w13_2_e_changesets(
+  disk: &slates_store::owner::StoreHandle,
+  repository: RepositoryId,
+) -> Vec<u64> {
+  disk
+    .changesets(u128::from_be_bytes(repository.bytes), 0, usize::MAX)
+    .await
+    .expect("the store's rows")
+    .iter()
+    .map(|landed| landed.sequence)
+    .collect()
+}
+
+/// When [`w13_2_e_cut_landing`] drops a landing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum W132ECut {
+  /// Once the store is asked for it.
+  Asked,
+  /// Once the store has also answered that it landed.
+  Answered,
+  /// As [`W132ECut::Answered`], the landing and its homes' publication driven with nothing to forget it: the fault
+  /// itself, so a test that passes without meeting it is seen.
+  Unguarded,
+}
+
+/// `landing` driven as `cut` has it driven, its homes never answering whether they published what they kept.
+fn w13_2_e_landing(
+  cut: W132ECut,
+  landing: Box<super::Landing>,
+) -> core::pin::Pin<Box<dyn Future<Output = ()>>> {
+  let unanswered = core::future::pending::<bool>();
+  match cut {
+    W132ECut::Unguarded => Box::pin(async move {
+      let (_landed, _published) =
+        super::join_two(super::landed_in_pieces(*landing), unanswered).await;
+    }),
+    W132ECut::Asked | W132ECut::Answered => Box::pin(async move {
+      super::landed_beside(*landing, unanswered).await;
+    }),
+  }
+}
+
+/// Asserts the store answered that `repository`'s changeset `sequence` landed, and that `landing`, which has seen so,
+/// goes on: none of its homes has answered.
+async fn w13_2_e_landed_unpublished(
+  disk: &slates_store::owner::StoreHandle,
+  (repository, sequence): (RepositoryId, u64),
+  landing: core::pin::Pin<&mut dyn Future<Output = ()>>,
+) {
+  let held = w13_2_e_changesets(disk, repository).await;
+  assert!(held.contains(&sequence), "landed: {held:?}");
+  let ended = w13_2_e_polled_once(landing).await;
+  assert!(ended.is_none(), "no home has answered");
+}
+
+/// The changesets counted forgotten for want of a home, and those counted kept.
+fn w13_2_e_unhomed() -> [u64; 2] {
+  on_state(|state| {
+    [super::PUSH_UNHOMED_FORGOTTEN, super::PUSH_UNHOMED_KEPT]
+      .map(|name| state.refusals.get(name).copied().unwrap_or(0))
+  })
+}
+
+/// Waits until a changeset is counted past `before` ([`w13_2_e_unhomed`]), or [`SETTLE_TURNS`] answers of the store
+/// have come with none: what a landing's drop owes the store is asked by a task of its own, and the store answers in the
+/// order it is asked.
+async fn w13_2_e_unhomed_counted(
+  disk: &slates_store::owner::StoreHandle,
+  repository: RepositoryId,
+  before: [u64; 2],
+) {
+  for _ in 0..SETTLE_TURNS {
+    if w13_2_e_unhomed() != before {
+      return;
+    }
+    slates_rt::futures::yield_now().await;
+    w13_2_e_changesets(disk, repository).await;
+  }
+}
+
+/// Drops the landing of `request`, pushed to `repository`, at `cut`, while none of its homes has answered whether it
+/// published what it kept. The changesets counted forgotten, those counted kept, and the sequences the store holds of the repository that it did
+/// not before the push.
+async fn w13_2_e_cut_landing(
+  disk: &slates_store::owner::StoreHandle,
+  repository: RepositoryId,
+  request: &[u8],
+  cut: W132ECut,
+) -> ([u64; 2], Vec<u64>) {
+  let before = w13_2_e_unhomed();
+  let held_before = w13_2_e_changesets(disk, repository).await;
+  let (push, landing) = w13_2_e_asked_to_land(repository, request).await;
+  let sequence = landing.sequence();
+  let mut landing = w13_2_e_landing(cut, landing);
+  let ended = w13_2_e_polled_once(landing.as_mut()).await;
+  assert!(ended.is_none(), "the store has yet to answer");
+  if cut != W132ECut::Asked {
+    w13_2_e_landed_unpublished(disk, (repository, sequence), landing.as_mut()).await;
+  }
+  drop(landing);
+  dropped_in_a_step(push);
+  w13_2_e_unhomed_counted(disk, repository, before).await;
+  let after = w13_2_e_unhomed();
+  let mut left = w13_2_e_changesets(disk, repository).await;
+  left.retain(|held| !held_before.contains(held));
+  ([after[0] - before[0], after[1] - before[1]], left)
+}
+
+/// W13.2-E review R1, P1 (C5 part 2b): a push whose edge goes away mid-landing (its client gone, its task reaped) leaves
+/// no changeset no record will name. Do: push stock git's `create` up to its landing, its homes never answering whether
+/// they published what they kept, and drop the landing once the store is asked for it; then the same to a second
+/// repository, dropped once the store has answered that it landed; and to a third, its landing driven as it was before,
+/// with nothing to forget it. Expect: each of the first two changesets forgotten and counted so, none kept, and
+/// the store holding none of either repository's; the third still there with no record to name it, which is the fault.
+#[test]
+fn landed_and_published_cancel_drop_must_not_leave_unhomed_changeset_on_disk() {
+  let (store, daemon) = crate::test_store::audit_daemon_of_stored(1);
+  let asked = git_repository_on(&daemon, "cut-asked");
+  let answered = git_repository_on(&daemon, "cut-answered");
+  let unguarded = git_repository_on(&daemon, "cut-unguarded");
+  let create = chain()[0].0.request.to_vec();
+  let disk = store.handle();
+  let [asked, answered, unguarded] = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      let asked = w13_2_e_cut_landing(&disk, asked, &create, W132ECut::Asked).await;
+      let answered = w13_2_e_cut_landing(&disk, answered, &create, W132ECut::Answered).await;
+      let unguarded = w13_2_e_cut_landing(&disk, unguarded, &create, W132ECut::Unguarded).await;
+      [asked, answered, unguarded]
+    },
+    HISTORY_PATIENCE,
+  );
+  daemon.stop();
+  let forgotten = ([1, 0], Vec::new());
+  assert_eq!(asked, forgotten, "dropped once asked");
+  assert_eq!(answered, forgotten, "dropped once answered");
+  assert_eq!(
+    unguarded,
+    ([0, 0], vec![1]),
+    "left with nothing to forget it"
+  );
+}
+
+/// W13.2-E review R1, P3 (R1 of the budget: nothing a push holds is uncounted). Do: hash a push's names of several
+/// windows on the bulk helpers ([`super::parallel_write::hash_windows`]), looking at the shard's room once the first
+/// wave of copies is out; then again with the shard's budget all but a window taken. Expect: the copies out of the
+/// shard's room while they hash, and all of it back after; and the second hashed too, in this task, its room never
+/// touched; both to the identity of the bytes.
+#[test]
+fn hash_windows_charges_its_copies_and_hashes_in_place_without_room() {
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  let seen = crate::test_store::run_on_first(
+    &daemon,
+    || async {
+      let window = on_state(|state| state.store.content.chunk_bytes());
+      let room = || on_state(|state| state.store.admittable());
+      let names = crate::vcs_store::tests::incompressible(3 * window + 5);
+      let before = room();
+      let mut hashing = Box::pin(super::parallel_write::hash_windows(names.clone(), window));
+      let first = w13_2_e_polled_once(hashing.as_mut()).await;
+      let out = before.saturating_sub(room());
+      let beside = match first {
+        Some(hashed) => hashed,
+        None => hashing.await,
+      };
+      let after = room();
+      let one = u64::try_from(window).unwrap() - 1;
+      let taken = on_state(|state| state.store.reserve(state.store.admittable() - one));
+      let mut hashing = Box::pin(super::parallel_write::hash_windows(names.clone(), window));
+      let first = w13_2_e_polled_once(hashing.as_mut()).await;
+      let left = room();
+      let here = match first {
+        Some(hashed) => hashed,
+        None => hashing.await,
+      };
+      on_state(|state| state.store.budget.release(taken.expect("the room taken")));
+      let identity = slates_vcs::ContentId::of(&names);
+      let is_named = |hashed: Option<slates_vcs::content::HashedWindows>| {
+        hashed.is_some_and(|hashed| hashed.identity() == identity)
+      };
+      (
+        crate::bulk_pool::batch_worker_slots(),
+        (
+          out,
+          before.saturating_sub(after),
+          before.saturating_sub(room()),
+        ),
+        left == one,
+        is_named(beside) && is_named(here),
+        u64::try_from(window).unwrap(),
+      )
+    },
+    HISTORY_PATIENCE,
+  );
+  daemon.stop();
+  let (workers, (out, owed, owed_at_last), untouched, named, window) = seen;
+  assert!(named, "both the bytes' own identity");
+  assert!(untouched, "no copy charged where none fits");
+  assert!(
+    owed < window && owed_at_last < window,
+    "every copy's room given back: {owed} and {owed_at_last} bytes short"
+  );
+  if workers > 0 {
+    assert!(
+      out >= window,
+      "{out} bytes of copies charged while they hash"
+    );
+  }
+}
+
+/// W13.2-E review R1, P1: a landing the store refuses is answered at once, whatever its homes do. Do: push stock git's
+/// `create` up to its landing with the shard's publications refused, and land it naming a pack its shard does not hold.
+/// Expect: the refusal answered at the landing's first turn, typed. Red before: it waited out its homes' whole budget
+/// for a publication that could no longer matter.
+#[test]
+fn a_landing_the_store_refuses_is_answered_without_its_homes() {
+  let (_store, daemon) = crate::test_store::audit_daemon_of_stored(1);
+  let repository = git_repository_on(&daemon, "refused-at-once");
+  let create = chain()[0].0.request.to_vec();
+  let ended = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      crate::verbs::PUBLICATIONS_LEFT.with(|left| left.set(Some(0)));
+      let (push, mut landing) = w13_2_e_asked_to_land(repository, &create).await;
+      landing.pack.0 = slates_vcs::ContentId::of(b"no pack of this shard's");
+      let (origin, shards) = on_state(|state| (state.shard, state.shards.clone()));
+      let mut landing = Box::pin(super::carry(origin, &shards, super::Carry::Land(landing)));
+      let ended = w13_2_e_polled_once(landing.as_mut()).await;
+      crate::verbs::PUBLICATIONS_LEFT.with(|left| left.set(None));
+      drop(landing);
+      dropped_in_a_step(push);
+      ended.map(|carried| format!("{carried:?}"))
+    },
+    HISTORY_PATIENCE,
+  );
+  daemon.stop();
+  assert_eq!(ended.as_deref(), Some("Landed(Err(Store(NotStaged)))"));
+}
+
+/// A push to `repository`, read whole, of a commit of one file with [`W13_2_E_WAITING_OBJECTS`] small blobs in its pack.
+fn w13_2_e_many_objects_read(repository: RepositoryId) -> ReceivePack {
+  use slates_git::object_name::{Kind, name_of};
+  let named = |kind, bytes: &[u8]| name_of(ObjectFormat::Sha1, kind, bytes).unwrap();
+  let mut objects: Vec<(Kind, Vec<u8>)> = (0..W13_2_E_WAITING_OBJECTS)
+    .map(|at| (Kind::Blob, format!("waits {at}\n").into_bytes()))
+    .collect();
+  let mut tree = b"100644 f.txt\0".to_vec();
+  tree.extend_from_slice(named(Kind::Blob, &objects[0].1).as_bytes());
+  let (commit, commit_bytes) = w13_2_e_commit(named(Kind::Tree, &tree), &[], "waits");
+  objects.push((Kind::Tree, tree));
+  objects.push((Kind::Commit, commit_bytes));
+  let create = request(
+    &[("", &commit.to_string(), b"refs/heads/main")],
+    CAPABILITIES,
+    &pack_of_objects(&objects),
+  );
+  let (_, mut push) = on_state(|state| started(state, repository));
+  on_state(|state| push.input(state, &create)).expect("taken");
+  on_state(|state| push.end(state)).expect("ended");
+  push
+}
+
+/// Steps `push`'s answer until its seal has only the bulk helpers to wait for.
+fn w13_2_e_stepped_until_it_waits(push: &mut ReceivePack, answer: &mut Vec<u8>) {
+  let waits = |push: &ReceivePack| matches!(&push.answer, super::AnswerState::Sealing(sealing) if sealing.sealing.is_waiting());
+  while !waits(push) {
+    let step = on_state(|state| push.answer_step(state, answer)).expect("a step");
+    assert!(
+      matches!(step, Answering::Turned),
+      "sealed without its helpers"
+    );
+  }
+}
+
+/// `push`'s answer stepped to its end as an edge steps it.
+async fn w13_2_e_answered(push: &mut ReceivePack, answer: &mut Vec<u8>) -> Received {
+  loop {
+    match on_state(|state| push.answer_step(state, answer)).expect("a step") {
+      Answering::Answered(received) => return *received,
+      Answering::Turned => {
+        push.bring_back_waited().await;
+        carry_awaited(push).await.expect("carried");
+        slates_rt::futures::yield_now().await;
+      }
+      #[cfg(unix)]
+      step @ Answering::Hook(_) => panic!("no hook runs here: {step:?}"),
+    }
+  }
+}
+
+/// W13.2-E review R1, P3 (R9): a push whose seal waits for the bulk helpers leaves its shard to others. Do: push more
+/// objects than the sort has buckets with every helper held in a job of the test's, stepping its answer as an edge does
+/// until its seal has only the helpers to wait for; step it once more; then let the helpers go. Expect: that step runs
+/// one turn and hands the shard back; the edge's wait between steps lasts while the helpers are held and ends once they
+/// are not; and the push lands. Red before: the step asked the seal turn after turn until the step's ceiling, 32,308
+/// turns on 2026-12-10.
+#[test]
+fn a_push_waiting_for_its_helpers_hands_its_shard_back_at_once() {
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  let repository = git_repository_on(&daemon, "waits-for-helpers");
+  let waited = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      let workers = crate::bulk_pool::batch_worker_slots();
+      if workers == 0 {
+        return None;
+      }
+      let mut push = w13_2_e_many_objects_read(repository);
+      let held = w13_2_e_hold_helpers(workers).await;
+      let mut answer = Vec::new();
+      w13_2_e_stepped_until_it_waits(&mut push, &mut answer);
+      let turns = || super::phase_longest(repository).steps.iter().sum::<u64>();
+      let before = turns();
+      let step = on_state(|state| push.answer_step_paced(state, &mut answer, None));
+      let taken = (matches!(step, Ok(Answering::Turned)), turns() - before);
+      let woken = w13_2_e_polled_once(Box::pin(push.bring_back_waited()).as_mut()).await;
+      drop(held);
+      push.bring_back_waited().await;
+      let received = w13_2_e_answered(&mut push, &mut answer).await;
+      dropped_in_a_step(push);
+      Some((taken, woken.is_some(), reasons(&received)))
+    },
+    HISTORY_PATIENCE,
+  );
+  daemon.stop();
+  let Some((taken, woken, answered)) = waited else {
+    eprintln!("SKIPPED: this host leaves no CPU for a bulk helper, so no seal waits for one");
+    return;
+  };
+  assert_eq!(taken, (true, 1), "one turn, then the shard is handed back");
+  assert!(!woken, "the edge waits while the helpers are held");
+  assert_eq!(answered, [b"ok"]);
+}
+
+/// Shape: the objects of [`a_push_waiting_for_its_helpers_hands_its_shard_back_at_once`]'s pack beside its commit and
+/// tree: more than the sort has buckets, fewer than fill a table.
+const W13_2_E_WAITING_OBJECTS: usize = 600;
+
+/// Holds each of the shard's `workers` bulk helpers in a job that ends once what this answers is dropped.
+async fn w13_2_e_hold_helpers(workers: usize) -> Vec<std::sync::mpsc::Sender<()>> {
+  let mut held = Vec::new();
+  for _ in 0..workers {
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (begun, beginning) = std::sync::mpsc::channel::<()>();
+    let job = crate::bulk_pool::spawn_job(move || {
+      let _ = begun.send(());
+      let _ = released.recv();
+    });
+    assert!(job.is_offloaded(), "a helper took it");
+    // The jobs go to the helpers in turn, so each begins at once on a helper of its own.
+    while beginning.try_recv().is_err() {
+      slates_rt::futures::yield_now().await;
+    }
+    held.push(release);
+  }
+  held
 }

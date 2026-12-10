@@ -28,7 +28,7 @@
 
 use core::future::Future;
 use core::pin::Pin;
-use core::task::Poll;
+use core::task::{Context, Poll};
 use std::collections::VecDeque;
 
 use slates_machine::{Derived, derived};
@@ -605,19 +605,98 @@ async fn stream_piecewise_fallback(
 }
 
 /// `bytes`, longer than one `window`, with the identity of each of its windows and of the whole, hashed on the bulk
-/// helpers a window an item and joined without reading them again ([`ParallelWindowHasher`]); in this task, a window a
-/// turn, where no helper runs. None only where they hold no window to hash.
+/// helpers a window an item and joined without reading them again ([`ParallelWindowHasher`]). The helpers hash copies,
+/// charged to the shard's budget a wave at a time ([`WindowWave`]); where no helper runs, or the budget has no room for
+/// a copy, the next window is hashed in this task where it lies, a window a turn. None only where they hold no window to
+/// hash.
 pub(super) async fn hash_windows(bytes: Vec<u8>, window: usize) -> Option<HashedWindows> {
   let mut hasher = ParallelWindowHasher::new(bytes, window).ok()?;
-  while crate::bulk_pool::batch_worker_slots() > 0 && hasher.remaining_windows() > 0 {
-    let works = hasher.next_batch(in_flight_windows().get())?;
-    let digests = crate::bulk_pool::run_batch(works, WindowWork::hash).await;
-    hasher.commit_batch(digests)?;
-  }
-  while hasher.hash_next_in_place()? {
-    slates_rt::futures::yield_now().await;
+  while hasher.remaining_windows() > 0 {
+    match WindowWave::admitted(window, hasher.remaining_windows()) {
+      Some(wave) => wave.hash_next(&mut hasher).await?,
+      None => {
+        hasher.hash_next_in_place()?;
+        slates_rt::futures::yield_now().await;
+      }
+    }
   }
   hasher.finish().ok()
+}
+
+/// The windows of one wave of [`hash_windows`], and the shard's budget held for the copies of them the helpers hash:
+/// given back once every copy is let go, a wave dropped as it hashes too ([`InFlightBatchGuard`]).
+struct WindowWave {
+  /// How many.
+  windows: usize,
+  /// What is held for their copies.
+  copies: InFlightBatchGuard,
+}
+
+/// A window's copy to hash, and the token that holds its wave's budget.
+///
+/// Field declaration order is load-bearing for `Drop`: `work` frees its copy strictly before `cancel` lets the budget
+/// go.
+struct WindowTask {
+  work: WindowWork,
+  cancel: HelperCancelGuard,
+}
+
+impl WindowTask {
+  /// The window's hash, its copy let go before its token; none where the wave was dropped before it was hashed.
+  fn run(self) -> Option<WindowDigest> {
+    let WindowTask { work, cancel } = self;
+    if cancel.is_cancelled() {
+      drop(work);
+      return None;
+    }
+    Some(work.hash())
+  }
+}
+
+impl WindowWave {
+  /// A wave of up to `left` windows of `window` bytes, as many as the helpers take at once and the shard's budget has
+  /// room for copies of, this caller's share of it ([`derived_landing_budget`]). None where no helper runs, or where
+  /// there is room for no copy.
+  fn admitted(window: usize, left: usize) -> Option<WindowWave> {
+    if crate::bulk_pool::batch_worker_slots() == 0 {
+      return None;
+    }
+    let cancel = BatchCancelHandle::new().ok()?;
+    let width = u64::try_from(window).ok()?;
+    let most = u64::try_from(left.min(jobs_at_once().get())).ok()?;
+    let (windows, guard) = crate::state::with_state(|state| {
+      let owner = crate::state::current_owner()?;
+      let room = derived_landing_budget(state.store.admittable()).get();
+      let windows = room.checked_div(width)?.min(most);
+      if windows == 0 {
+        return None;
+      }
+      let reservation = state.store.reserve(windows.checked_mul(width)?).ok()?;
+      let guard = ShardBudgetGuard::from_reservation(owner, reservation);
+      Some((usize::try_from(windows).ok()?, guard))
+    })
+    .flatten()?;
+    Some(WindowWave {
+      windows,
+      copies: InFlightBatchGuard::new(guard, cancel),
+    })
+  }
+
+  /// Hashes `hasher`'s next windows, the wave's, on the helpers.
+  async fn hash_next(self, hasher: &mut ParallelWindowHasher) -> Option<()> {
+    let WindowWave { windows, copies } = self;
+    let tasks = hasher
+      .next_batch(windows)?
+      .into_iter()
+      .map(|work| {
+        let cancel = copies.spawn_guard()?;
+        Some(WindowTask { work, cancel })
+      })
+      .collect::<Option<Vec<WindowTask>>>()?;
+    let digests = crate::bulk_pool::run_batch(tasks, WindowTask::run).await;
+    hasher.commit_batch(digests.into_iter().collect::<Option<Vec<WindowDigest>>>()?)?;
+    copies.disarm().ok().map(drop)
+  }
 }
 
 /// A wave of a pack's windows hashing on the bulk helpers, and how many it holds.
@@ -655,7 +734,7 @@ impl PackHashing {
     }
     let (windows, wave) = self.wave.as_mut()?;
     let held = windows.saturating_add(self.filled.len());
-    let waits = all || held >= in_flight_windows().get();
+    let waits = all || held >= jobs_at_once().get();
     let ended = core::future::poll_fn(|cx| match wave.as_mut().poll(cx) {
       Poll::Ready(digests) => Poll::Ready(Some(digests)),
       Poll::Pending if waits => Poll::Pending,
@@ -681,13 +760,70 @@ pub(super) fn count_sealed_beside(state: &mut crate::state::ShardState) {
   state.count(super::PARALLEL_INDEX_TABLES, tables);
 }
 
+/// A job of a push's seal, from its handing to its answer's taking.
+enum SealJob {
+  /// Handed: on a helper, or to run as its answer is taken where none had room for it.
+  Handed(JobHandle<HelperAnswer>),
+  /// On a helper, the seal's task to be woken by its end.
+  Awaited(Pin<Box<dyn Future<Output = Option<HelperAnswer>> + Send>>),
+  /// Ended on its helper while the seal's task awaited it: its answer, none where its helper ended without one.
+  Ended(Option<HelperAnswer>),
+}
+
+impl SealJob {
+  /// Moves a job on a helper on to how it stands, `waiting` to be woken by its end: ready once it has ended, or where
+  /// it runs only as its answer is taken.
+  fn poll_ended(&mut self, waiting: &mut Context<'_>) -> Poll<()> {
+    if let SealJob::Handed(job) = self {
+      if !job.is_offloaded() {
+        return Poll::Ready(());
+      }
+      let SealJob::Handed(job) = core::mem::replace(self, SealJob::Ended(None)) else {
+        return Poll::Ready(());
+      };
+      *self = SealJob::Awaited(Box::pin(job.join()));
+    }
+    let SealJob::Awaited(ending) = self else {
+      return Poll::Ready(());
+    };
+    ending.as_mut().poll(waiting).map(|answer| {
+      *self = SealJob::Ended(answer);
+    })
+  }
+
+  /// How it stands now, and whether a helper ran it.
+  fn taken(&mut self) -> (Taken, bool) {
+    match self {
+      SealJob::Handed(job) => {
+        let beside = job.is_offloaded();
+        let taken = match job.try_recv() {
+          Ok(Some(answer)) => Taken::Answered(answer),
+          Ok(None) => Taken::Running,
+          Err(crate::bulk_pool::JobAborted) => Taken::Lost,
+        };
+        (taken, beside)
+      }
+      SealJob::Awaited(_) => {
+        // Asked before its end was awaited whole (the push's edge stepped it for another reason): looked at, the
+        // seal's task woken by the next wait.
+        let _ = self.poll_ended(&mut Context::from_waker(core::task::Waker::noop()));
+        match self {
+          SealJob::Ended(_) => self.taken(),
+          _ => (Taken::Running, true),
+        }
+      }
+      SealJob::Ended(answer) => (answer.take().map_or(Taken::Lost, Taken::Answered), true),
+    }
+  }
+}
+
 /// The bulk helpers as a push's seal uses them (`slates_git::store::Staging::helped_by`): each job on whichever helper
 /// is free, its answer taken in the order the jobs were handed. A job no helper had room for runs as its answer is
 /// taken, in the seal's turn, as it would have run there without them.
 #[derive(Default)]
 pub(super) struct SealHelpers {
   /// The jobs out, oldest first.
-  jobs: VecDeque<JobHandle<HelperAnswer>>,
+  jobs: VecDeque<SealJob>,
 }
 
 impl core::fmt::Debug for SealHelpers {
@@ -699,29 +835,36 @@ impl core::fmt::Debug for SealHelpers {
 }
 
 impl Helpers for SealHelpers {
+  /// What every helper's inbox holds; one where every helper has gone since the seal began, its jobs then run in its
+  /// turns one after another.
   fn width(&self) -> usize {
-    crate::bulk_pool::batch_worker_slots().saturating_mul(crate::bulk_pool::INBOX_SLOTS)
+    jobs_at_once().get()
   }
 
   fn hand(&mut self, job: HelperJob) {
-    self.jobs.push_back(crate::bulk_pool::spawn_job(job));
+    let job = SealJob::Handed(crate::bulk_pool::spawn_job(job));
+    self.jobs.push_back(job);
   }
 
   fn take(&mut self) -> Taken {
     let Some(oldest) = self.jobs.front_mut() else {
       return Taken::Running;
     };
-    let beside = oldest.is_offloaded();
-    let answer = match oldest.try_recv() {
-      Ok(Some(answer)) => answer,
-      Ok(None) => return Taken::Running,
-      Err(crate::bulk_pool::JobAborted) => return Taken::Lost,
-    };
-    self.jobs.pop_front();
-    if beside {
-      note_sealed_beside(&answer);
+    let (taken, beside) = oldest.taken();
+    if let Taken::Answered(answer) = &taken {
+      self.jobs.pop_front();
+      if beside {
+        note_sealed_beside(answer);
+      }
     }
-    Taken::Answered(answer)
+    taken
+  }
+
+  fn poll_ended(&mut self, waiting: &mut Context<'_>) -> Poll<()> {
+    match self.jobs.front_mut() {
+      Some(oldest) => oldest.poll_ended(waiting),
+      None => Poll::Ready(()),
+    }
   }
 }
 
@@ -730,8 +873,8 @@ fn note_sealed_beside(answer: &HelperAnswer) {
   let of = |len: usize| u64::try_from(len).unwrap_or(u64::MAX);
   let (sorted, tables) = match answer {
     HelperAnswer::Sorted(places) => (of(places.len()), 0),
-    HelperAnswer::Tables(Ok(tables)) => (0, of(tables.len())),
-    HelperAnswer::Tables(Err(_)) => (0, 0),
+    HelperAnswer::Tables(Ok(tables), _) => (0, of(tables.len())),
+    HelperAnswer::Tables(Err(_), _) => (0, 0),
   };
   SEALED_BESIDE.with(|noted| {
     let (sorted_before, tables_before) = noted.get();
@@ -748,9 +891,9 @@ pub(crate) fn seal_helpers() -> Option<Box<dyn Helpers>> {
     .then(|| Box::new(SealHelpers::default()) as Box<dyn Helpers>)
 }
 
-/// Derived: the windows of one pack hashing or waiting to at once, past which its push waits for them: what every bulk
-/// helper's inbox holds, one at least.
-fn in_flight_windows() -> Derived<usize> {
+/// Derived: the jobs one push has on the bulk helpers or waiting for one at once (a pack's windows hashing, past which
+/// its push waits for them; its seal's sorts and tables): what every bulk helper's inbox holds, one at least.
+fn jobs_at_once() -> Derived<usize> {
   derived!(
     crate::bulk_pool::batch_worker_slots()
       .saturating_mul(crate::bulk_pool::INBOX_SLOTS)
