@@ -330,9 +330,19 @@ impl PlacedObjects {
   /// The places in the order of the ids.
   fn order(&self) -> &[u32] {
     self.order.get_or_init(|| {
-      let mut order = RadixOrder::new();
-      order.scatter(&self.items, usize::MAX);
-      sorted_places(order.buckets)
+      if self.items.len() > RADIX_BUCKETS {
+        let mut order = RadixOrder::new();
+        order.scatter(&self.items, usize::MAX);
+        return sorted_places(order.buckets);
+      }
+      // Fewer objects than buckets are sorted whole: a push is read in order at every landing of its refs, emptied by
+      // the first, and making the buckets cost each one more than the rest of its commit.
+      let keyed = (0_u32..).zip(&self.items);
+      sorted_places(vec![
+        keyed
+          .map(|(place, (id, placed))| (*id, placed.offset, place))
+          .collect(),
+      ])
     })
   }
 
