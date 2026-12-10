@@ -24432,3 +24432,19 @@ PATH="/opt/homebrew/bin:$PATH" python3 <bench>/svn_bench.py \
   - Fresh-connection bursts (`Stage 13-D1`, `n = 4` medians): while `[git:ls_refs] N=64` jumped `+44.9%` (`5,170` vs `3,569 rps`) and `[hg:heads] N=16` jumped `+15.7%` (`10,170` vs `8,794 rps`), **`[git:ls_refs] N=16` regressed `-30.7%` (`3,016` vs `4,351 rps`) and `[git:fetch_d1] N=64` regressed `-11.1%` (`136.7` vs `153.7 rps`)**.
   - **Root cause:** Serving connections directly on shard 0 forces hot keep-alive connections and burst work to share the accept/control shard instead of dedicating worker shards. Rejected and reverted cleanly; `homes.rs` ships alone.
 - **Verification:** `cargo fmt --check = 0`, `cargo xtask check = 0` (`43` crates, `0` new `unsafe`, `0` new prod `#[allow]`), `cargo test --offline -p xtask` (`114/114`), macOS + Linux `cargo clippy --all-targets -- -D warnings = 0`, `slates-server` `vcs_store::homes::` (`24/24` PASS).
+
+---
+
+### Festival #13 — Wave-13.2B `W13.2-D2` (`A-993`): Subversion `PreDigestedSlab` `Payload` + 1-Msg `svn_commit` (Kept) & `svn_texts.rs` `plan_texts` (Measured-and-Rejected) (2026-12-10)
+
+- **Environment & Commands:** Apple M5 Max (18 cores, 128 GiB RAM, macOS arm64), Rust `1.98.1 --release`, `svn 1.15.0`, `git-2000.dump` (`2,000` revisions, `448 MB` payload). Candidate `<bench>/bin/slates-w13-2-d2` (`sha256: 657e6e81006e9c17883066dae2d23554e2f48bc57460a8c70d701ed241d4d5ce`) vs unified `<bench>/bin/slates-main-m49` (`sha256: 62f70ae6…`) and `stock_svn` (`svnserve -c 0`).
+  - Stage 13-C (`svn_bench.py --rounds 6`): `<metrics>/festival13_stage3_svn_ops_2026_12_10_04_24_11.json`; quiet SVN X-ray: `<traces>/festival13_xray.log` / `<tasks>/task-50461.log`.
+- **Kept (`crates/server/src/repository/svn_commit/landing.rs`, measured standalone BEFORE composing with `A-991`):**
+  - `repository.svn_import.land_flush_ns` (quiet X-ray): **`492.36 ms`** vs `main_m49` **`1,361.02 ms`** — **`2.76×` faster (`-868.66 ms`)** (`predigested_payload_bytes: 448,119,486`, `idle_yields_skipped: 6,793`).
+  - `vcs_store.svn_import.land_wait_ns` (quiet X-ray): **`1,331.77 ms`** vs `main_m49` **`2,151.81 ms`** (`-820.04 ms`).
+  - `svn_load` E2E: quiet X-ray **`1.944 s`** vs `main_m49` **`2.768 s`** (`1.42×`); Stage 13-C `5` non-spiked rounds `2.664, 1.910, 2.517, 2.414, 2.026 s` (`2.414 s` median vs `main_m49` `3.048 s`; 6-round median `2.466 s` vs `3.199 s` [`1.30×`], **`47.1–62×` E2E** vs `stock_svn` `116.15 s` median, `106.6–198.9 s`), flat `~250 MiB` RSS.
+  - `svn_commit_server_s`: **`7.3 ms`** vs `main_m49` `8.3 ms` (`1.14×`, `6.7×` vs `stock_svn` `49.0 ms`).
+- **Measured-and-Rejected (`crates/server/src/vcs_store/svn_texts.rs` `plan_texts` parallel read, reverted per `AGENTS.md` §5):**
+  - `svn_checkout_server_s`: regressed from **`65.38 ms` -> `79.04 ms`** (`+13.66 ms`, `vcs_svn.fetch_wait_ns` `35.67 -> 45.11 ms`) in quiet X-ray and from **`80.3 ms` -> `131.3 ms`** (`0.61×`) in Stage 13-C; `svn_update_1000_server_s` regressed from `45.5 -> 54.8 ms` (`0.83×`).
+  - **Root cause:** `svn_checkout` fetched `48.9 MB` across `76` small `~640 KiB` batches; per-batch `plan_texts` IPC + `dup()`/`close()` + `BulkPool` dispatch + keyed/plain BLAKE3 re-hash + scatter copies cost more than `StoreOwner`'s warm `text_cache_heap`. Reverted cleanly; `landing.rs` ships alone and warm-cache-aware coarse-batch checkout reads move to Wave 13.2C (`W13.2-D3`).
+- **Verification:** `cargo fmt --check = 0`, `cargo xtask check = 0` (`43` crates, `0` new `unsafe`, `0` new prod `#[allow]`), `cargo test --offline -p xtask` (`114/114`), macOS + Linux `cargo clippy --all-targets -- -D warnings = 0`, `slates-server` `repository::svn_commit::` (`69/69`) and `vcs_store::svn_import::` (`38/38`) PASS.
