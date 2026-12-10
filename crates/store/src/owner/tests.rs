@@ -977,6 +977,58 @@ mod group_commit {
     }
   }
 
+  /// W13.2-C2: Do: buffer a landing whose rows the engine then refuses, and behind it ask a landing of
+  /// its repository, one of another repository and a sync, all at once and then one at a time.
+  /// Expect: its repository's landing and the sync are refused, since the buffered landing's own
+  /// client was answered before any flush and they answer for it; the other repository's landing is
+  /// not.
+  #[test]
+  fn owner_group_commit_buffered_refusal_is_owed_to_its_own_repository() {
+    for together in [true, false] {
+      let dir = ScratchDir::new("group-owed");
+      let mut store = open_store(dir.path());
+      let (refused, damaged_row) = landing_with_text(1);
+      store.set_raw_row(&damaged_row, Some(b"damaged"));
+      let Request::Land { header, parts, .. } = refused else {
+        panic!("a landing");
+      };
+      let buffered = Request::Land {
+        header,
+        parts,
+        sync: SyncPolicy::Buffered,
+      };
+      let elsewhere = Request::Land {
+        header: Header {
+          repository: REPOSITORY + 1,
+          ..test_header(1)
+        },
+        parts: vec![(SectionKind::Record, b"elsewhere".to_vec())],
+        sync: SyncPolicy::Sync,
+      };
+      let requests = vec![buffered, landing(2), elsewhere, Request::Sync];
+      let answers: Vec<Result<Reply, StoreError>> = if together {
+        Script::of(requests).serve(&mut store)
+      } else {
+        let alone = requests
+          .into_iter()
+          .map(|request| Script::of(vec![request]));
+        alone.flat_map(|script| script.serve(&mut store)).collect()
+      };
+      assert!(
+        matches!(
+          &answers[..],
+          [
+            Ok(_),
+            Err(StoreError::BadRow),
+            Ok(_),
+            Err(StoreError::BadRow)
+          ]
+        ),
+        "together {together}"
+      );
+    }
+  }
+
   /// Damages the engine row landing 2 would replace and lands 1 to 4 and a sync as one group, checking
   /// that they shared a flush and that landing 2 alone was refused. Returns the damaged row's key.
   fn land_with_the_second_refused(store: &mut Store) -> Vec<u8> {
