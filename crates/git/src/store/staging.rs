@@ -3502,55 +3502,63 @@ mod tests {
   }
 
   /// [`staged_with`] in a store of `budget`, the objects in a pack where `packed` and each held whole otherwise; or the
-  /// staging's refusal, everything given back.
+  /// staging's refusal. Everything is given back either way ([`assert_given_back`]).
   fn staged_in(
     budget: u64,
     (objects, packed): (&[FixtureObject], bool),
     helpers: Option<Box<dyn Helpers>>,
     quantum_ns: u64,
   ) -> Result<(StagedRun, u64), StoreRefused> {
+    let (mut store, mut repo, mut push) = admitted(objects, packed);
+    store.set_budget(budget);
+    let staged = staged_whole((&mut store, &mut repo, &mut push), helpers, quantum_ns);
+    let left = staged.map(|()| staged_run(&store, &mut push));
+    assert_given_back(store, repo, push);
+    left
+  }
+
+  /// A push of `objects`, in a pack where `packed` and each held whole otherwise, to an empty repository of a store with
+  /// room for all of it.
+  fn admitted(objects: &[FixtureObject], packed: bool) -> (ContentStore, Repository, Push) {
     let mut store = ContentStore::new(TEST_BUDGET, TEST_WINDOW).unwrap();
-    let mut repo = Repository::new(ObjectFormat::Sha1);
-    let mut push = if packed {
+    let repo = Repository::new(ObjectFormat::Sha1);
+    let push = if packed {
       admit_packed_objects(&mut store, objects)
     } else {
       admit_objects(&mut store, &repo, objects)
     };
-    store.set_budget(budget);
-    let mut staging = repo
-      .sealing(&mut store, &mut push)
-      .unwrap()
-      .helped_by(helpers);
+    (store, repo, push)
+  }
+
+  /// Seals `push` and stages it a turn of `quantum_ns` at a time with `helpers`, to its end or its refusal.
+  fn staged_whole(
+    (store, repo, push): (&mut ContentStore, &mut Repository, &mut Push),
+    helpers: Option<Box<dyn Helpers>>,
+    quantum_ns: u64,
+  ) -> Result<(), StoreRefused> {
+    let mut staging = repo.sealing(store, push)?.helped_by(helpers);
     let mut clock = StepClock(0);
-    loop {
-      let turn = repo.stage_turn(
-        &mut store,
-        &mut push,
-        &mut staging,
-        Quantum {
-          clock: &mut clock,
-          ns: quantum_ns,
-        },
-      );
-      match turn {
-        Ok(false) => {}
-        Ok(true) => break,
-        Err(refused) => {
-          push.abandon(&mut store).unwrap();
-          repo.release(&mut store).unwrap();
-          assert_eq!((store.len(), store.used(), store.charged()), (0, 0, 0));
-          return Err(refused);
-        }
-      }
+    let mut ended = false;
+    while !ended {
+      let quantum = Quantum {
+        clock: &mut clock,
+        ns: quantum_ns,
+      };
+      ended = repo.stage_turn(store, push, &mut staging, quantum)?;
     }
+    Ok(())
+  }
+
+  /// What the staging of `push` left in `store`, and the tables put under the identity helpers built them with.
+  fn staged_run(store: &ContentStore, push: &mut Push) -> (StagedRun, u64) {
     let staged = push.take_staged().unwrap();
     let rows: Vec<(Vec<u8>, Vec<u8>)> = staged
       .fork
-      .iter(&store)
+      .iter(store)
       .map(|row| (row.key().to_vec(), row.body().to_vec()))
       .collect();
     for (key, body) in &rows {
-      let found = staged.fork.get(&store, key);
+      let found = staged.fork.get(store, key);
       assert_eq!(
         found.map(|row| row.body().to_vec()).as_ref(),
         Some(body),
@@ -3571,12 +3579,18 @@ mod tests {
       .stored_pack()
       .map_or(0, |(pack, _)| store.holders(&pack));
     let held = (store.used(), store.charged(), holders, store.census());
-    let apart = store.counters().prehashed_tables;
     push.set_staged(staged);
+    (
+      (rows, tables, positions, held),
+      store.counters().prehashed_tables,
+    )
+  }
+
+  /// Abandons `push` and gives `repo` back, and asserts `store` then holds and charges nothing.
+  fn assert_given_back(mut store: ContentStore, repo: Repository, push: Push) {
     push.abandon(&mut store).unwrap();
     repo.release(&mut store).unwrap();
     assert_eq!((store.len(), store.used(), store.charged()), (0, 0, 0));
-    Ok(((rows, tables, positions, held), apart))
   }
 
   /// W13.2-E item 3 (A-722, §4.17.2). Do: stage a push of more objects than the sort has buckets, of four kinds, its

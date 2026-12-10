@@ -15762,6 +15762,274 @@ fn landed_and_published_cancel_drop_must_not_leave_unhomed_changeset_on_disk() {
   );
 }
 
+/// The shard's counters `names`, as they stand.
+fn w13_2_e_counts<const N: usize>(names: [&str; N]) -> [u64; N] {
+  on_state(|state| names.map(|name| state.refusals.get(name).copied().unwrap_or(0)))
+}
+
+/// Turns the shard [`SETTLE_TURNS`] times, whatever else waits on it run each time.
+async fn w13_2_e_turned() {
+  for _ in 0..SETTLE_TURNS {
+    slates_rt::futures::yield_now().await;
+  }
+}
+
+/// The changeset `sequence` of `repository` on `disk`, owed the store's forgetting as a landing dropped mid-way owes its
+/// own.
+fn w13_2_e_owed(
+  disk: &slates_store::owner::StoreHandle,
+  (repository, sequence): (RepositoryId, u64),
+) {
+  super::forget_later(super::UnnamedChangeset {
+    disk: disk.clone(),
+    repository: u128::from_be_bytes(repository.bytes),
+    sequence,
+  });
+}
+
+/// Pushes `request` to `repository`, and asserts it refused because the shard may have no landing more under way: typed,
+/// counted, and before anything of it is homed, landed or recorded.
+async fn w13_2_e_refused_at_bound(
+  disk: &slates_store::owner::StoreHandle,
+  repository: RepositoryId,
+  request: &[u8],
+) {
+  let names = [super::PUSH_FORGETS_AT_BOUND, super::OVERLAPPED_HOME_PAIRS];
+  let held = w13_2_e_changesets(disk, repository).await;
+  let before = w13_2_e_counts(names);
+  let pushed = w13_2_e_inc(disk.clone(), repository, request.to_vec(), false).await;
+  let after = w13_2_e_counts(names);
+  assert_eq!(pushed.outcome, Err("Unlanded(AttemptsAtBound)".to_owned()));
+  assert_eq!((pushed.records, pushed.sequences), (0, held));
+  assert_eq!(
+    [after[0] - before[0], after[1] - before[1]],
+    [1, 0],
+    "counted, with no homing asked"
+  );
+}
+
+/// On a shard whose forget task waits for the store, owes all but one of the changesets the shard may and leaves a
+/// landing of `request` to `cut` under way, then drops it, then owes one more. Asserts a push to `refused` refused both
+/// while the landing is under way and once it is dropped; the bound owed, the dropped landing's changeset the last of
+/// it and none kept for want of a place; and the one past it kept instead, the queue no longer.
+async fn w13_2_e_owed_to_its_bound(
+  disk: &slates_store::owner::StoreHandle,
+  (cut, refused): (RepositoryId, RepositoryId),
+  request: &[u8],
+) {
+  let (push, landing) = w13_2_e_asked_to_land(cut, request).await;
+  let bound = on_state(|state| super::forget_bound(state));
+  // Sequences no landing here reaches, so the store has nothing of them to forget.
+  for back in 1..u64::try_from(bound).unwrap() {
+    w13_2_e_owed(disk, (refused, u64::MAX - back));
+  }
+  let mut landing = w13_2_e_landing(W132ECut::Asked, landing);
+  let ended = w13_2_e_polled_once(landing.as_mut()).await;
+  assert_eq!((ended, super::unnamed_len()), (None, bound - 1));
+  w13_2_e_refused_at_bound(disk, refused, request).await;
+  drop(landing);
+  dropped_in_a_step(push);
+  assert_eq!((super::unnamed_len(), w13_2_e_unhomed()), (bound, [0, 0]));
+  w13_2_e_refused_at_bound(disk, refused, request).await;
+  w13_2_e_owed(disk, (refused, u64::MAX));
+  assert_eq!((super::unnamed_len(), w13_2_e_unhomed()), (bound, [0, 1]));
+}
+
+/// Waits until the shard owes the store's forgetting nothing and what it asked last is counted, or twice the answers of
+/// the store forgetting `owed` changesets one after another takes have come with some owed still.
+async fn w13_2_e_all_forgotten(
+  disk: &slates_store::owner::StoreHandle,
+  (repository, owed): (RepositoryId, usize),
+) {
+  for _ in 0..(4 * owed).max(SETTLE_TURNS) {
+    if super::unnamed_len() == 0 {
+      break;
+    }
+    w13_2_e_changesets(disk, repository).await;
+  }
+  w13_2_e_changesets(disk, repository).await;
+  w13_2_e_turned().await;
+}
+
+/// On a shard whose queue is at its bound with no task forgetting it, turns the shard, then pushes `request` to
+/// `refused` until it lands. Asserts nothing forgotten by waiting; the first push refused too, and everything owed
+/// forgotten after it, `cut`'s landed changeset the one the store held; and the second landed.
+async fn w13_2_e_drained_by_a_push(
+  disk: &slates_store::owner::StoreHandle,
+  (cut, refused): (RepositoryId, RepositoryId),
+  request: &[u8],
+) {
+  let owed = super::unnamed_len();
+  w13_2_e_turned().await;
+  assert_eq!(super::unnamed_len(), owed, "no task forgets it");
+  w13_2_e_refused_at_bound(disk, refused, request).await;
+  w13_2_e_all_forgotten(disk, (cut, owed)).await;
+  assert_eq!((super::unnamed_len(), w13_2_e_unhomed()), (0, [1, 1]));
+  let again = w13_2_e_inc(disk.clone(), refused, request.to_vec(), false).await;
+  assert_inc_landed(&again, 1, "pushed again once nothing is owed");
+}
+
+/// W13.2-E review R2, P2 (AGENTS.md section 2, item 8: every queue has a derived bound and a typed refusal at it). Do:
+/// on a store-backed shard whose forget task waits for the store, owe the store's forgetting all the changesets the
+/// shard may, a dropped landing's the last of them, and one past them, pushing stock git's `create` to another
+/// repository meanwhile; then let the task go with nothing run, and push twice more. Expect: the queue at its bound and
+/// never past it, the one past it counted kept; each push meanwhile refused `Unlanded(AttemptsAtBound)` before anything
+/// of it is homed; the next push refused too and everything owed forgotten after it, so the one after it lands. Red
+/// before: the queue grew with every landing dropped and no landing was refused.
+#[test]
+fn git_push_forget_queue_stops_at_its_bound_and_refuses_landings_there() {
+  // One client a shard, so the bound is one ring's slots: the store is asked to forget each in turn.
+  let (store, daemon) =
+    crate::test_store::audit_daemon_stored_configured(|config| config.clients_per_shard = 1);
+  let repositories = (
+    git_repository_on(&daemon, "bound-cut"),
+    git_repository_on(&daemon, "bound-refused"),
+  );
+  let create = chain()[0].0.request.to_vec();
+  let disk = store.handle();
+  crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      super::FORGETTING.set(true);
+      let waiting = super::ForgetTask;
+      w13_2_e_owed_to_its_bound(&disk, repositories, &create).await;
+      drop(waiting);
+      w13_2_e_drained_by_a_push(&disk, repositories, &create).await;
+    },
+    HISTORY_PATIENCE,
+  );
+  daemon.stop();
+}
+
+/// Drops the landing of `request`, pushed to `repository` and landed, while the shard has no task to spare, then turns
+/// the shard with every task free again. Asserts the task to forget it refused, counted, and the changeset owed and in
+/// the store still.
+async fn w13_2_e_stranded(
+  disk: &slates_store::owner::StoreHandle,
+  repository: RepositoryId,
+  request: &[u8],
+) {
+  let (push, landing) = w13_2_e_asked_to_land(repository, request).await;
+  let sequence = landing.sequence();
+  let mut landing = w13_2_e_landing(W132ECut::Answered, landing);
+  assert!(w13_2_e_polled_once(landing.as_mut()).await.is_none());
+  w13_2_e_landed_unpublished(disk, (repository, sequence), landing.as_mut()).await;
+  // Every task the shard has, each to end at its first turn, which is after this one.
+  let taken = std::iter::repeat_with(|| slates_rt::futures::spawn_detached(async {}))
+    .take_while(Result::is_ok)
+    .count();
+  drop(landing);
+  w13_2_e_turned().await;
+  dropped_in_a_step(push);
+  let refused = w13_2_e_counts([super::PUSH_FORGET_TASK_REFUSED]);
+  assert_eq!((refused, super::unnamed_len()), ([1], 1), "{taken} taken");
+  let held = w13_2_e_changesets(disk, repository).await;
+  assert!(held.contains(&sequence), "in the store still: {held:?}");
+}
+
+/// W13.2-E review R2, P2: what a dropped landing owes is never left owed for want of a task. Do: on a store-backed shard
+/// push stock git's `create` up to its landing, its homes silent, and drop the landing once the store has landed it and
+/// every task the shard has is taken; free them and turn the shard; then push to another repository, nothing in its way.
+/// Expect: the task to forget it refused and counted, the changeset owed and in the store however long the shard turns;
+/// the next push lands, and the changeset is forgotten, counted so, and gone from the store. Red before: it stayed until
+/// another landing was dropped.
+#[test]
+fn git_push_forget_task_refused_to_a_drop_is_started_by_the_next_landing() {
+  let (store, daemon) = crate::test_store::audit_daemon_of_stored(1);
+  let stranded = git_repository_on(&daemon, "stranded-cut");
+  let next = git_repository_on(&daemon, "stranded-next");
+  let create = chain()[0].0.request.to_vec();
+  let disk = store.handle();
+  let (answered, counted, held, left) = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      let held = w13_2_e_changesets(&disk, stranded).await;
+      w13_2_e_stranded(&disk, stranded, &create).await;
+      let before = w13_2_e_unhomed();
+      let received = pushed_awaited(next, &create).await;
+      w13_2_e_unhomed_counted(&disk, stranded, before).await;
+      let left = w13_2_e_changesets(&disk, stranded).await;
+      (reasons(&received), w13_2_e_unhomed(), held, left)
+    },
+    HISTORY_PATIENCE,
+  );
+  daemon.stop();
+  assert_eq!(answered, [b"ok"]);
+  assert_eq!((counted, left), ([1, 0], held), "forgotten after all");
+}
+
+/// W13.2-E review R2, P2: a store whose owner is gone refuses at once, so forgetting what is owed it must give the shard
+/// its turn back itself. Do: on a shard owe a stopped store's forgetting three changesets, and poll the task forgetting
+/// them by hand. Expect: one changeset a poll, each counted kept, and the task ended once none is owed. Red before: its
+/// first poll took all three.
+#[test]
+fn git_push_forget_task_gives_a_turn_back_after_each_changeset_of_a_gone_store() {
+  let (_store, daemon) = crate::test_store::audit_daemon_of_stored(1);
+  let repository = git_repository_on(&daemon, "gone-store");
+  let mut stopped = crate::test_store::TestStore::start("gone");
+  let gone = stopped.handle();
+  stopped.stop_owner();
+  let (left, counted) = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      super::FORGETTING.set(true);
+      let mut forgetting = Box::pin(super::forget_owed(super::ForgetTask));
+      assert!(on_state(super::landing_admitted));
+      for sequence in 1..=3 {
+        w13_2_e_owed(&gone, (repository, sequence));
+      }
+      let mut left = Vec::new();
+      while w13_2_e_polled_once(forgetting.as_mut()).await.is_none() {
+        left.push(super::unnamed_len());
+      }
+      (left, w13_2_e_unhomed())
+    },
+    HISTORY_PATIENCE,
+  );
+  daemon.stop();
+  assert_eq!(left, [2, 1, 0], "what each poll left owed");
+  assert_eq!(counted, [0, 3], "each kept, none forgotten");
+}
+
+/// W13.2-E review R2, P2: a shard's end leaves nothing of its pushes on its thread. Do: on a store-backed shard owe the
+/// store's forgetting a changeset while its task is marked running, and note what a helper did for a seal; drain, as
+/// `state::take` does; then drop a landing mid-way. Expect: nothing owed, and nothing left for the next seal to count
+/// where, undrained, it counts the helper's; and the landing dropped after is forgotten as ever, the mark of the task
+/// before gone with its shard.
+#[test]
+fn git_push_drain_on_shard_take_leaves_nothing_owed_or_uncounted() {
+  let (store, daemon) = crate::test_store::audit_daemon_of_stored(1);
+  let repository = git_repository_on(&daemon, "shard-ended");
+  let create = chain()[0].0.request.to_vec();
+  let disk = store.handle();
+  let (undrained, owed, drained, cut) = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      let noted_and = |then: fn()| {
+        let sorted = slates_vcs::index::HelperAnswer::Sorted(vec![0; 3]);
+        super::parallel_write::note_sealed_beside(&sorted);
+        then();
+        let [before] = w13_2_e_counts([super::PARALLEL_SORTED_ENTRIES]);
+        on_state(super::parallel_write::count_sealed_beside);
+        w13_2_e_counts([super::PARALLEL_SORTED_ENTRIES])[0] - before
+      };
+      let undrained = noted_and(|| {});
+      assert!(on_state(super::landing_admitted));
+      super::FORGETTING.set(true);
+      w13_2_e_owed(&disk, (repository, u64::MAX));
+      let owed = super::unnamed_len();
+      let drained = (noted_and(super::drain_on_shard_take), super::unnamed_len());
+      let cut = w13_2_e_cut_landing(&disk, repository, &create, W132ECut::Asked).await;
+      (undrained, owed, drained, cut)
+    },
+    HISTORY_PATIENCE,
+  );
+  daemon.stop();
+  assert_eq!((undrained, owed), (3, 1), "what the drain had to let go");
+  assert_eq!(drained, (0, 0));
+  assert_eq!(cut, ([1, 0], Vec::new()), "forgotten as ever");
+}
+
 /// W13.2-E review R1, P3 (R1 of the budget: nothing a push holds is uncounted). Do: hash a push's names of several
 /// windows on the bulk helpers ([`super::parallel_write::hash_windows`]), looking at the shard's room once the first
 /// wave of copies is out; then again with the shard's budget all but a window taken. Expect: the copies out of the

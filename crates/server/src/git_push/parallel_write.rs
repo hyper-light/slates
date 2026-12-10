@@ -760,6 +760,12 @@ pub(super) fn count_sealed_beside(state: &mut crate::state::ShardState) {
   state.count(super::PARALLEL_INDEX_TABLES, tables);
 }
 
+/// Lets go what the bulk helpers did for seals on this shard since it was last counted ([`count_sealed_beside`]): the
+/// shard it would be counted on has ended ([`super::drain_on_shard_take`]).
+pub(super) fn drain_sealed_beside() {
+  let _ = SEALED_BESIDE.try_with(core::cell::Cell::take);
+}
+
 /// A job of a push's seal, from its handing to its answer's taking.
 enum SealJob {
   /// Handed: on a helper, or to run as its answer is taken where none had room for it.
@@ -869,7 +875,7 @@ impl Helpers for SealHelpers {
 }
 
 /// Notes `answer`, a helper's, for [`count_sealed_beside`].
-fn note_sealed_beside(answer: &HelperAnswer) {
+pub(super) fn note_sealed_beside(answer: &HelperAnswer) {
   let of = |len: usize| u64::try_from(len).unwrap_or(u64::MAX);
   let (sorted, tables) = match answer {
     HelperAnswer::Sorted(places) => (of(places.len()), 0),

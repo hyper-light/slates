@@ -252,7 +252,8 @@ pub(crate) enum Unlanded {
   LandingUntaken,
   /// The node's changeset store refused the changeset (busy, gone, or its write failed).
   StoreRefused,
-  /// The shard's pushes in flight and the settles it owes the region were at their bound (`homes::settle_bound`).
+  /// The shard's pushes in flight and the settles it owes the region were at their bound (`homes::settle_bound`), or
+  /// its landings under way and the changesets it owes the store's forgetting at theirs ([`forget_bound`]).
   AttemptsAtBound,
 }
 
@@ -1263,25 +1264,29 @@ impl UnnamedChangeset {
   /// leaves nothing to forget, and counts as neither.
   async fn forget(&self) {
     let forgotten = self.disk.forget(self.repository, self.sequence).await;
-    let sequence = self.sequence;
     let _ = crate::state::with_state_counted(|state| match forgotten {
       Ok(0) => {}
       Ok(_) => state.count(PUSH_UNHOMED_FORGOTTEN, 1),
-      Err(refused) => {
-        state.count(PUSH_UNHOMED_KEPT, 1);
-        slates_machine::log_line!(
-          "slates-server: partition {}: a git push's changeset {sequence}, landed while its homing fell short, was not \
-           forgotten: {refused:?}",
-          state.partition
-        );
-      }
+      Err(refused) => self.kept(state, &refused),
     });
+  }
+
+  /// Counts and logs on `state` that it was not forgotten, and `why`.
+  fn kept(&self, state: &mut ShardState, why: &dyn core::fmt::Debug) {
+    state.count(PUSH_UNHOMED_KEPT, 1);
+    let sequence = self.sequence;
+    slates_machine::log_line!(
+      "slates-server: partition {}: a git push's changeset {sequence}, landed while its homing fell short, was not \
+       forgotten: {why:?}",
+      state.partition
+    );
   }
 }
 
 /// A push's changeset from its asking of the store until its landing's end is known: meanwhile it may be in the store,
 /// or on its way there, with no record to name it. Dropped so, it is owed to be forgotten ([`forget_later`]): the store
-/// answers in the order it is asked, so the forgetting finds a landing that was still on its way.
+/// answers in the order it is asked, so the forgetting finds a landing that was still on its way. Counted under way
+/// while it lives ([`Unnamed::landing`]), so what it may come to owe has its place kept ([`landing_admitted`]).
 struct UnpublishedLanding {
   /// The changeset; none once its landing's end is known and settled.
   changeset: Option<UnnamedChangeset>,
@@ -1290,6 +1295,7 @@ struct UnpublishedLanding {
 impl UnpublishedLanding {
   /// `landing`'s changeset, about to be asked of the store.
   fn of(landing: &Landing) -> UnpublishedLanding {
+    let _ = with_unnamed(|unnamed| unnamed.landing = unnamed.landing.saturating_add(1));
     UnpublishedLanding {
       changeset: Some(UnnamedChangeset {
         disk: landing.disk.clone(),
@@ -1315,17 +1321,56 @@ impl UnpublishedLanding {
 
 impl Drop for UnpublishedLanding {
   fn drop(&mut self) {
+    let _ = with_unnamed(|unnamed| unnamed.landing = unnamed.landing.saturating_sub(1));
     if let Some(changeset) = self.changeset.take() {
       forget_later(changeset);
     }
   }
 }
 
+/// What a shard owes the store's forgetting, and what may yet be owed it ([`UNNAMED`]).
+struct Unnamed {
+  /// The changesets owed ([`forget_later`]), forgotten by one task ([`forget_owed`]) one after another.
+  owed: std::collections::VecDeque<UnnamedChangeset>,
+  /// The landings under way ([`UnpublishedLanding`]): each owes one more where it is dropped before its end is known.
+  landing: usize,
+  /// The most it may owe at once ([`forget_bound`]), as the last landing asked for found it ([`landing_admitted`]):
+  /// kept here because a drop, which may come while the shard's state is lent, cannot ask for it.
+  bound: usize,
+}
+
+impl Unnamed {
+  /// Owes nothing.
+  const fn new() -> Unnamed {
+    Unnamed {
+      owed: std::collections::VecDeque::new(),
+      landing: 0,
+      bound: 0,
+    }
+  }
+
+  /// Whether one landing more may be under way where at most `bound` may be owed: every one under way dropped, and what
+  /// is owed already, would still be within it.
+  fn admits(&mut self, bound: usize) -> bool {
+    self.bound = bound;
+    self.owed.len().saturating_add(self.landing) < bound
+  }
+
+  /// Owes `changeset` to be forgotten; given back where as many as may be are owed already.
+  fn owe(&mut self, changeset: UnnamedChangeset) -> Option<UnnamedChangeset> {
+    if self.owed.len() >= self.bound {
+      return Some(changeset);
+    }
+    self.owed.push_back(changeset);
+    None
+  }
+}
+
 std::thread_local! {
-  /// The changesets this shard owes the store's forgetting ([`forget_later`]), settled by one task ([`forget_owed`]) a
-  /// changeset at a time. One a push at most, so bounded by the pushes this shard has landing at once.
-  static UNNAMED: core::cell::RefCell<std::collections::VecDeque<UnnamedChangeset>> =
-    const { core::cell::RefCell::new(std::collections::VecDeque::new()) };
+  /// What this shard owes the store's forgetting: within [`forget_bound`], past which no landing is asked for
+  /// ([`landing_admitted`]) and nothing more is owed ([`forget_later`]).
+  static UNNAMED: core::cell::RefCell<Unnamed> =
+    const { core::cell::RefCell::new(Unnamed::new()) };
   /// Whether the task forgetting [`UNNAMED`] runs.
   static FORGETTING: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
@@ -1339,35 +1384,73 @@ impl Drop for ForgetTask {
   }
 }
 
+/// Derived: the most changesets this shard may owe the store's forgetting at once, its landings under way with them
+/// ([`Unnamed`]): its attempts' own bound (`homes::settle_bound`, `clients_per_shard × region slots`), since every
+/// landing is one attempt's and owes one forgetting at most. So a shard that owes none refuses no landing an attempt
+/// was begun for.
+fn forget_bound(state: &ShardState) -> usize {
+  crate::vcs_store::homes::settle_bound(state)
+}
+
+/// Whether one landing more may be asked of the store: false, counted ([`PUSH_FORGETS_AT_BOUND`]), where what this shard
+/// owes its forgetting and the landings under way are at [`forget_bound`]. Every landing asks, so it is also where a
+/// forget task refused to a drop ([`forget_later`]) is started: what is owed waits for the next landing asked for at
+/// most, admitted or not.
+fn landing_admitted(state: &mut ShardState) -> bool {
+  if !forgetting_started() {
+    state.count(PUSH_FORGET_TASK_REFUSED, 1);
+  }
+  let bound = forget_bound(state);
+  let admitted = with_unnamed(|unnamed| unnamed.admits(bound)).unwrap_or(false);
+  if !admitted {
+    state.count(PUSH_FORGETS_AT_BOUND, 1);
+  }
+  admitted
+}
+
 /// Owes `changeset` to be forgotten, and starts the task that forgets what this shard owes where none runs
 /// (`vcs_store::homes::settle_later`'s way with the region's holds): what a drop, which cannot wait for the store, leaves
 /// to be waited for and counted. Where no task can be started (counted, [`PUSH_FORGET_TASK_REFUSED`]), what is owed
-/// waits for the next that is. On a thread ending with its shard nothing can be owed any more: the row stays, as one a
-/// crash there leaves does, for the store's own scrub.
+/// waits for the next landing asked for ([`landing_admitted`]). Where as many as may be are owed already, it stays in
+/// the store, counted and logged ([`UnnamedChangeset::kept`]): landings admitted together, none of them under way yet,
+/// are what may come to one too many. On a thread ending with its shard nothing can be owed any more: the row stays, as
+/// one a crash there leaves does, for the store's own scrub.
 fn forget_later(changeset: UnnamedChangeset) {
-  let _ = owed_changesets(|unnamed| unnamed.push_back(changeset));
-  if FORGETTING
-    .try_with(|forgetting| forgetting.replace(true))
-    .unwrap_or(true)
-  {
-    return;
+  if let Some(over) = with_unnamed(|unnamed| unnamed.owe(changeset)).flatten() {
+    let _ = crate::state::with_state_counted(|state| over.kept(state, &Unlanded::AttemptsAtBound));
   }
-  if slates_rt::futures::spawn_detached(forget_owed(ForgetTask)).is_err() {
+  if !forgetting_started() {
     let _ = crate::state::with_state_counted(|state| state.count(PUSH_FORGET_TASK_REFUSED, 1));
   }
 }
 
-/// Forgets what this shard owes ([`UNNAMED`]), each changeset's answer awaited and counted, until nothing is owed.
+/// Starts the task that forgets what this shard owes where anything is owed and none runs; false where none could be
+/// started (the shard has no task to spare), for the caller to count.
+fn forgetting_started() -> bool {
+  let due = unnamed_len() > 0
+    && FORGETTING
+      .try_with(|forgetting| !forgetting.replace(true))
+      .unwrap_or(false);
+  !due || slates_rt::futures::spawn_detached(forget_owed(ForgetTask)).is_ok()
+}
+
+/// Forgets what this shard owes ([`UNNAMED`]), each changeset's answer awaited and counted, until nothing is owed. The
+/// turn is yielded after each: a store whose owner is gone refuses at once (`OwnerError::Gone`), with nothing to wait
+/// for, so the whole of it would be one step of the shard's.
 async fn forget_owed(_task: ForgetTask) {
-  while let Some(changeset) = owed_changesets(std::collections::VecDeque::pop_front).flatten() {
+  while let Some(changeset) = with_unnamed(|unnamed| unnamed.owed.pop_front()).flatten() {
     changeset.forget().await;
+    slates_rt::futures::yield_now().await;
   }
 }
 
+/// How many changesets this shard owes the store's forgetting.
+fn unnamed_len() -> usize {
+  with_unnamed(|unnamed| unnamed.owed.len()).unwrap_or(0)
+}
+
 /// Runs `with` over what this shard owes ([`UNNAMED`]): none on a thread whose storage is gone.
-fn owed_changesets<R>(
-  with: impl FnOnce(&mut std::collections::VecDeque<UnnamedChangeset>) -> R,
-) -> Option<R> {
+fn with_unnamed<R>(with: impl FnOnce(&mut Unnamed) -> R) -> Option<R> {
   UNNAMED
     .try_with(|unnamed| {
       unnamed
@@ -1377,6 +1460,23 @@ fn owed_changesets<R>(
     })
     .ok()
     .flatten()
+}
+
+/// Lets go what this thread keeps of its shard's pushes outside the shard's state, as `state::take` ends the shard here:
+/// the changesets owed the store's forgetting, logged, their rows left for the store's own scrub as a crash leaves them;
+/// the forget task's mark; and what the bulk helpers did for seals and no seal counted. The next shard on this thread
+/// begins owing nothing. A landing still under way stays counted, and takes itself off as it drops.
+pub(crate) fn drain_on_shard_take() {
+  let owed = with_unnamed(|unnamed| core::mem::take(&mut unnamed.owed)).unwrap_or_default();
+  if !owed.is_empty() {
+    slates_machine::log_line!(
+      "slates-server: {} changesets of git pushes, landed while their homing fell short, were not forgotten: their \
+       shard ended",
+      owed.len()
+    );
+  }
+  let _ = FORGETTING.try_with(|forgetting| forgetting.set(false));
+  parallel_write::drain_sealed_beside();
 }
 
 /// Fills `buffer` up to `PIECE_BYTES` (or remaining `len - *at`) from the origin shard's content
@@ -4456,12 +4556,16 @@ fn begin_homing(state: &mut ShardState, decision: &mut DecidingPush) -> Result<b
 }
 
 /// Asks the edge to home the push's `names`, hashed, and its pack at once: puts the names in the origin store, allocates
-/// the attempt owner, and takes a record hold on the staged pack. Refused, everything it took is given back.
+/// the attempt owner, and takes a record hold on the staged pack. Refused, everything it took is given back; refused
+/// before any of it where its changeset could not be landed after ([`landing_admitted`]).
 fn ask_homing_pair(
   state: &mut ShardState,
   decision: &mut DecidingPush,
   (names, count): (HashedNames, u64),
 ) -> Result<(), PushFailed> {
+  if !landing_admitted(state) {
+    return Err(PushFailed::Unlanded(Unlanded::AttemptsAtBound));
+  }
   let Some(identity) = names.put(state) else {
     return Err(PushFailed::Unlanded(Unlanded::NamesNotPut));
   };
@@ -4509,9 +4613,9 @@ fn apply_homed_pair(
   if names_ok && pack_ok {
     decision.sealed.homed_as(named);
     decision.sealed.pack_homed_as(packed);
-    return match landing_of(state, repository, (names.bytes, packed)) {
-      Some(landing) => Homing::LandDue(Box::new(Landing { tickets, ..landing })),
-      None => Homing::Unlanded(Unlanded::NoLanding),
+    return match landing_asked_for(state, repository, (names.bytes, packed)) {
+      Ok(landing) => Homing::LandDue(Box::new(Landing { tickets, ..landing })),
+      Err(why) => Homing::Unlanded(why),
     };
   }
   if names_ok {
@@ -4772,13 +4876,17 @@ pub(crate) const SMALL_SINGLE_MESSAGE_LANDS: &str = "vcs.git.push.small_single_m
 /// had ([`landed_and_published`]). Format: a counter name.
 pub(crate) const PUSH_UNHOMED_FORGOTTEN: &str = "vcs.git.push.unhomed_lands_forgotten";
 
-/// Counter: such changesets the store refused to forget, each logged: a row no record names, left for the store's own
-/// scrub. Format: a counter name.
+/// Counter: such changesets the store refused to forget, or the shard had no place left to owe ([`forget_later`]), each
+/// logged: a row no record names, left for the store's own scrub. Format: a counter name.
 pub(crate) const PUSH_UNHOMED_KEPT: &str = "vcs.git.push.unhomed_lands_kept";
 
 /// Counter: the task forgetting the changesets this shard owes not started ([`forget_later`]): they wait for the next
-/// that is. Format: a counter name.
+/// landing asked for ([`landing_admitted`]). Format: a counter name.
 pub(crate) const PUSH_FORGET_TASK_REFUSED: &str = "vcs.git.push.forget_task_refused";
+
+/// Counter: landings refused (`Unlanded::AttemptsAtBound`) because the changesets this shard owes the store's forgetting
+/// and its landings under way were at their bound ([`forget_bound`]). Format: a counter name.
+pub(crate) const PUSH_FORGETS_AT_BOUND: &str = "vcs.git.push.forgets_at_bound";
 
 /// Counted most: the largest pack slab buffer one landing allocated ([`landed_in_pieces`],
 /// [`parallel_write::land_payload_parallel`]), at most
@@ -4788,15 +4896,21 @@ pub(crate) const LAND_BUFFER_MOST: &str = "git_push.land_buffer_most";
 /// Repository `repository`'s push's changeset as the edge lands it (A-767 C5): `Names` the names' rows their homing
 /// gave back, and `Payload` the pack `packed` names in the origin's content store, read a piece at a time as it lands
 /// ([`landed_in_pieces`]); its sequence the repository's next, taken now so two pushes landing side by side never share
-/// one. None where the daemon holds no store, or the repository no store here. A git commit the server makes lands the
-/// same way (`vcs_store::commits::make_deferred`, C5 2b piece 3).
-pub(crate) fn landing_of(
+/// one. Refused where the daemon holds no store, or the repository no store here (`Unlanded::NoLanding`), and where the
+/// shard may have no landing more under way ([`landing_admitted`]), before its sequence is taken.
+fn landing_asked_for(
   state: &mut ShardState,
   repository: RepositoryId,
   (names, pack): (Vec<u8>, (slates_vcs::ContentId, u64)),
-) -> Option<Landing> {
-  let disk = state.vcs_disk.clone()?;
-  let sequence = state.vcs_stores.next_changeset(repository)?;
+) -> Result<Landing, Unlanded> {
+  let disk = state.vcs_disk.clone().ok_or(Unlanded::NoLanding)?;
+  if !landing_admitted(state) {
+    return Err(Unlanded::AttemptsAtBound);
+  }
+  let sequence = state
+    .vcs_stores
+    .next_changeset(repository)
+    .ok_or(Unlanded::NoLanding)?;
   let header = slates_store::log::Header {
     tool: slates_store::log::Tool::Git,
     repository: u128::from_be_bytes(repository.bytes),
@@ -4807,13 +4921,23 @@ pub(crate) fn landing_of(
     time_ns: slates_rt::futures::now_ns(),
     sections: 0,
   };
-  Some(Landing {
+  Ok(Landing {
     disk,
     header,
     names,
     pack,
     tickets: PairTickets::default(),
   })
+}
+
+/// [`landing_asked_for`], for a git commit the server makes (`vcs_store::commits::make_deferred`, C5 2b piece 3), which
+/// gives back what it holds whatever the refusal.
+pub(crate) fn landing_of(
+  state: &mut ShardState,
+  repository: RepositoryId,
+  parts: (Vec<u8>, (slates_vcs::ContentId, u64)),
+) -> Option<Landing> {
+  landing_asked_for(state, repository, parts).ok()
 }
 
 /// What follows a push's decision: `post-receive`'s hooks where one runs.
