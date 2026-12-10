@@ -3665,9 +3665,7 @@ async fn resident_bytes(contents: &[slates_hg::filerev::FileContents]) -> Option
 /// Derived: the file revisions of a segment of `revisions` one settling turn takes: an import's segment's share of it
 /// ([`SEGMENT_COARSENING`](super::hg_run::SEGMENT_COARSENING)), one at least.
 fn settling_turn(revisions: usize) -> usize {
-  revisions
-    .div_ceil(super::hg_run::SEGMENT_COARSENING)
-    .max(1)
+  revisions.div_ceil(super::hg_run::SEGMENT_COARSENING).max(1)
 }
 
 /// Settles a segment whose landing ended (`ok`, whether the store took it): `held` given back and counted, then its file
@@ -4583,10 +4581,10 @@ async fn store_wants_answered(
     .then_some(())
 }
 
-/// Derived: async segment-landing pipeline depth (`4`: half the SplinterDB target fanout `8`, R3), overlapping
-/// segments in strict FIFO order with `slates-store`. Their file texts stay resident meanwhile, so one segment's bound
-/// of them is the most in flight at once ([`LandingPipe::past_resident_bound`]): the depth is reached by segments their
-/// deltas cut, never by ones their texts did.
+/// Async segment-landing pipeline depth, overlapping segments in strict FIFO order with `slates-store`. Their file texts
+/// stay resident meanwhile, so one segment's bound of them is the most in flight at once
+/// ([`LandingPipe::past_resident_bound`]): segments their deltas cut reach the depth, never ones their texts did.
+/// Derived: half the SplinterDB target fanout `8` (R3).
 const SEGMENT_PIPELINE_DEPTH: usize = 4;
 
 /// One prepared segment queued into the ordered detached landing worker, optionally carrying its
@@ -4647,11 +4645,9 @@ struct LandingPipe {
 impl LandingPipe {
   /// Whether another segment of `resident` file-text bytes would keep more than one segment's bound of them in flight.
   fn past_resident_bound(&self, resident: u64) -> bool {
-    let in_flight = self
-      .queue
-      .pending
-      .iter()
-      .fold(resident, |sum, segment| sum.saturating_add(segment.resident));
+    let in_flight = self.queue.pending.iter().fold(resident, |sum, segment| {
+      sum.saturating_add(segment.resident)
+    });
     self
       .bounds
       .is_some_and(|bounds| in_flight > bounds.resident)
@@ -6607,8 +6603,14 @@ async fn last_segment_kept(
   if let Some(next) = taking.take_segment() {
     for segment in [segment, next] {
       let landing = (&mut *pipeline, &mut *verify_pool, &mut *unsynced);
-      let started =
-        start_segment_land(repository, taking, segment, (&mut *room, &mut *run), landing).await?;
+      let started = start_segment_land(
+        repository,
+        taking,
+        segment,
+        (&mut *room, &mut *run),
+        landing,
+      )
+      .await?;
       if let Err(outcome) = started {
         return Some(Err(outcome));
       }
@@ -6904,15 +6906,14 @@ async fn dispatch_segment_land(
   } else {
     section_bytes
   };
-  if let Err(outcome) =
-    make_pipeline_room(
-      (pipeline, verify_pool),
-      taking,
-      room,
-      run,
-      (desired_charge, resident),
-    )
-    .await?
+  if let Err(outcome) = make_pipeline_room(
+    (pipeline, verify_pool),
+    taking,
+    room,
+    run,
+    (desired_charge, resident),
+  )
+  .await?
   {
     release_orphan_held(&mut queued.held, false);
     return Some(SegmentDispatch::Refused(outcome));
@@ -7195,8 +7196,15 @@ async fn prepare_held_segment(
   taking: &mut Taking,
   segment: &mut PushSegment,
   verify_pool: &mut VerifyPool,
-) -> Option<Result<(super::hg_run::HeldSegment, [super::hg_run::PrehashedSection; 3]), PushOutcome>>
-{
+) -> Option<
+  Result<
+    (
+      super::hg_run::HeldSegment,
+      [super::hg_run::PrehashedSection; 3],
+    ),
+    PushOutcome,
+  >,
+> {
   let unlanded = || Some(Err(PushOutcome::refused(&abort(UNLANDED.to_vec()))));
   let Taking {
     intake,

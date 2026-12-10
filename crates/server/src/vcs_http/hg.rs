@@ -3492,20 +3492,15 @@ fn rendered_discovery(state: &mut crate::state::ShardState, id: RepositoryId) ->
   let heads = crate::vcs_store::hg_view::fast_topological_heads_in(state, id)
     .map(|nodes| encode_heads_body(&nodes));
   let mut compressor = ScopedCompressor::new(PeerLocality::Loopback);
-  let replies = crate::vcs_store::hg_view::lend_in(
-    state,
-    id,
-    &mut Admission::new(room),
-    |store, room| {
-      let heads =
-        heads.or_else(|| run_fast_subcall(store, b"heads", &[], &mut compressor, room));
+  let replies =
+    crate::vcs_store::hg_view::lend_in(state, id, &mut Admission::new(room), |store, room| {
+      let heads = heads.or_else(|| run_fast_subcall(store, b"heads", &[], &mut compressor, room));
       let branchmap = run_fast_subcall(store, b"branchmap", &[], &mut compressor, room);
       [(WireCmd::Heads, heads), (WireCmd::Branchmap, branchmap)]
         .into_iter()
         .filter_map(|(cmd, body)| body.map(|body| (cmd, body)))
         .collect::<Vec<_>>()
-    },
-  )?;
+    })?;
   state.count(HG_DISCOVERY_REPUBLISHED, to_u64(replies.len()));
   Some(Discovery {
     namespace: hg_cache::daemon_namespace(state),
@@ -3520,8 +3515,7 @@ fn rendered_discovery(state: &mut crate::state::ShardState, id: RepositoryId) ->
 /// Publishes repository `id`'s `heads` and `branchmap` replies at the data epoch its push just
 /// opened ([`rendered_discovery`]). Publishing refuses a reply whose epoch moved on meanwhile.
 pub(crate) fn republish_discovery(id: RepositoryId) {
-  let Some(discovery) =
-    crate::state::with_state(|state| rendered_discovery(state, id)).flatten()
+  let Some(discovery) = crate::state::with_state(|state| rendered_discovery(state, id)).flatten()
   else {
     return;
   };

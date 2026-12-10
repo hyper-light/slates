@@ -2693,13 +2693,13 @@ mod w13_2_b_tests {
 
 #[cfg(test)]
 mod post_push_cache_tests {
-  use slates_vfs::clock::Clock as _;
   use slates_db::catalog::{Principal, RepositoryEntry, RepositoryId, StateChange};
   use slates_db::op::Op;
   use slates_hg::Admission;
-  use slates_hg::push::check::HeadsArgument;
   use slates_hg::push::Outcome;
+  use slates_hg::push::check::HeadsArgument;
   use slates_ipc::protocol::{ObjectFormat, VcsTool};
+  use slates_vfs::clock::Clock as _;
 
   use super::ServedViews;
   use crate::repository::hg_push::tests::{Commit, history_of};
@@ -2740,7 +2740,10 @@ mod post_push_cache_tests {
     let key = key(WireCmd::Capabilities);
     let (record, cap) = on(|state| {
       let repositories = state.db.partition().repositories();
-      let record = repositories.repository(repository).expect("the record").clone();
+      let record = repositories
+        .repository(repository)
+        .expect("the record")
+        .clone();
       (record, hg_cache::small_cache_cap_bytes(state))
     });
     let entry = SmallEntry::new(
@@ -2764,10 +2767,7 @@ mod post_push_cache_tests {
         &mut Admission::new(u64::MAX),
       )
       .await;
-    assert!(
-      matches!(outcome, Some(Outcome::Accepted(_))),
-      "{outcome:?}"
-    );
+    assert!(matches!(outcome, Some(Outcome::Accepted(_))), "{outcome:?}");
   }
 
   /// Makes `node` a secret root in `repository`'s register.
@@ -2814,7 +2814,12 @@ mod post_push_cache_tests {
       let made = history_of(&commits);
       let bundle = |at: usize| crate::vcs_http::daemon_edge_tests::history_bundle(&made, &[at]);
       let tip = |at: usize| crate::verbs::hex_of(&made[at].node);
-      let discovery = || (shared_reply(WireCmd::Heads), shared_reply(WireCmd::Branchmap));
+      let discovery = || {
+        (
+          shared_reply(WireCmd::Heads),
+          shared_reply(WireCmd::Branchmap),
+        )
+      };
       let answered = |at: usize| {
         (
           Some(format!("{}\n", tip(at))),
