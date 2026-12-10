@@ -20,7 +20,8 @@
 //! `0\n<message>\n` refused.
 //!
 //! **Stricter than 7.2, on purpose.** 7.2 reads `X-HgArgs-Post` with `int()`; here it is decimal digits alone, and a
-//! length past the body is refused (7.2 reads what there is). A field's escapes are read as the bytes they name.
+//! length past the body is refused (7.2 reads what there is), as is the header sent twice, since where the input begins
+//! would rest on which one a reader took. A field's escapes are read as the bytes they name.
 //!
 //! **Bounds.** The request itself, and the caller's admission: a decode counts the fields and their decoded bytes
 //! first, charges the exact total, then decodes once into the caller's buffer; what it joins or sorts on the way is
@@ -145,7 +146,7 @@ fn is_numbered(name: &[u8], prefix: &[u8], number: u64) -> bool {
 /// Why an HTTP request or body was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
-  /// An `X-HgArgs-Post` that is not decimal digits, or longer than the body.
+  /// An `X-HgArgs-Post` that is not decimal digits, longer than the body, or sent twice.
   PostArguments,
   /// A named argument the request does not carry (7.2: `KeyError`).
   MissingArgument {
@@ -184,9 +185,14 @@ enum Source<'a> {
 /// Where 7.2 reads `request`'s arguments from: the body's first `X-HgArgs-Post` bytes when it is sent and not zero,
 /// else the numbered headers.
 fn source<'a>(request: &Request<'a>) -> Result<Source<'a>, Refusal> {
-  let declared = match request.header(POST_ARGUMENTS_HEADER) {
-    Some(text) => decimal(text).ok_or(Refusal::PostArguments)?,
-    None => 0,
+  let mut sent = request
+    .headers
+    .iter()
+    .filter(|(name, _)| name.eq_ignore_ascii_case(POST_ARGUMENTS_HEADER));
+  let declared = match (sent.next(), sent.next()) {
+    (None, _) => 0,
+    (Some((_, text)), None) => decimal(text).ok_or(Refusal::PostArguments)?,
+    (Some(_), Some(_)) => return Err(Refusal::PostArguments),
   };
   if declared == 0 {
     return Ok(Source::Headers);
@@ -597,8 +603,9 @@ mod tests {
   }
 
   /// A-569: do read arguments 7.2's client puts at the body's front (`X-HgArgs-Post`), with `unbundle`'s input after
-  /// them, and arguments in the query alone. Expect the post arguments read over the headers', the input after them,
-  /// and the query's fields read where nothing else carries arguments.
+  /// them and with nothing after them, and arguments in the query alone. Expect the post arguments read over the
+  /// headers', the input after them, empty where they are the whole body, and the query's fields read where nothing else
+  /// carries arguments.
   #[test]
   fn arguments_read_from_the_body_or_the_query() {
     let headers: [(&[u8], &[u8]); 2] = [(b"x-hgargs-post", b"10"), (b"X-HgArg-1", b"heads=no")];
@@ -612,6 +619,11 @@ mod tests {
     let read = fields(&request, &mut room(), &mut buffer).unwrap();
     assert_eq!(read.value(b"heads"), Some(&b"abcd"[..]));
     assert_eq!(payload(&request), Ok(&b"HG20..."[..]));
+    let arguments_alone = Request {
+      body: b"heads=abcd",
+      ..request
+    };
+    assert_eq!(payload(&arguments_alone), Ok(&b""[..]));
     let mut query_buffer = Vec::new();
     let query = decode(b"cmd=lookup&key=a+b%2B", &[], b"", &mut query_buffer).unwrap();
     assert_eq!(query.value(b"key"), Some(&b"a b+"[..]));
@@ -664,17 +676,21 @@ mod tests {
     );
   }
 
-  /// AC-HG.9 (hostile input), A-569: do declare post arguments longer than the body, a post length that is not
-  /// digits, a named argument the request lacks, and fields past the admission. Expect `PostArguments`,
-  /// `MissingArgument` at its position, and `PastAdmission` with nothing charged.
+  /// AC-HG.9 (hostile input), A-569, A-997: do declare post arguments longer than the body by one and by the most a
+  /// length can be, a post length that is not digits, signed either way, one sent twice, a named argument the request
+  /// lacks, and fields past the admission. Expect `PostArguments` of each length, `MissingArgument` at its position, and
+  /// `PastAdmission` with nothing charged.
   #[test]
   fn requests_mercurial_would_misread_are_refused() {
-    let long: [(&[u8], &[u8]); 1] = [(b"X-HgArgs-Post", b"11")];
-    let signed: [(&[u8], &[u8]); 1] = [(b"X-HgArgs-Post", b"+1")];
     let read =
       |headers: &[(&[u8], &[u8])]| decode(b"", headers, b"0123456789", &mut Vec::new()).map(|_| ());
-    assert_eq!(read(&long), Err(Refusal::PostArguments));
-    assert_eq!(read(&signed), Err(Refusal::PostArguments));
+    let longest = u64::MAX.to_string();
+    for length in ["11", &longest, "+1", "-1"] {
+      let headers: [(&[u8], &[u8]); 1] = [(b"X-HgArgs-Post", length.as_bytes())];
+      assert_eq!(read(&headers), Err(Refusal::PostArguments), "{length}");
+    }
+    let twice: [(&[u8], &[u8]); 2] = [(b"X-HgArgs-Post", b"0"), (b"x-hgargs-post", b"0")];
+    assert_eq!(read(&twice), Err(Refusal::PostArguments));
     let mut buffer = Vec::new();
     let only_one = decode(b"cmd=x&one=1", &[], b"", &mut buffer).unwrap();
     assert_eq!(

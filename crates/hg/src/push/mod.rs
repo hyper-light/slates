@@ -325,8 +325,6 @@ pub enum Refusal {
     /// The phase's number.
     number: i32,
   },
-  /// A changegroup's payload whose chunks could not be found again in a bundle already decoded.
-  Payloads(bundle2::Refusal),
   /// More than the request's admission had left.
   PastAdmission(PastAdmission),
 }
@@ -393,23 +391,61 @@ impl Outcome {
   }
 }
 
+/// Why a push's bundle was not read: the outcome refusing it, and where more than its room was asked, what was asked of
+/// what was left, which a caller that knows what bounds the room answers in words of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unread {
+  /// The outcome.
+  pub outcome: Outcome,
+  /// What was asked past the room, where that is why.
+  pub past: Option<PastAdmission>,
+}
+
+impl From<Outcome> for Unread {
+  /// A bundle refused whatever its room.
+  fn from(outcome: Outcome) -> Unread {
+    Unread {
+      outcome,
+      past: None,
+    }
+  }
+}
+
+impl From<Refusal> for Unread {
+  /// A bundle whose parts could not be read.
+  fn from(refusal: Refusal) -> Unread {
+    Unread {
+      outcome: Outcome::refused(&refusal.refused()),
+      past: match refusal {
+        Refusal::PastAdmission(past) => Some(past),
+        _ => None,
+      },
+    }
+  }
+}
+
 /// Reads a push's bundle as 7.2's `unbundle` reads it (module docs): the parts a push's handlers take ([`read`]), or the
 /// outcome refusing it.
 pub fn read_bundle(bundle: &[u8], admission: &mut Admission) -> Result<Unbundle, Outcome> {
-  let plain = plain_bundle(bundle, admission)?;
-  let decoded = Bundle2::decode(&plain, admission).map_err(|refusal| stream_refused(&refusal))?;
+  let plain = plain_bundle(bundle, admission).map_err(|unread| unread.outcome)?;
+  let decoded = decoded(&plain, admission).map_err(|unread| unread.outcome)?;
   read(&decoded, admission).map_err(|refusal| Outcome::refused(&refusal.refused()))
 }
 
-/// A push's bundle made plain ([`crate::compression::plain`]), its header judged first, or the outcome refusing it.
-fn plain_bundle<'a>(bundle: &'a [u8], admission: &mut Admission) -> Result<Cow<'a, [u8]>, Outcome> {
+/// A push's bundle made plain ([`crate::compression::plain`]), its header judged first.
+fn plain_bundle<'a>(bundle: &'a [u8], admission: &mut Admission) -> Result<Cow<'a, [u8]>, Unread> {
   let Some(header) = bundle.first_chunk::<HEADER_LEN>() else {
-    return Err(Outcome::Unprocessed(ended_early(bundle.len())));
+    return Err(Outcome::Unprocessed(ended_early(bundle.len())).into());
   };
   if let Some(refused) = unread_header(header) {
-    return Err(refused);
+    return Err(refused.into());
   }
   compression::plain(bundle, admission).map_err(plain_refused)
+}
+
+/// A push's bundle2, plain, decoded.
+fn decoded<'a>(plain: &'a [u8], admission: &mut Admission) -> Result<Bundle2<'a>, Unread> {
+  Bundle2::decode(plain, admission).map_err(|refusal| stream_refused(&refusal))
 }
 
 /// A push's bundle in bytes the push owns (module docs, "A changegroup's payload, once"): a request's body, the bundle
@@ -449,21 +485,17 @@ pub struct InPlace {
 }
 
 /// Reads `bundle` as [`read_bundle`] reads one, and refuses it alike, but for its changegroup's payload: that is found,
-/// not copied, and [`InPlace::gathering`] takes it out of the bundle's own bytes.
-pub fn read_in_place(bundle: OwnedBundle, admission: &mut Admission) -> Result<InPlace, Outcome> {
+/// not copied, and [`InPlace::gathering`] takes it out of the bundle's own bytes. What `admission` is asked for is what
+/// is made beside those bytes: a compressed bundle's plain ones, the decoded parts and the other payloads.
+pub fn read_in_place(bundle: OwnedBundle, admission: &mut Admission) -> Result<InPlace, Unread> {
   let plain = plain_bundle(bundle.bytes(), admission)?;
-  let decoded = Bundle2::decode(&plain, admission).map_err(|refusal| stream_refused(&refusal))?;
+  let decoded = decoded(&plain, admission)?;
   let mut chunks = Vec::new();
-  let mut find = |_: &Bundle2<'_>, index: usize, admission: &mut Admission| {
-    chunks =
-      bundle2::payload_places(&plain, index, admission).map_err(|refusal| match refusal {
-        bundle2::Refusal::PastAdmission(past) => Refusal::PastAdmission(past),
-        other => Refusal::Payloads(other),
-      })?;
+  let mut find = |bundle: &Bundle2<'_>, index: usize, admission: &mut Admission| {
+    chunks = bundle.payload_places(&plain, index, admission)?;
     Ok(Vec::new())
   };
-  let unbundle = read_taking(&decoded, admission, &mut find)
-    .map_err(|refusal| Outcome::refused(&refusal.refused()))?;
+  let unbundle = read_taking(&decoded, admission, &mut find)?;
   let inflated = match plain {
     Cow::Borrowed(_) => None,
     Cow::Owned(inflated) => Some(inflated),
@@ -604,12 +636,20 @@ fn unknown_version(version: &[u8]) -> Vec<u8> {
   [prefix, UNKNOWN_VERSION, version].concat()
 }
 
-/// The outcome of a bundle2 [`crate::compression::plain`] refused: its stream's parameters as the decoder refuses them,
-/// and every other fault as an abort.
-fn plain_refused(refusal: compression::Refusal) -> Outcome {
-  match refusal {
-    compression::Refusal::Bundle2(refusal) => stream_refused(&refusal),
-    other => Outcome::refused(&unread(&other)),
+/// A bundle2 [`crate::compression::plain`] refused: its stream's parameters as the decoder refuses them, and every other
+/// fault as an abort.
+fn plain_refused(refusal: compression::Refusal) -> Unread {
+  let past = match &refusal {
+    compression::Refusal::Bundle2(refusal) => return stream_refused(refusal),
+    compression::Refusal::PastAdmission(past)
+    | compression::Refusal::Stream(compression::StreamRefusal::PastAdmission { past, .. }) => {
+      Some(*past)
+    }
+    _ => None,
+  };
+  Unread {
+    outcome: Outcome::refused(&unread(&refusal)),
+    past,
   }
 }
 
@@ -623,17 +663,23 @@ fn ended_early(got: usize) -> Vec<u8> {
   words
 }
 
-/// The outcome of a bundle2 stream its decoder refused: an unknown mandatory stream parameter as 7.2's
-/// `BundleUnknownFeatureError` (`error:unsupportedcontent` naming it, no part), every other fault as an abort.
-fn stream_refused(refusal: &bundle2::Refusal) -> Outcome {
-  match refusal {
-    bundle2::Refusal::UnknownMandatoryParameter { name } => {
-      Outcome::refused(&reply::Refused::Unsupported {
+/// A bundle2 stream its decoder refused: an unknown mandatory stream parameter as 7.2's `BundleUnknownFeatureError`
+/// (`error:unsupportedcontent` naming it, no part), every other fault as an abort.
+fn stream_refused(refusal: &bundle2::Refusal) -> Unread {
+  let (refused, past) = match refusal {
+    bundle2::Refusal::UnknownMandatoryParameter { name } => (
+      reply::Refused::Unsupported {
         parttype: None,
         params: vec![name.clone()],
-      })
-    }
-    other => Outcome::refused(&unread(other)),
+      },
+      None,
+    ),
+    bundle2::Refusal::PastAdmission(past) => (unread(refusal), Some(*past)),
+    other => (unread(other), None),
+  };
+  Unread {
+    outcome: Outcome::refused(&refused),
+    past,
   }
 }
 
@@ -1118,6 +1164,44 @@ mod in_place_tests {
     );
   }
 
+  /// A-724, A-997. Do: read a push's bundle from a body given up, plain and compressed, within every room from none to
+  /// what it needs. Expect: refused in each, naming what it asked past what that room had left, until it is read; and a
+  /// bundle cut short refused with no such word, room or not.
+  #[test]
+  fn a_bundle_given_up_that_needs_more_than_its_room_says_what_it_asked() {
+    let plain = bundle(&payload()[..64], 16, true);
+    let mut compressed = Vec::new();
+    compress_bundle(&plain, Engine::Zstd, 1, &mut compressed).unwrap();
+    for bundle in [&plain, &compressed] {
+      let within = |room: u64| {
+        read_in_place(
+          OwnedBundle::new(bundle.clone(), 0),
+          &mut Admission::new(room),
+        )
+        .map(|read| read.gathering().finish())
+      };
+      let mut room = 0;
+      let read = loop {
+        match within(room) {
+          Ok(read) => break read,
+          Err(unread) => {
+            let past = unread.past.expect("what it asked past its room");
+            assert!(past.asked > past.left && past.left <= room, "{past:?}");
+            room += past.asked - past.left;
+          }
+        }
+      };
+      assert!(room > 0);
+      assert_eq!(
+        read,
+        read_bundle(bundle, &mut Admission::new(u64::MAX)).unwrap()
+      );
+    }
+    let cut = OwnedBundle::new(plain[..plain.len() - 1].to_vec(), 0);
+    let unread = read_in_place(cut, &mut Admission::new(u64::MAX)).unwrap_err();
+    assert_eq!(unread.past, None);
+  }
+
   /// A-997. Do: read from bodies given up, and from bytes kept, each cut of a push's bundle, a bundle1, a headerless one,
   /// a version and a file no push is, and one whose bundle would begin past the body's end. Expect: the same outcome
   /// refusing each, whichever way it was read; the last refused as no bytes at all are.
@@ -1130,12 +1214,14 @@ mod in_place_tests {
       let room = || Admission::new(u64::MAX);
       let kept = read_bundle(bundle, &mut room()).unwrap_err();
       let given = read_in_place(OwnedBundle::new(bundle.to_vec(), 0), &mut room()).unwrap_err();
-      assert_eq!(given, kept, "{} bytes", bundle.len());
+      assert_eq!(given.outcome, kept, "{} bytes", bundle.len());
     }
     let past = OwnedBundle::new(whole.clone(), whole.len() + 1);
     assert_eq!(past.bytes(), b"");
     assert_eq!(
-      read_in_place(past, &mut Admission::new(u64::MAX)).unwrap_err(),
+      read_in_place(past, &mut Admission::new(u64::MAX))
+        .unwrap_err()
+        .outcome,
       read_bundle(b"", &mut Admission::new(u64::MAX)).unwrap_err()
     );
   }

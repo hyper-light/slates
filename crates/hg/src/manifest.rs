@@ -201,6 +201,26 @@ pub fn validate_delta(text: &[u8], delta: &[u8]) -> Result<(), Refusal> {
   Ok(())
 }
 
+/// Whether every hunk of `delta` puts whole lines in the place of whole lines of `base`, a manifest's text: each begins
+/// and ends where a line of `base` does, and what it writes ends one. `mpatch` also takes a hunk that begins or ends
+/// inside a line, and what such a hunk writes can read as a line the text it makes does not hold: only a delta this holds
+/// for may be read for the lines of its text.
+pub(crate) fn rewrites_whole_lines(base: &[u8], delta: &[u8]) -> bool {
+  let between_lines = |at: u32| {
+    usize::try_from(at).is_ok_and(|at| {
+      at.checked_sub(1)
+        .is_none_or(|before| base.get(before) == Some(&NEWLINE))
+    })
+  };
+  crate::delta::hunks(delta).all(|hunk| {
+    hunk.is_ok_and(|hunk| {
+      between_lines(hunk.start)
+        && between_lines(hunk.end)
+        && hunk.data.last().is_none_or(is_newline)
+    })
+  })
+}
+
 /// Start of the line containing `at` (byte after the preceding `\n`, or `0`).
 fn line_start_of(text: &[u8], at: usize) -> usize {
   text

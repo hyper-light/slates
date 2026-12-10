@@ -315,15 +315,7 @@ impl HgStores for ServedViews {
     if !crate::state::with_state(|state| held(state, id)).unwrap_or(false) {
       return None;
     }
-    let outcome = hg_push::unbundle_owned(id, pushing, room).await;
-    crate::state::with_state(|state| {
-      state.count(
-        PUSH_OWNED_BODY_BYTES,
-        slates_hg::push::take_owned_body_bytes(),
-      );
-    })
-    .unwrap_or_default();
-    pushed(id, outcome)
+    pushed(id, hg_push::unbundle_owned(id, pushing, room).await)
   }
 
   fn fast_heads(&mut self, id: RepositoryId) -> Option<Vec<Node>> {
@@ -566,8 +558,9 @@ pub(crate) const DECOMPRESS_PLAIN_BYTES: &str = "vcs_store.hg_fetch_decompress_p
 /// room). Format: a counter name in the status report.
 pub(crate) const DECOMPRESS_BYTES_MOST: &str = "vcs_store.hg_fetch_decompress_bytes_most";
 
-/// Counter: the pulls whose client's held changesets were found from the heads the served view keeps, the history unread
-/// (A-997, `slates_hg::serve::pull::held`; non-vacuity). Format: a counter name in the status report.
+/// Counter: the pulls over a view that keeps its heads, whose client's held changesets were found from the shorter side
+/// of its newest, the history unread (A-997, `slates_hg::serve::pull::held`; non-vacuity). Format: a counter name in the
+/// status report.
 pub(crate) const PULL_NEW_ONLY_HELD_CALLS: &str = "vcs.hg.pull.new_only_held_calls";
 /// Counter: the changesets a pull sent whose files were read from their manifests' stored deltas, no manifest rebuilt
 /// for them (A-997, `slates_hg::serve::getbundle`; non-vacuity). Format: a counter name in the status report.

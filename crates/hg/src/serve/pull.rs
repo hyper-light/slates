@@ -17,7 +17,9 @@
 //! it. So what the client lacks up to `top` is exactly what those reach and no common revision does: the same walk, from
 //! those instead of the heads asked. Reading every row of the history for it instead took 2.2 to 2.4 ms of a 3.8 ms
 //! `getbundle` of one changeset over Mercurial's own 57,036 (Apple M5 Max, 2026-12-10); that walk is now the tests'
-//! oracle.
+//! oracle. It reads each revision past `top`, so a client far behind, with more past `top` than up to it, is told from
+//! those up to it instead, each visited once ([`lacked_up_to`]), and so is every client of a view that keeps no heads:
+//! what a pull reads here is the shorter side of `top`, or that one side.
 //!
 //! **Phases** (`_getbundlephasespart`): a publishing repository sends every head public. Another sends each head in its
 //! own phase, and with draft heads also the public heads among what the draft heads hold and the public ones do not
@@ -34,7 +36,7 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
-use super::discovery::{head_revs, walked_head_revs};
+use super::discovery::head_revs;
 use super::{Refusal, Repository, Rev, node_list, node_of, parents_of};
 use crate::bookmarks::{Bookmark, divergent};
 use crate::phases::{Phase, PhaseHead};
@@ -107,17 +109,28 @@ impl Ranges {
   ) -> Result<Ranges, Refusal> {
     let mut ranges: Vec<core::ops::Range<Rev>> = Vec::new();
     while let Some(rev) = frontier.next_missing(repo, admission)? {
-      match ranges.last_mut() {
-        Some(last) if last.start == rev.saturating_add(1) => last.start = rev,
-        _ => {
-          admission.charge_items::<core::ops::Range<Rev>>(1)?;
-          ranges.push(rev..rev.saturating_add(1));
-        }
-      }
+      push_below(&mut ranges, rev, admission)?;
     }
     ranges.reverse();
     Ok(Ranges(ranges))
   }
+}
+
+/// Adds `rev`, below every revision of `ranges`, to them, newest first: the last one grown where `rev` is next to it,
+/// else one begun, its room charged to `admission`.
+fn push_below(
+  ranges: &mut Vec<core::ops::Range<Rev>>,
+  rev: Rev,
+  admission: &mut Admission,
+) -> Result<(), PastAdmission> {
+  match ranges.last_mut() {
+    Some(last) if last.start == rev.saturating_add(1) => last.start = rev,
+    _ => {
+      admission.charge_items::<core::ops::Range<Rev>>(1)?;
+      ranges.push(rev..rev.saturating_add(1));
+    }
+  }
+  Ok(())
 }
 
 impl FromIterator<core::ops::Range<Rev>> for Ranges {
@@ -357,6 +370,15 @@ impl Frontier {
     Ok(())
   }
 
+  /// Takes `rev`, at or past every revision held, where it was reached.
+  fn take(&mut self, rev: Rev) -> bool {
+    self
+      .reached
+      .last_key_value()
+      .is_some_and(|(next, _)| *next == rev)
+      && self.reached.pop_last().is_some()
+  }
+
   /// The next revision down a head alone reaches, its parents reached in turn; none once no such revision is left. A
   /// revision past the view, or a parent not before its child, is refused as the graph's fault.
   fn next_missing(
@@ -404,10 +426,10 @@ impl Held {
   }
 }
 
-/// What a client whose common revisions are `common` holds of the view (module docs). The view's heads are the ones it
-/// keeps ([`Repository::maintained_topological_heads`]), and then nothing here grows with the history; a view that
-/// filters changesets out keeps none, since a parent may be a head there only because its child is left out, and its own
-/// are found by [`walked_head_revs`].
+/// What a client whose common revisions are `common` holds of the view (module docs): from the heads the view keeps
+/// ([`Repository::maintained_topological_heads`]) and the revisions past the client's newest, where those are the fewer;
+/// else from the revisions up to it. A view that filters changesets out keeps no heads, since a parent may be a head
+/// there only because its child is left out.
 pub fn held(
   repo: &impl Repository,
   common: &[Rev],
@@ -419,14 +441,56 @@ pub fn held(
   if top >= repo.count() {
     return Err(Refusal::Graph { rev: top });
   }
-  let heads = match repo.maintained_topological_heads() {
-    Some(heads) => {
-      admission.charge_items::<Rev>(heads.len())?;
-      count_pull(|counts| &mut counts.new_only_held_calls);
-      heads
-    }
-    None => walked_head_revs(repo, admission)?,
+  let heads = repo.maintained_topological_heads();
+  if heads.is_some() {
+    count_pull(|counts| &mut counts.new_only_held_calls);
+  }
+  let past_top = repo.count().saturating_sub(top);
+  let lacked = match heads.filter(|_| past_top <= top) {
+    Some(heads) => lacked_below_heads(repo, heads, (top, common), admission)?,
+    None => lacked_up_to(repo, (top, common), admission)?,
   };
+  Ok(Held {
+    top: Some(top),
+    lacked,
+  })
+}
+
+/// What a client of `common` lacks of the revisions up to `top`, its newest, each of them visited, newest first: one not
+/// reached from a common revision by its turn never is, since what would reach it comes after it. Only what the client
+/// holds is read.
+fn lacked_up_to(
+  repo: &impl Repository,
+  (top, common): (Rev, &[Rev]),
+  admission: &mut Admission,
+) -> Result<Ranges, Refusal> {
+  let mut frontier = Frontier::default();
+  for rev in common {
+    frontier.reach(*rev, FROM_COMMON, admission)?;
+  }
+  let mut lacked = Vec::new();
+  for rev in (0..=top).rev() {
+    if !frontier.take(rev) {
+      push_below(&mut lacked, rev, admission)?;
+      continue;
+    }
+    for parent in parents_of(repo, rev)?.into_iter().flatten() {
+      frontier.reach(parent, FROM_COMMON, admission)?;
+    }
+  }
+  lacked.reverse();
+  Ok(Ranges(lacked))
+}
+
+/// What a client of `common` lacks of the revisions up to `top`, its newest, from `heads`, the view's own (module docs):
+/// what those up to `top`, and the parents up to it of each revision past it, reach and no common revision does.
+fn lacked_below_heads(
+  repo: &impl Repository,
+  heads: Vec<Rev>,
+  (top, common): (Rev, &[Rev]),
+  admission: &mut Admission,
+) -> Result<Ranges, Refusal> {
+  admission.charge_items::<Rev>(heads.len())?;
   let mut frontier = Frontier::default();
   for head in heads.into_iter().filter(|head| *head <= top) {
     frontier.reach(head, FROM_HEAD, admission)?;
@@ -441,16 +505,14 @@ pub fn held(
   for rev in common {
     frontier.reach(*rev, FROM_COMMON, admission)?;
   }
-  Ok(Held {
-    top: Some(top),
-    lacked: Ranges::missing_below(frontier, repo, admission)?,
-  })
+  Ranges::missing_below(frontier, repo, admission)
 }
 
 /// What this thread's pulls were spared since the last [`take_pull_counts`]: the fast paths' non-vacuity counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PullCounts {
-  /// Pulls whose held set was made from the heads the view keeps, no walk of the history ([`held`]).
+  /// Pulls over a view that keeps its heads, whose held set was made from the shorter side of the client's newest common
+  /// revision, no walk of the history ([`held`]).
   pub new_only_held_calls: u64,
   /// Missing changesets whose files were found in the lines their manifests' stored deltas wrote, no manifest rebuilt
   /// (`super::getbundle`'s walk).
@@ -545,6 +607,7 @@ mod held_tests {
 
   use slates_vcs::ContentStore;
 
+  use super::super::discovery::walked_head_revs;
   use super::super::getbundle::common_ancestors;
   use super::super::indexed::{Indexed, State};
   use super::super::tests::{TEST_LINE, joined, room};
@@ -662,7 +725,7 @@ mod held_tests {
       if usize::try_from(view.count()).unwrap() < whole {
         self.filtered += 1;
         let kept: BTreeSet<Rev> = index.topological_head_revs().into_iter().collect();
-        let own = super::walked_head_revs(view, &mut room()).unwrap();
+        let own = walked_head_revs(view, &mut room()).unwrap();
         self.exposed_heads += own.iter().filter(|head| !kept.contains(head)).count();
       }
     }
@@ -775,10 +838,21 @@ mod held_tests {
     assert!(met.all(), "a shape was never drawn: {met:?}");
   }
 
-  /// A line of `len` changesets that keeps its one head and counts the rows read of it.
+  /// A line of `len` changesets that keeps its one head, or as a filtered view none, and counts the rows read of it.
   struct Line {
     len: Rev,
+    filtered: bool,
     rows: Cell<u64>,
+  }
+
+  impl Line {
+    fn of(len: Rev) -> Line {
+      Line {
+        len,
+        filtered: false,
+        rows: Cell::new(0),
+      }
+    }
   }
 
   impl Repository for Line {
@@ -805,7 +879,7 @@ mod held_tests {
       false
     }
     fn maintained_topological_heads(&self) -> Option<Vec<Rev>> {
-      Some(self.len.checked_sub(1).into_iter().collect())
+      (!self.filtered).then(|| self.len.checked_sub(1).into_iter().collect())
     }
     fn phase(&self, _rev: Rev) -> Phase {
       Phase::Public
@@ -826,10 +900,7 @@ mod held_tests {
 
   /// The rows read and the bytes charged to find what a client one changeset behind a line of `len` holds and lacks.
   fn one_behind(len: Rev) -> (u64, u64) {
-    let line = Line {
-      len,
-      rows: Cell::new(0),
-    };
+    let line = Line::of(len);
     let (tip, common) = (len - 1, [len - 2]);
     let mut admission = room();
     let client: Held = held(&line, &common, &mut admission).unwrap();
@@ -847,14 +918,42 @@ mod held_tests {
     assert_eq!(one_behind(100), one_behind(1_000_000));
   }
 
+  /// A-997. Do: find what a client of a line's second changeset holds, over lines of a hundred and of a million; and what
+  /// one of each changeset of a line of fifty holds, over a view that keeps its heads and one that filters changesets out
+  /// and keeps none. Expect: two rows read and as many bytes charged however much lies past the client; and never more
+  /// rows than the client holds, nor, where the view keeps its heads, than one past the half of the line.
+  #[test]
+  fn a_client_far_behind_or_of_a_filtered_view_costs_no_more_than_what_it_holds() {
+    let far_behind = |len: Rev| {
+      let line = Line::of(len);
+      let mut admission = room();
+      let client = held(&line, &[1], &mut admission).unwrap();
+      assert!(client.contains(0) && client.contains(1) && !client.contains(2));
+      (line.rows.get(), u64::MAX - admission.left())
+    };
+    assert_eq!(far_behind(100).0, 2);
+    assert_eq!(far_behind(100), far_behind(1_000_000));
+    for (top, filtered) in (0..50).flat_map(|top| [(top, false), (top, true)]) {
+      let line = Line {
+        filtered,
+        ..Line::of(50)
+      };
+      let client = held(&line, &[top], &mut room()).unwrap();
+      assert!((0..50).all(|rev| client.contains(rev) == (rev <= top)));
+      let most = if filtered { top + 1 } else { (top + 1).min(26) };
+      assert!(
+        line.rows.get() <= u64::from(most),
+        "{} rows for {top}, filtered: {filtered}",
+        line.rows.get()
+      );
+    }
+  }
+
   /// A-997. Do: ask for the ancestors of a revision past the view, for a client of a revision past it. Expect: each
   /// refused as the graph's fault, naming it.
   #[test]
   fn a_revision_past_the_view_is_refused_as_the_graphs_fault() {
-    let line = Line {
-      len: 3,
-      rows: Cell::new(0),
-    };
+    let line = Line::of(3);
     let past = Err(Refusal::Graph { rev: 3 });
     assert_eq!(missing(&line, &[3], &[], &mut room()), past);
     assert_eq!(missing(&line, &[], &[3], &mut room()), past);

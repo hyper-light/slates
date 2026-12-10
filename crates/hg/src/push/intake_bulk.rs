@@ -204,6 +204,7 @@ pub(super) fn verify_manifest_chain(work: ManifestChainWork) -> ManifestChainDon
       };
       return chain_fault(items, err.into());
     }
+    let whole_lines = manifest::rewrites_whole_lines(base_slice, &spec.delta);
     if spec.drop_base_after {
       chunk_bases.remove(&base_node);
     }
@@ -213,7 +214,7 @@ pub(super) fn verify_manifest_chain(work: ManifestChainWork) -> ManifestChainDon
       spec,
       &next_buf,
       prev.as_ref(),
-      preencoded,
+      (preencoded, whole_lines),
       (&mut chain, work.window),
     ) {
       Ok(item) => item,
@@ -275,11 +276,12 @@ fn chain_fault(items: Vec<ManifestChainItemDone>, fault: Refused) -> ManifestCha
 /// Verifies one reconstructed manifest text inside a sub-chain: SHA-1DC check, manifest format
 /// check, written-entry extraction and path audit, BLAKE3 identity, storage delta encoding, and
 /// selective full-text retention (only when needed for whole storage or later delta bases).
+/// `whole_lines` says the incoming delta rewrites whole lines of its base.
 fn verify_chain_item(
   spec: ManifestChainSpec,
   text: &[u8],
   prev: Option<&ChainAnchor>,
-  preencoded: Option<Vec<u8>>,
+  (preencoded, whole_lines): (Option<Vec<u8>>, bool),
   (chain, window): (&mut Option<u64>, usize),
 ) -> Result<ManifestChainItemDone, Refused> {
   node::check(&spec.meta.node, &spec.meta.p1, &spec.meta.p2, text).map_err(|fault| {
@@ -309,8 +311,13 @@ fn verify_chain_item(
   }
   let text_identity = *blake3::hash(text).as_bytes();
   let text_len = text.len();
-  let (delta_base, hashed_delta) =
-    encode_chain_delta(spec.meta.base, spec.delta, prev, (text, preencoded), window);
+  let (delta_base, hashed_delta) = encode_chain_delta(
+    spec.meta.base,
+    whole_lines.then_some(spec.delta),
+    prev,
+    (text, preencoded),
+    window,
+  );
   let (hashed_text, kept_text) =
     retain_chain_text(text, hashed_delta.as_ref(), chain, (spec.keep_text, window));
   Ok(ManifestChainItemDone {
@@ -332,10 +339,11 @@ fn verify_chain_item(
 
 /// Computes and hashes the stored manifest delta against `prev` (reusing the verified incoming
 /// delta when `incoming_base == prev.node`, a pre-encoded branch-switch delta when supplied, or
-/// running `delta::encode_lines` otherwise).
+/// running `delta::encode_lines` otherwise). `incoming_delta` is none where it rewrites parts of
+/// lines, which no row keeps (`manifest_row`'s rule 1).
 fn encode_chain_delta(
   incoming_base: Node,
-  incoming_delta: Vec<u8>,
+  incoming_delta: Option<Vec<u8>>,
   prev: Option<&ChainAnchor>,
   (text, preencoded): (&[u8], Option<Vec<u8>>),
   window: usize,
@@ -344,7 +352,9 @@ fn encode_chain_delta(
     return (incoming_base, None);
   };
   let prev_node = prev.node();
-  if prev_node == incoming_base {
+  if prev_node == incoming_base
+    && let Some(incoming_delta) = incoming_delta
+  {
     return (
       incoming_base,
       Some(PrehashedBytes::hash_for_store(incoming_delta, window)),

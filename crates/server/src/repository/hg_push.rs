@@ -86,7 +86,7 @@ use slates_hg::push::{
   Asks, Gathering, Outcome as PushOutcome, OwnedBundle, Unbundle, read_bundle, read_in_place,
 };
 use slates_hg::serve::Repository;
-use slates_hg::{Admission, Node};
+use slates_hg::{Admission, Node, PastAdmission};
 use slates_ipc::protocol::{DatabaseRefusal, Refusal};
 use slates_merge::engine::Increment;
 use slates_vcs::{ContentStore, IndexRefused};
@@ -1759,8 +1759,10 @@ pub(crate) async fn unbundle(
 /// [`unbundle`] for a push that gives up its bundle's bytes (A-997, `slates_hg::push` "A changegroup's payload, once"),
 /// which its edge charged to `room` as they arrived: judged, named by the same bytes, landed and answered alike, its
 /// changegroup taken out of those bytes where they lie, so the push holds it once, and lets it go once its texts are
-/// landed. Reading it asks its room for none of its length again, so the bound [`unbundle`] holds a copy to does not
-/// apply; what its intake keeps is admitted as it is taken ([`take_sliced`]).
+/// landed. Its length is not asked of its room again, but what reading it makes beside those bytes is: a compressed
+/// bundle's plain ones, its decoded parts, their payloads. A push that needs more of those than its room has left is
+/// refused in the words [`unbundle`] refuses one in, naming what bounds the room ([`past_its_bound`]); what its intake
+/// keeps is admitted as it is taken ([`take_sliced`]).
 pub(crate) async fn unbundle_owned(
   repository: RepositoryId,
   pushing: OwnedPushing<'_>,
@@ -1840,6 +1842,21 @@ fn past_its_bound(
   }
 }
 
+/// A push refused with `outcome` as it was read, where `past` is what it asked past its room: 7.2's `pusherr` in the words
+/// of what bounds that room ([`past_its_bound`]), else `outcome`.
+fn refused_within(
+  repository: RepositoryId,
+  past: Option<PastAdmission>,
+  outcome: PushOutcome,
+) -> PushOutcome {
+  past
+    .and_then(|past| {
+      crate::state::with_state(|state| past_its_bound(state, repository, past.asked, past.left))
+    })
+    .flatten()
+    .map_or(outcome, PushOutcome::Unprocessed)
+}
+
 /// A push read by the driver's first step ([`front`]) and named by its bundle's bytes ([`named_push`]): what it asks and
 /// its name, or the outcome refusing it; none where the shard's state or the view is not there.
 type ReadPush = Option<Result<(Unbundle, [u8; 32]), PushOutcome>>;
@@ -1869,9 +1886,16 @@ async fn read_given_up(
 ) -> ReadPush {
   // A-740: a shard stuck in this step names it.
   let _doing = slates_rt::futures::doing("hg_push::unbundle");
-  let read = match fronted(repository, heads, room, |room| read_in_place(bundle, room))? {
+  let mut past = None;
+  let read = fronted(repository, heads, room, |room| {
+    read_in_place(bundle, room).map_err(|unread| {
+      past = unread.past;
+      unread.outcome
+    })
+  })?;
+  let read = match read {
     Ok(read) => read,
-    Err(outcome) => return Some(Err(outcome)),
+    Err(outcome) => return Some(Err(refused_within(repository, past, outcome))),
   };
   let name = named_push(repository, read.bytes()).await;
   let unbundle = gathered_sliced(read.gathering()).await;
@@ -3670,10 +3694,19 @@ async fn hashed_sliced(mut hasher: blake3::Hasher, bytes: &[u8]) -> blake3::Hash
   hasher
 }
 
-/// A push's parts, its changegroup's payload gathered where it arrived a content window at a time ([`windows_paced`]).
+/// A push's parts, its changegroup's payload gathered where it arrived a content window at a time ([`windows_paced`]),
+/// its bytes counted ([`hg_view::PUSH_OWNED_BODY_BYTES`]) in the step that finishes it, so a push given up later leaves
+/// none to the next one's count.
 async fn gathered_sliced(mut gathering: Gathering) -> Unbundle {
   windows_paced(|window| gathering.step(window)).await;
-  gathering.finish()
+  let unbundle = gathering.finish();
+  let _ = crate::state::with_state(|state| {
+    state.count(
+      hg_view::PUSH_OWNED_BODY_BYTES,
+      slates_hg::push::take_owned_body_bytes(),
+    );
+  });
+  unbundle
 }
 
 /// Runs `step`, handed the bytes of a content window, until it says nothing is left, under A-783 adaptive pacing

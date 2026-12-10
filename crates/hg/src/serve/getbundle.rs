@@ -63,15 +63,16 @@
 //!
 //! **A pull's files from its manifests' deltas** (A-997). A pull sends a few changesets, and a manifest is the whole
 //! tree's length (182 KB for Mercurial's own, rebuilt from its chain, beside a few hundred bytes of delta). So where a
-//! manifest is kept as a delta against a parent changeset's manifest, by its log's row (a pull after a push, whose newest
-//! manifests are still at hand) or by the changeset store once let go, the nodes of the files its changeset lists are
-//! read from the lines the delta wrote ([`Names::Delta`]), and no manifest is rebuilt. 7.2 reads a manifest's delta the
-//! same way (`manifest.readdelta`) and trusts it to rewrite whole lines, which `mpatch` does not ask of it and a client
-//! may not have done. Here it answers only where it can be seen to: each hunk writes whole manifest lines, in order
-//! over the whole delta, and every path the changeset lists is among them with a revision in its file log. A path
-//! listed and not written was removed, or left as the parent has it, or is a line the delta wrote from its middle: the
-//! delta does not say which. Then, for a delta on any other manifest, and for one too long to spare anything, the whole
-//! text is read as before, so the revisions sent are the same either way and no read needs more room than it did.
+//! manifest's log keeps it as a delta against a parent changeset's manifest, the nodes of the files its changeset lists
+//! are read from the lines the delta wrote ([`Names::Delta`]), and no manifest is rebuilt. 7.2 reads a manifest's delta
+//! the same way (`manifest.readdelta`) and trusts it to rewrite whole lines, which `mpatch` does not ask of it and a
+//! client may not have done: what a hunk that begins inside a line writes can read as a file the manifest does not name.
+//! Nothing in a delta shows that, so only the one its log's row keeps is read, which a push holds to whole lines as it
+//! takes it (`crate::push::manifest_row`): from the row where it is at hand (a pull after a push, whose newest manifests
+//! still are), or once let go from the changeset store, whose copy is the delta the client sent, and only where that is
+//! the row's own byte for byte ([`DeltaKept`]). A path listed and not written was removed, or left as the parent has it:
+//! the delta does not say which. Then, for a delta on any other manifest, and for one too long to spare anything, the
+//! whole text is read as before, so the revisions sent are the same either way and no read needs more room than it did.
 //!
 //! **Relevant markers** (`obsstore.relevantmarkers`): those naming one of the nodes as a successor, prunes naming one
 //! as predecessor or parent, and then, again and again, those of each found marker's predecessor; sorted as
@@ -166,10 +167,9 @@ pub trait Store: Repository {
     Ok(None)
   }
 
-  /// How the manifest log keeps its revision at `position` where that is a delta ([`Store::manifest_delta`]): its base's
-  /// position and the delta's length, nothing of it lent (A-997: what decides whether it is worth lending). None for a
-  /// revision kept whole, and by default.
-  fn manifest_delta_kept(&self, _position: u64) -> Option<(u64, u64)> {
+  /// How the manifest log keeps its revision at `position` where that is a delta ([`Store::manifest_delta`]), nothing of
+  /// it lent ([`DeltaKept`]). None for a revision kept whole, and by default.
+  fn manifest_delta_kept(&self, _position: u64) -> Option<DeltaKept> {
     None
   }
 
@@ -7476,6 +7476,18 @@ impl PlannedFiles {
   }
 }
 
+/// The delta a manifest log's row keeps its revision as (A-997): always whole lines of its base's text replaced by whole
+/// lines of its own (`crate::push::manifest_row`), whoever sent the revision, so what it writes is in its text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeltaKept {
+  /// Its base's position in the log.
+  pub base: u64,
+  /// Its length.
+  pub len: u64,
+  /// The identity of its bytes ([`slates_vcs::ContentId`]): what tells them where another store gives them.
+  pub identity: [u8; 32],
+}
+
 /// What a missing changeset asks of its manifest: the manifest, the paths the changeset lists, and the changeset's
 /// parents.
 #[derive(Clone, Copy)]
@@ -7505,6 +7517,19 @@ impl Listing<'_> {
       .filter_map(|parent| store.changeset_meta(*parent))
       .any(|(manifest, _)| manifest == *node)
   }
+
+  /// The delta the log's row keeps the manifest as, at `position`, where it may answer for what the changeset lists: it
+  /// rests on a parent changeset's manifest and spares room ([`Names::spare_room`]). Told from the row, nothing lent.
+  fn answering_delta(&self, store: &impl Store, position: u64) -> Option<DeltaKept> {
+    store
+      .manifest_delta_kept(position)
+      .filter(|kept| Names::spare_room(kept.len, self.manifest_len(store)))
+      .filter(|kept| {
+        store
+          .manifest_linked(kept.base)
+          .is_some_and(|base| self.is_parent_manifest(store, &base.node))
+      })
+  }
 }
 
 /// How a missing changeset's manifest is read for the paths its changeset lists.
@@ -7533,12 +7558,21 @@ impl<'m> Names<'m> {
     delta.saturating_mul(2) < len
   }
 
-  /// The lines `delta` wrote, their entries charged to `room`; none unless each hunk writes whole manifest lines, sorted
-  /// by path over the whole delta as the manifest they are lines of is.
+  /// The lines `delta` wrote, their entries charged to `room`; none unless each hunk follows the one before it and
+  /// writes whole manifest lines, at least one, sorted by path over the whole delta as the manifest they are lines of is.
+  /// What the delta cannot show of itself, that it replaces whole lines of its base, its caller has from [`DeltaKept`].
   fn of_delta(delta: &'m [u8], room: &mut Admission) -> Result<Option<Names<'m>>, PastAdmission> {
     let mut written: Vec<manifest::Entry<'m>> = Vec::new();
+    let mut replaced_to = 0;
     for hunk in delta::hunks(delta) {
-      let Some(lines) = hunk.ok().and_then(|hunk| manifest::decode(hunk.data).ok()) else {
+      let Some(hunk) = hunk
+        .ok()
+        .filter(|hunk| hunk.start >= replaced_to && !hunk.data.is_empty())
+      else {
+        return Ok(None);
+      };
+      replaced_to = hunk.end;
+      let Ok(lines) = manifest::decode(hunk.data) else {
         return Ok(None);
       };
       for line in lines {
@@ -8224,9 +8258,8 @@ impl Named {
     }))
   }
 
-  /// [`Named::names_by_delta`] over the delta the manifest log's row keeps, where it is at hand, rests on a parent
-  /// changeset's manifest and spares room: told from the row before any of it is lent, and what it lent given back where
-  /// it does not answer.
+  /// [`Named::names_by_delta`] over the delta the manifest log's row keeps, where it may answer
+  /// ([`Listing::answering_delta`]) and is at hand, what it lent given back where it does not answer.
   fn names_by_row_delta(
     &self,
     store: &impl Store,
@@ -8234,13 +8267,7 @@ impl Named {
     entry: FileEntry,
     room: &mut Admission,
   ) -> Result<Option<NamesRead>, Refusal> {
-    let Some((base, stored)) = store.manifest_delta_kept(entry.position) else {
-      return Ok(None);
-    };
-    let on_parent = store
-      .manifest_linked(base)
-      .is_some_and(|base| listing.is_parent_manifest(store, &base.node));
-    if !on_parent || !Names::spare_room(stored, listing.manifest_len(store)) {
+    if listing.answering_delta(store, entry.position).is_none() {
       return Ok(None);
     }
     room_transaction(room, |room| {
@@ -8251,9 +8278,11 @@ impl Named {
     })
   }
 
-  /// `listing`'s files named by the lines of the delta the changeset store keeps its manifest as, where that rests on a
-  /// parent changeset's manifest: its row and then its bytes asked of that store between steps, both kept
-  /// ([`Named::manifest_pending`]) for the manifest's own turn to be sent.
+  /// [`Named::names_by_delta`] over the delta the manifest log's row keeps, where it may answer
+  /// ([`Listing::answering_delta`]) and was let go: its bytes the changeset store's, which keeps the delta the client
+  /// sent, so they are read only where they are the row's own, byte for byte ([`DeltaKept::identity`]). That store's row
+  /// and then the bytes are asked of it between steps, both kept ([`Named::manifest_pending`]) for the manifest's own
+  /// turn to be sent.
   fn names_by_stored_delta(
     &mut self,
     store: &impl Store,
@@ -8271,23 +8300,20 @@ impl Named {
       return Ok(ManifestRead::AskWhole(None));
     };
     let whole = Ok(ManifestRead::AskWhole(Some(row.text)));
-    let pending = &self.manifest_pending;
-    let on_parent = entry.parents.iter().any(|parent| {
-      row.base.is_some()
-        && pending.rows.get(parent).map(|parent| parent.text) == row.base
-        && listing.is_parent_manifest(store, parent)
-    });
-    if !on_parent {
+    let Some(kept) = listing
+      .answering_delta(store, entry.position)
+      .filter(|_| row.base.is_some())
+    else {
       return whole;
-    }
-    let Some(stored) = pending.chunk.as_deref() else {
+    };
+    let Some(stored) = self.manifest_pending.chunk.as_deref() else {
       self.manifest_pending.want = Some(crate::render::Want::Chunks {
         places: vec![row.place],
       });
       return Ok(ManifestRead::Asked);
     };
     let delta = decoder.decode_plain(&row.place, stored, room.left(), store.step_copy())?;
-    if !Names::spare_room(to_u64(delta.len()), listing.manifest_len(store)) {
+    if slates_vcs::ContentId::of(delta).0 != kept.identity {
       return whole;
     }
     match self.names_by_delta(store, listing, (entry.position, delta, delta.len()), room)? {
@@ -11611,9 +11637,12 @@ mod manifest_names_tests {
 
   use super::super::tests::{TEST_LINE, hex, joined, room};
   use super::{Given, Walk};
-  use crate::changegroup::{Changegroup, Version};
+  use crate::changegroup::{self, Changegroup, Revision, Version};
   use crate::index::{HgIndex, Log, NewChangeset, NewRevision};
-  use crate::push::intake::{CHANGELOG_PATH, MANIFEST_PATH};
+  use crate::push::intake::{
+    CHANGELOG_PATH, Intake, MANIFEST_PATH, StageTag, Stepped, verify_batch_item,
+  };
+  use crate::push::made::CHANGEGROUP_VERSION;
   use crate::render::{StepCopy, StoredPlace, StoredRevision, Want};
   use crate::serve::indexed::{Indexed, State};
   use crate::serve::pull;
@@ -11621,6 +11650,9 @@ mod manifest_names_tests {
 
   /// A changeset's tree: each path's file revision.
   type Tree = BTreeMap<&'static str, Node>;
+
+  /// The file section of a changegroup: each path's revisions in order, each with the changeset it is linked to.
+  type SentFiles = Vec<(Vec<u8>, Vec<(Node, Node)>)>;
 
   /// The text of `tree`'s manifest.
   fn manifest_text(tree: &Tree) -> Vec<u8> {
@@ -11650,7 +11682,9 @@ mod manifest_names_tests {
   struct Pulled {
     changesets: Vec<Node>,
     manifests: Vec<(Node, Vec<u8>)>,
-    files: Vec<(Vec<u8>, Vec<(Node, Node)>)>,
+    files: SentFiles,
+    /// Every changeset and file revision sent, in order: its node, its delta's base, its link and its delta.
+    beside_manifests: Vec<(Node, Node, Node, Vec<u8>)>,
     /// Missing changesets whose files were read from a delta.
     by_delta: u64,
     /// Manifests the changeset store made whole.
@@ -11855,6 +11889,11 @@ mod manifest_names_tests {
 
     /// What a client of `common` is sent, pulling every head.
     fn pull(&self, common: &[&Made]) -> Pulled {
+      self.pull_of(&[], common)
+    }
+
+    /// What a client of `common` is sent, pulling `heads`, every one where none is named.
+    fn pull_of(&self, heads: &[&Made], common: &[&Made]) -> Pulled {
       let state = State {
         roots: &[],
         bookmarks: &[],
@@ -11864,7 +11903,8 @@ mod manifest_names_tests {
       let copy = StepCopy::unlearned(u64::MAX, TEST_LINE);
       let view = Indexed::new(&self.index, &self.store, state, (copy, &mut room())).unwrap();
       let client = joined(common.iter().map(|made| made.node));
-      let outgoing = pull::outgoing(&view, b"", &client, &mut room()).unwrap();
+      let asked = joined(heads.iter().map(|made| made.node));
+      let outgoing = pull::outgoing(&view, &asked, &client, &mut room()).unwrap();
       let _ = pull::take_pull_counts();
       let mut walk = Walk::begin(&view, &outgoing, Version::V03, &mut room()).unwrap();
       let (mut wire, mut made_whole, mut more) = (Vec::new(), 0, true);
@@ -11898,6 +11938,10 @@ mod manifest_names_tests {
       texts.insert(revision.node, text.clone());
       manifests.push((revision.node, text));
     }
+    let beside_manifests = core::iter::once(&packed.changelog)
+      .chain(packed.files.iter().map(|file| &file.revisions))
+      .flat_map(|range| packed.group(range))
+      .map(|sent| (sent.node, sent.base, sent.link, sent.data.to_vec()));
     let files = packed.files.iter().map(|file| {
       let sent = packed.group(&file.revisions).iter();
       (
@@ -11914,6 +11958,7 @@ mod manifest_names_tests {
         .map(|sent| sent.node)
         .collect(),
       files: files.collect(),
+      beside_manifests: beside_manifests.collect(),
       manifests,
       by_delta,
       made_whole,
@@ -11986,7 +12031,7 @@ mod manifest_names_tests {
 
   /// `pulled` is the tip alone, its manifest, and the revision `tree` names at each path `edited`, linked to it.
   fn assert_tip_sent(pulled: &Pulled, (tip, tree): (&Made, &Tree), edited: &[&str]) {
-    let files: Vec<(Vec<u8>, Vec<(Node, Node)>)> = edited
+    let files: SentFiles = edited
       .iter()
       .map(|path| (path.as_bytes().to_vec(), vec![(tree[path], tip.node)]))
       .collect();
@@ -11995,19 +12040,33 @@ mod manifest_names_tests {
     assert_eq!(pulled.files, files);
   }
 
-  /// A-997. Do: pull a changeset that edits one file and adds another, its manifest let go and kept by the changeset
-  /// store as a delta by whole lines over its parent's; then kept whole, as a delta over another branch's manifest the
-  /// client holds too, and as deltas that begin inside a line: one in a node's digits, and one past `dir/`, whose first
-  /// line reads as the file `c`, which the history has. Expect: the same changeset, manifest and file revisions each
-  /// time; the first read from its delta with no manifest made whole, every other from the whole manifest.
+  /// A-997. Do: pull a changeset that edits one file and adds another, its manifest let go, its log's row and the
+  /// changeset store both keeping it as a delta by whole lines over its parent's; then, its row a delta over another
+  /// branch's, which landed between, kept by the store over its parent's still, whole, as a delta over the other branch's
+  /// manifest the client holds too, and as deltas that begin inside a line: one in a node's digits, and one past `dir/`,
+  /// whose first line reads as the file `c`, which the history has. Expect: the same changeset, manifest and file
+  /// revisions each time; the first read from its delta with no manifest made whole; every other from the whole manifest,
+  /// since no row says the delta the store keeps is one of whole lines.
   #[test]
   fn hg_pull_manifest_delta_changed_files_handles_non_parent_base_and_unaligned_fallback() {
-    let (pulled, tip, tree) = pulled_tip(&EDITS, |first, _, text| Some(by_lines(first, text)));
-    assert_tip_sent(&pulled, (&tip, &tree), &["dir/c", "new"]);
+    let mut landed = Landed::new();
+    let (first, tree) = landed.commit((None, &Tree::new()), &FIRST, |_| None);
+    let (tip, now) = landed.commit((Some(&first), &tree), &EDITS, |text| {
+      Some(by_lines(&first, text))
+    });
+    let side = [("zed", Some("zed on a branch\n"))];
+    let (side, _) = landed.commit((Some(&first), &tree), &side, |_| None);
+    landed.let_go();
+    let pulled = landed.pull(&[&first, &side]);
+    assert_tip_sent(&pulled, (&tip, &now), &["dir/c", "new"]);
     assert_eq!((pulled.by_delta, pulled.made_whole), (1, 0));
 
     type Against = fn(&Made, &Made, &[u8]) -> Option<(Vec<u8>, Vec<u8>)>;
-    let others: [(&str, Against); 4] = [
+    let others: [(&str, Against); 5] = [
+      (
+        "over its parent's, its row over another branch's",
+        |first, _, text| Some(by_lines(first, text)),
+      ),
       ("whole", |_, _, _| None),
       ("over another branch's", |_, side, text| {
         Some(by_lines(side, text))
@@ -12024,6 +12083,370 @@ mod manifest_names_tests {
       assert_tip_sent(&pulled, (&tip, &tree), &["dir/c", "new"]);
       assert_eq!(pulled.by_delta, 0, "{kept}");
       assert!(pulled.made_whole > 0, "{kept}");
+    }
+  }
+
+  /// Shape: what one batch of a push holds at most here: its bytes, its items and its workers.
+  const BATCH: (u64, usize, usize) = (1 << 20, 64, 2);
+
+  /// How a push's changegroup is taken: a step at a time, or in the batches a push's workers take.
+  #[derive(Clone, Copy, Debug)]
+  enum Taken {
+    Stepped,
+    Batched,
+  }
+
+  impl Landed {
+    /// Takes `payload`, a changegroup a client pushes, as a push's intake does, and lands it: its index the repository's,
+    /// and each text it kept the changeset store's, at its place in `payload`. How many batches took manifests.
+    fn push(&mut self, payload: &[u8], taken: Taken) -> usize {
+      let pushed = (CHANGEGROUP_VERSION, payload);
+      let mut room = room();
+      let mut taking = Intake::begin(pushed, &mut self.index, &mut self.store, &mut room).unwrap();
+      let mut batches = 0;
+      loop {
+        if let Taken::Batched = taken
+          && let Some(batch) = taking.prepare_batch(payload, &self.store, &room, BATCH)
+        {
+          batches += usize::from(matches!(taking.stage_tag(), StageTag::Manifests));
+          let done = batch.into_iter().map(verify_batch_item).collect();
+          taking
+            .apply_batch(&mut self.store, &mut room, done)
+            .unwrap();
+          continue;
+        }
+        match taking.step(payload, &mut self.store, &mut room).unwrap() {
+          Stepped::Done => break,
+          Stepped::Store => taking.answer_from_fork(&self.store),
+          Stepped::More | Stepped::Wanted(_) => {}
+        }
+      }
+      let (index, intaken) = taking.finish().ok().unwrap();
+      self.index = index;
+      for kept in intaken.texts {
+        let place =
+          usize::try_from(kept.place.start).unwrap()..usize::try_from(kept.place.end).unwrap();
+        let stored = payload[place].to_vec();
+        let text = match kept.base {
+          Some(base) => {
+            delta::apply(&self.kept[&base], &stored, &mut super::super::tests::room()).unwrap()
+          }
+          None => stored.clone(),
+        };
+        assert_eq!(ContentId::of(&text).0, kept.identity);
+        let payload = ContentId::of(&stored).0;
+        self.kept.insert(payload, stored);
+        self.kept.insert(kept.identity, text);
+        if kept.path == MANIFEST_PATH {
+          self.manifests.push(kept.identity);
+        }
+        let row = StoredRevision {
+          text: kept.identity,
+          base: kept.base,
+          place: StoredPlace {
+            payload,
+            offset: 0,
+            len: kept.place.end - kept.place.start,
+            chunk: false,
+          },
+        };
+        self.rows.insert((kept.path, kept.node), row);
+      }
+      batches
+    }
+  }
+
+  /// A changeset a client made on another: it, its changelog entry, its manifest as a delta over its parent's, and the
+  /// files it brings, each a path and its text.
+  struct Crafted<'t> {
+    made: Made,
+    parent: &'t Made,
+    entry: String,
+    delta: Vec<u8>,
+    files: &'t [(&'t str, &'t str)],
+  }
+
+  /// A changeset on `parent` whose tree is `tree`, which lists the paths `listed` whatever it changed, its manifest sent
+  /// as `delta`.
+  fn crafted<'t>(
+    (parent, tree): (&'t Made, &Tree),
+    listed: &[&str],
+    files: &'t [(&'t str, &'t str)],
+    delta: Vec<u8>,
+  ) -> Crafted<'t> {
+    let text = manifest_text(tree);
+    assert_eq!(
+      delta::apply(&parent.text, &delta, &mut room()).unwrap(),
+      text
+    );
+    let manifest = node::compute(&parent.manifest, &NULL_NODE, &text).unwrap();
+    let entry = format!(
+      "{}\nada\n0 0\n{}\n\na change",
+      String::from_utf8(hex(&manifest)).unwrap(),
+      listed.join("\n")
+    );
+    let node = node::compute(&parent.node, &NULL_NODE, entry.as_bytes()).unwrap();
+    Crafted {
+      made: Made {
+        node,
+        manifest,
+        text,
+      },
+      parent,
+      entry,
+      delta,
+      files,
+    }
+  }
+
+  /// One revision of a changegroup a client sends, whole where its base is none.
+  fn sent(link: Node, (node, p1, base): (Node, Node, Node), data: &[u8]) -> Vec<u8> {
+    let revision = Revision {
+      node,
+      p1,
+      p2: NULL_NODE,
+      base,
+      link,
+      flags: 0,
+      info: None,
+      protocol_flags: 0,
+      data,
+      sidedata: None,
+    };
+    let mut out = Vec::new();
+    if base == NULL_NODE {
+      changegroup::put_revision_whole(&revision, CHANGEGROUP_VERSION, &mut out).unwrap();
+    } else {
+      changegroup::put_revision(&revision, CHANGEGROUP_VERSION, &mut out).unwrap();
+    }
+    out
+  }
+
+  /// The changegroup a client pushes `line` in, its changesets in order and no path brought twice.
+  fn changegroup_of(line: &[&Crafted<'_>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for crafted in line {
+      let revision = (crafted.made.node, crafted.parent.node, NULL_NODE);
+      out.extend(sent(crafted.made.node, revision, crafted.entry.as_bytes()));
+    }
+    changegroup::put_end(&mut out);
+    for crafted in line {
+      let base = crafted.parent.manifest;
+      let revision = (crafted.made.manifest, base, base);
+      out.extend(sent(crafted.made.node, revision, &crafted.delta));
+    }
+    changegroup::put_end(&mut out);
+    changegroup::put_end(&mut out);
+    for crafted in line {
+      for (path, text) in crafted.files {
+        changegroup::put_name(path.as_bytes(), &mut out).unwrap();
+        let revision = (first_of(text), NULL_NODE, NULL_NODE);
+        out.extend(sent(crafted.made.node, revision, text.as_bytes()));
+        changegroup::put_end(&mut out);
+      }
+    }
+    changegroup::put_end(&mut out);
+    out
+  }
+
+  /// A place in a manifest's text: so many bytes past where a path's line begins.
+  type Spot = (&'static str, usize);
+
+  /// The delta over `base` of `hunks`, each from one place in its text to another, and what is written there.
+  fn cut(base: &Made, hunks: &[(Spot, Spot, Vec<u8>)]) -> Vec<u8> {
+    let at = |(line, past): Spot| {
+      let line = [line.as_bytes(), b"\0"].concat();
+      let begins = (0..base.text.len())
+        .find(|at| base.text[*at..].starts_with(&line) && (*at == 0 || base.text[*at - 1] == b'\n'))
+        .unwrap();
+      u32::try_from(begins + past).unwrap()
+    };
+    let mut out = Vec::new();
+    for (start, end, data) in hunks {
+      let hunk = delta::Hunk {
+        start: at(*start),
+        end: at(*end),
+        data,
+      };
+      delta::encode_hunk(&hunk, &mut out).unwrap();
+    }
+    out
+  }
+
+  /// The node of a file's first revision, `text`.
+  fn first_of(text: &str) -> Node {
+    node::compute(&NULL_NODE, &NULL_NODE, text.as_bytes()).unwrap()
+  }
+
+  /// A manifest's line for `path` at `node`.
+  fn line(path: &str, node: &Node) -> Vec<u8> {
+    [path.as_bytes(), b"\0", &hex(node), b"\n"].concat()
+  }
+
+  /// The length of a manifest's line for a path `path` bytes long.
+  fn line_len(path: &str) -> usize {
+    line(path, &NULL_NODE).len()
+  }
+
+  /// The edits of the first changeset of a history a client aims its deltas at: `c` at a revision every later one holds,
+  /// and enough beside it that a delta of a few lines is short.
+  const AIMED: [(&str, Option<&str>); 12] = [
+    ("a/c", Some("an old one\n")),
+    ("c", Some("same\n")),
+    ("d/c", Some("another old one\n")),
+    ("k0", Some("kept\n")),
+    ("k1", Some("kept\n")),
+    ("k2", Some("kept\n")),
+    ("k3", Some("kept\n")),
+    ("k4", Some("kept\n")),
+    ("k5", Some("kept\n")),
+    ("k6", Some("kept\n")),
+    ("k7", Some("kept\n")),
+    ("k8", Some("kept\n")),
+  ];
+
+  /// A delta a client aims at a pull: what it is, the edits that make the parent it is over from [`AIMED`]'s, the tree it
+  /// makes of that one's, what its changeset lists, the files it brings, its hunks, and the files a pull must send.
+  struct Aimed {
+    what: &'static str,
+    parent: &'static [(&'static str, Option<&'static str>)],
+    tree: fn(&mut Tree),
+    listed: &'static [&'static str],
+    files: &'static [(&'static str, &'static str)],
+    hunks: fn(&Made) -> Vec<u8>,
+    sent: &'static [(&'static str, &'static str)],
+  }
+
+  /// The deltas, each of hunks that begin or end inside a line of the manifest they are over, and each one's lines, read
+  /// as lines of the manifest it makes, saying `c` is at a revision that manifest does not name there: `same`, which the
+  /// client holds, or one the push brings:
+  ///
+  /// - the review's scenario A: what is written past `a/` reads as `c` at `same`, while `c` at `new` is made of `c/z` by
+  ///   cutting `/z` out of it;
+  /// - the same of hunks that each write whole lines: `c` at `new` is what is left of `bc` past its `b`, the hunk before
+  ///   it ending inside that line, and what is written past `d/` reads as `c` at `same`;
+  /// - the review's scenario B: `c` deleted, what is written past `a/` reading as `c` at a revision the push brings and
+  ///   no manifest names.
+  fn aimed() -> [Aimed; 3] {
+    [
+      Aimed {
+        what: "a file left out, a path cut short for it",
+        parent: &[("c", None), ("c/z", Some("new\n"))],
+        tree: |tree| {
+          tree.insert("a/c", first_of("same\n"));
+          tree.insert("c", first_of("new\n"));
+        },
+        listed: &["c"],
+        files: &[("a/c", "same\n"), ("c", "new\n")],
+        hunks: |parent| {
+          let written = line("c", &first_of("same\n"));
+          let after = line("c/z", &first_of("new\n"));
+          cut(
+            parent,
+            &[
+              (("a/c", 2), ("a/c", line_len("a/c")), written),
+              (("c/z", 1), ("c/z", 3), Vec::new()),
+              (("d/c", 0), ("d/c", 0), after),
+            ],
+          )
+        },
+        sent: &[("c", "new\n")],
+      },
+      Aimed {
+        what: "a file left out, every hunk writing whole lines",
+        parent: &[("c", None), ("bc", Some("new\n"))],
+        tree: |tree| {
+          tree.remove("bc");
+          tree.insert("b", first_of("kept\n"));
+          tree.insert("c", first_of("new\n"));
+          tree.insert("d/c", first_of("same\n"));
+        },
+        listed: &["b", "c"],
+        files: &[("b", "kept\n"), ("c", "new\n"), ("d/c", "same\n")],
+        hunks: |parent| {
+          let before = line("b", &first_of("kept\n"));
+          let written = line("c", &first_of("same\n"));
+          cut(
+            parent,
+            &[
+              (("bc", 0), ("bc", 1), before),
+              (("d/c", 2), ("d/c", line_len("d/c")), written),
+            ],
+          )
+        },
+        sent: &[("b", "kept\n"), ("c", "new\n")],
+      },
+      Aimed {
+        what: "a deleted file sent",
+        parent: &[("c", Some("changed\n"))],
+        tree: |tree| {
+          tree.remove("c");
+        },
+        listed: &["c"],
+        files: &[("c", "an old one\n")],
+        hunks: |parent| {
+          let written = line("c", &first_of("an old one\n"));
+          cut(parent, &[(("a/c", 2), ("d/c", 0), written)])
+        },
+        sent: &[],
+      },
+    ]
+  }
+
+  /// A-997 (the review of 2026-12-10, P1). Do: push a changeset whose manifest arrives as a delta `mpatch` takes but whose
+  /// hunks begin or end inside lines of its parent's manifest, so that what they write reads as lines the manifest does
+  /// not hold ([`aimed`]), another changeset on it in the same push; taken a step at a time and in batches, its manifest
+  /// in one; then pull it, its manifest at hand as after a push and let go as after a landing. Push it to a twin with its
+  /// manifest's delta by whole lines, and pull that. Expect: the files the whole manifest names at the paths the
+  /// changeset lists, none left out and none it deleted sent; the manifest's text; and every changeset and file revision
+  /// the twin's pull sends, byte for byte.
+  #[test]
+  fn a_pushed_manifest_delta_of_parts_of_lines_never_tells_a_pull_what_to_send() {
+    for aimed in aimed() {
+      for (taken, at_hand) in [
+        (Taken::Stepped, true),
+        (Taken::Stepped, false),
+        (Taken::Batched, true),
+        (Taken::Batched, false),
+      ] {
+        let what = format!("{}, {taken:?}, at hand: {at_hand}", aimed.what);
+        let pulled = |by_lines_of_it: bool| {
+          let mut landed = Landed::new();
+          let (first, tree) = landed.commit((None, &Tree::new()), &AIMED, |_| None);
+          let (parent, mut tree) = landed.commit((Some(&first), &tree), aimed.parent, |_| None);
+          (aimed.tree)(&mut tree);
+          let hunks = if by_lines_of_it {
+            by_lines(&parent, &manifest_text(&tree)).1
+          } else {
+            (aimed.hunks)(&parent)
+          };
+          let pushed = crafted((&parent, &tree), aimed.listed, aimed.files, hunks);
+          tree.insert("later", first_of("later\n"));
+          let hunks = by_lines(&pushed.made, &manifest_text(&tree)).1;
+          let files = [("later", "later\n")];
+          let later = crafted((&pushed.made, &tree), &["later"], &files, hunks);
+          let batches = landed.push(&changegroup_of(&[&pushed, &later]), taken);
+          assert_eq!(batches > 0, matches!(taken, Taken::Batched), "{what}");
+          if !at_hand {
+            landed.let_go();
+          }
+          (landed.pull_of(&[&pushed.made], &[&parent]), pushed.made)
+        };
+        let (sent, made) = pulled(false);
+        let files: SentFiles = aimed
+          .sent
+          .iter()
+          .map(|(path, text)| (path.as_bytes().to_vec(), vec![(first_of(text), made.node)]))
+          .collect();
+        assert_eq!(sent.files, files, "{what}");
+        assert_eq!(
+          sent.manifests,
+          [(made.manifest, made.text.clone())],
+          "{what}"
+        );
+        let twin = pulled(true).0;
+        assert_eq!(sent.beside_manifests, twin.beside_manifests, "{what}");
+      }
     }
   }
 

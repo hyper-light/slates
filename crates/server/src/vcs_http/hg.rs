@@ -1890,9 +1890,12 @@ impl<S: HgStores> Exchange for HgExchange<S> {
       if self.pusher.is_none() {
         return Err(Failed(Status::CONTENT_TOO_LARGE));
       }
-      // A push past what its shard can hold is answered in Mercurial's words, as 7.2's client reads a refusal.
+      // A push past what its shard can hold is answered in Mercurial's words, as 7.2's client reads a refusal: the room of
+      // the bytes let go given back, or a body that filled it leaves the words none.
       self.past_room = true;
-      self.body = Vec::new();
+      self
+        .room
+        .give_back(to_u64(core::mem::take(&mut self.body).len()));
       return Ok(());
     }
     self.body.extend_from_slice(run);
@@ -3222,12 +3225,15 @@ async fn answered_push<S: HgStores>(
   };
   // The bundle is the body past any arguments at its front (`hg_wire::payload`): it ends where the body does.
   let begins = body.len().saturating_sub(bundle.len());
+  let given_up = to_u64(body.len());
   let pushing = OwnedPushing {
     principal,
     heads: &heads,
     bundle: OwnedBundle::new(body, begins),
   };
   let outcome = stores.push_owned(id, pushing, admission).await?;
+  // The body went with the push: its room holds the answer, however little the push left beside it.
+  admission.give_back(given_up);
   Some(hg_http::pushed(&outcome, admission))
 }
 
@@ -8154,6 +8160,7 @@ mod owned_push_tests {
   use slates_db::catalog::{Principal, RepositoryId, RepositoryRecord};
   use slates_hg::bundle2::{Bundle2, Event, Param, Part};
   use slates_hg::changegroup::{Changegroup, Version};
+  use slates_hg::compression::{Engine, compress_bundle};
   use slates_hg::push::Outcome;
   use slates_hg::push::check::HeadsArgument;
   use slates_hg::serve::Repository;
@@ -8164,6 +8171,7 @@ mod owned_push_tests {
   use crate::repository::hg_push::tests::{
     Commit, Made, changegroup, edited, history_of, pushed_changegroup,
   };
+  use crate::vcs_share::{Bound, Live};
   use crate::vcs_store::hg_view::{
     PULL_MANIFEST_DELTA_HITS, PULL_NEW_ONLY_HELD_CALLS, PUSH_OWNED_BODY_BYTES, ServedViews,
   };
@@ -8354,20 +8362,145 @@ mod owned_push_tests {
     assert_ne!(answers[1], answers[2], "a bundle read is refused as none");
   }
 
+  /// The room [`posted`]'s request takes before its body: its query and its one Mercurial header, `fields`.
+  fn held_before_the_body(fields: &str) -> usize {
+    let (name, value) = fields.trim_end().split_once(": ").unwrap();
+    "cmd=unbundle".len() + name.len() + value.len()
+  }
+
+  /// Whether `answer` is one Mercurial reads a push's refusal in, saying `words`.
+  fn refuses_in((media_type, answer): &(Vec<u8>, Vec<u8>), words: &[u8]) -> bool {
+    *media_type == hg_wire::MEDIA_TYPE_V1 && answer.windows(words.len()).any(|said| said == words)
+  }
+
   /// A push past its room is answered in slates' words as Mercurial reads a refusal, never as an error of the
-  /// transport's.
+  /// transport's: where its first pieces leave room over, and where they leave not a byte.
   async fn assert_past_its_room_in_mercurials_words(bundle: &[u8], tip: &Node) {
-    let record = empty("past-room").await;
-    let small = u64::try_from(bundle.len() / 2).unwrap();
+    const PIECE: usize = 4096;
     let (fields, body) = behind(FORCED, bundle);
-    let (media_type, answer) = posted(&record, (&fields, &body), (4096, small)).await;
-    assert_eq!(media_type, hg_wire::MEDIA_TYPE_V1);
-    assert!(
-      answer
-        .windows(PAST_ROOM.len())
-        .any(|words| words == PAST_ROOM)
+    let filled = held_before_the_body(&fields) + 2 * PIECE;
+    assert!(body.len() > 2 * PIECE, "a piece past the room");
+    for room in [bundle.len() / 2, filled] {
+      let record = empty(&format!("past-room-{room}")).await;
+      let room = u64::try_from(room).unwrap();
+      let answer = posted(&record, (&fields, &body), (PIECE, room)).await;
+      assert!(refuses_in(&answer, PAST_ROOM), "{room}: {answer:?}");
+      assert!(!serves(record.id, tip));
+    }
+  }
+
+  /// A body that is all arguments carries no bundle, and is refused as 7.2 refuses an empty one.
+  async fn assert_arguments_alone_bring_no_bundle() {
+    let record = empty("arguments-alone").await;
+    let (fields, body) = behind(FORCED, b"");
+    let answer = posted(&record, (&fields, &body), (7, ROOM)).await;
+    let ended = b"stream ended unexpectedly (got 0 bytes, expected 4)";
+    assert!(refuses_in(&answer, ended), "{answer:?}");
+  }
+
+  /// Every push of `bundles` whose body leaves its room few bytes is refused in `words`, nothing of it landed.
+  async fn assert_refused_within(bundles: &[(&str, Vec<u8>)], words: &[u8], tip: &Node) {
+    /// Shape: the bytes left: enough to read the `heads` argument in, too few for the list of the bundle's chunks.
+    const SPARE: usize = 256;
+    for (which, bundle) in bundles {
+      let record = empty(&format!("bound-{which}")).await;
+      let (fields, body) = behind(FORCED, bundle);
+      let room = held_before_the_body(&fields) + body.len() + SPARE;
+      let within = (4096, u64::try_from(room).unwrap());
+      let answer = posted(&record, (&fields, &body), within).await;
+      let said = String::from_utf8_lossy(&answer.1).into_owned();
+      assert!(refuses_in(&answer, words), "{which}: {said}");
+      assert!(!serves(record.id, tip), "{which}");
+    }
+  }
+
+  /// Every push of `bundles` lands where its room is more than it needs.
+  async fn assert_landed_with_room(bundles: &[(&str, Vec<u8>)], tip: &Node) {
+    for (which, bundle) in bundles {
+      let record = empty(&format!("retried-{which}")).await;
+      let (fields, body) = behind(FORCED, bundle);
+      posted(&record, (&fields, &body), (4096, ROOM)).await;
+      assert!(serves(record.id, tip), "{which}");
+    }
+  }
+
+  /// [`COMMITS`] as a push's bundle, plain and compressed as 7.2's client compresses one, by each engine's name; and its
+  /// tip.
+  fn bundles_of_each_engine() -> (Vec<(&'static str, Vec<u8>)>, Node) {
+    let (plain, _, tip) = bundled(&history_of(&COMMITS));
+    let compressed = |engine: Engine| {
+      let mut out = Vec::new();
+      let level = (*engine.levels().start()).max(1);
+      compress_bundle(&plain, engine, level, &mut out).unwrap();
+      out
+    };
+    let (zstd, zlib) = (compressed(Engine::Zstd), compressed(Engine::Zlib));
+    (vec![("plain", plain), ("zstd", zstd), ("zlib", zlib)], tip)
+  }
+
+  /// What bounds the room of repository `id` now.
+  fn bound_of(id: RepositoryId) -> Bound {
+    crate::state::with_state(|state| crate::vcs_share::room(state, id).bound).unwrap()
+  }
+
+  /// A-724, A-997 (the review of 2026-12-10, P2). Do: on a daemon's shard, while another repository's push is under way,
+  /// push a history over HTTP, plain and compressed by zstd and by zlib, in a room its body all but fills, so the bundle
+  /// is past it once read; then, the other push ended, the same bundles with room. Expect: each refused in
+  /// 7.2's `pusherr` naming the repository's share and that a retry may pass, nothing landed; and each landed after.
+  #[test]
+  fn an_http_push_past_its_share_is_refused_retryably_however_it_is_compressed() {
+    crate::test_store::run_on_stored_shard(|| async move {
+      let (bundles, tip) = bundles_of_each_engine();
+      let other = empty("pushed-meanwhile").await;
+      let pushing = Live::begin(other.id);
+      let toy = empty("bound").await;
+      assert!(matches!(bound_of(toy.id), Bound::Share { .. }));
+      assert_refused_within(&bundles, b"while other repositories push: retry once", &tip).await;
+      drop(pushing);
+      assert_landed_with_room(&bundles, &tip).await;
+    });
+  }
+
+  /// A-724, A-997 (the review of 2026-12-10, P2). Do: the same pushes to a repository alone on a shard whose partition's
+  /// snapshot has less room than the shard's memory. Expect: each refused in 7.2's `pusherr` naming the snapshot's room
+  /// and that a retry may pass once it is laid out larger, nothing landed.
+  #[test]
+  fn an_http_push_past_its_snapshots_room_is_refused_retryably_however_it_is_compressed() {
+    crate::git_push::tests::on_stored_shard_configured_awaited(
+      ["beside"],
+      |config| {
+        // As `vcs_share`'s own test of the bound shrinks it: below the shard's admittable room.
+        config.geometry.snapshot_bytes = config.geometry.page.saturating_mul(1 << 8);
+      },
+      |_| async move {
+        let (bundles, tip) = bundles_of_each_engine();
+        let toy = empty("bound").await;
+        assert!(matches!(bound_of(toy.id), Bound::Snapshot { .. }));
+        assert_refused_within(&bundles, b"its partition's snapshot had", &tip).await;
+      },
     );
-    assert!(!serves(record.id, tip));
+  }
+
+  /// A-997. Do: push a history over HTTP, and each time the push waits, as when its client may go away and it be given
+  /// up, ask the thread what it took out of bodies and has not counted. Expect: nothing, ever, so a push given up leaves
+  /// no bytes to the next one's count; and the push counted whole.
+  #[test]
+  fn a_push_leaves_no_uncounted_bytes_wherever_it_waits() {
+    crate::test_store::run_on_stored_shard(|| async move {
+      let (bundle, payload, tip) = bundled(&history_of(&COMMITS));
+      let record = empty("given-up").await;
+      let before = counted(PUSH_OWNED_BODY_BYTES);
+      let (fields, body) = behind(FORCED, &bundle);
+      let mut pushing = Box::pin(posted(&record, (&fields, &body), (4096, ROOM)));
+      core::future::poll_fn(|context| {
+        let polled = pushing.as_mut().poll(context);
+        assert_eq!(slates_hg::push::take_owned_body_bytes(), 0);
+        polled
+      })
+      .await;
+      assert!(serves(record.id, &tip));
+      assert_eq!(counted(PUSH_OWNED_BODY_BYTES) - before, payload);
+    });
   }
 
   /// A file's rewrites pushed in a room their body fills but for half of it again: landed over HTTP, and refused of a
@@ -8396,11 +8529,12 @@ mod owned_push_tests {
 
   /// A-997. Do: push a history over HTTP to a daemon's shard, its bundle in many chunks: its arguments in `X-HgArg`
   /// headers with `X-HgArgs-Post` absent and `0`, and at the body's front with it naming their length; with it past the
-  /// body's end, signed, hexadecimal, empty and spaced; each body read in pieces of 7 and 4,096 bytes and whole. Then
-  /// with a head that raced and no bundle at all; past its room; and in a room with no space for a second changegroup.
-  /// Expect: the first three land it, the changegroup taken out of the body byte for byte; every other length refused
-  /// as arguments that cannot be read, nothing landed; the race answered as with a whole bundle; the push past its room
-  /// answered in words Mercurial reads; and the last landed, where a push that keeps its bundle is refused.
+  /// body's end, the most a length can be, signed, hexadecimal, empty, spaced and sent twice; each body read in pieces of
+  /// 7 and 4,096 bytes and whole. Then with arguments and nothing after them; with a head that raced and no bundle at
+  /// all; past its room; and in a room with no space for a second changegroup. Expect: the first three land it, the
+  /// changegroup taken out of the body byte for byte; every other length refused as arguments that cannot be read,
+  /// nothing landed; the arguments alone refused as an empty bundle; the race answered as with a whole bundle; the push
+  /// past its room answered in words Mercurial reads; and the last landed, where a push that keeps its bundle is refused.
   #[test]
   fn hg_http_push_owned_x_hgargs_post_absent_zero_valid_overflow_nondecimal_split_reads_and_zero_duplicate_copy()
    {
@@ -8416,13 +8550,17 @@ mod owned_push_tests {
         ("zero", format!("{}{headers}", post("0")), "", true),
         ("front", post(&front), FORCED, true),
         ("past", post(&past), FORCED, false),
+        ("longest", post(&u64::MAX.to_string()), FORCED, false),
         ("signed", post(&format!("+{front}")), FORCED, false),
+        ("negative", post("-1"), FORCED, false),
+        ("twice", post(&front).repeat(2), FORCED, false),
         ("hexadecimal", post("0x10"), FORCED, false),
         ("empty", post(""), FORCED, false),
         ("spaced", post("1 6"), FORCED, false),
       ] {
         assert_arguments_are_placed((which, &fields, front, lands), pushed).await;
       }
+      assert_arguments_alone_bring_no_bundle().await;
       assert_a_race_is_judged_before_the_bundle(&bundle).await;
       assert_past_its_room_in_mercurials_words(&bundle, &tip).await;
       assert_landed_without_a_second_copy().await;

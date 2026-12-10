@@ -2616,7 +2616,13 @@ impl Taker {
       .and_then(|held_last| self.logs_given.iter().find(|(node, _)| *node == held_last))
       .or(self.last.as_ref())
       .map(|(node, text)| (node, text.as_slice()));
-    let precomputed = precomputed_for(log, revision, arrived.text.as_slice(), (whole, stored, len));
+    let precomputed = precomputed_for(
+      log,
+      revision,
+      arrived.text.as_slice(),
+      previous,
+      (whole, stored, len),
+    );
     let kept_one = keep_one_prepared(
       &mut self.fork,
       store,
@@ -3209,9 +3215,9 @@ impl Rebase {
             .map(|base| base.node)
         })
         .flatten();
-      let as_sent = base
-        .and_then(|base| super::manifest_row::as_sent(last.as_ref(), &base, row.stored, kept.len));
-      match as_sent {
+      let as_kept = base
+        .and_then(|base| super::manifest_row::as_kept(last.as_ref(), &base, row.stored, kept.len));
+      match as_kept {
         Some(stored) => {
           self.fork.append_stored(store, log, &[(again, stored)])?;
         }
@@ -3230,25 +3236,32 @@ impl Rebase {
 }
 
 /// Builds the [`PrecomputedKeep`] hint for [`Taker::keep_taken`]: streamed length/stored fields
-/// for windowed revisions, or incoming manifest delta reuse for non-streamed manifests.
+/// for windowed revisions, or for non-streamed manifests the incoming delta, reused where it
+/// rewrites whole lines of `previous`, the manifest the fork holds last (`manifest_row`'s rule 1).
 fn precomputed_for<'a>(
   log: Log<'_>,
   revision: &Revision<'a>,
   text: &'a [u8],
+  previous: Option<(&Node, &[u8])>,
   (whole, stored, len): (Option<u64>, Option<crate::index::Stored>, u64),
 ) -> Option<PrecomputedKeep<'a>> {
   if whole.is_some() || stored.is_some() {
     return Some(PrecomputedKeep::Streamed { whole: len, stored });
   }
+  let incoming_delta = previous
+    .filter(|(node, base)| {
+      **node == revision.base && manifest::rewrites_whole_lines(base, revision.data)
+    })
+    .map(|_| IncomingDelta {
+      base: revision.base,
+      bytes: revision.data,
+      hashed: None,
+    });
   (log == Log::Manifest && !revision.data.is_empty()).then_some(PrecomputedKeep::Manifest(
     PrecomputedManifest {
       text,
       hashed_text: None,
-      incoming_delta: Some(IncomingDelta {
-        base: revision.base,
-        bytes: revision.data,
-        hashed: None,
-      }),
+      incoming_delta,
     },
   ))
 }

@@ -3,8 +3,10 @@
 //!
 //! **The rule**, over the manifest the fork holds last (A-729: a row is a delta against the one before it, over a chain
 //! resting on a whole text, the chain's delta bytes within the text's own length):
-//! 1. the client's own delta, where its base is that last row and the chain stays within bound ([`as_sent`]): no diff
-//!    made at all;
+//! 1. the client's own delta, where its base is that last row, the chain stays within bound and it is shown to put whole
+//!    lines in the place of whole lines of that row ([`crate::manifest::rewrites_whole_lines`]): no diff made at all.
+//!    The batched intake shows it, both texts at hand; the streaming one, which meets a delta before any of its base is
+//!    read, takes only the delta that writes nothing ([`as_sent`]);
 //! 2. else the manifest's diff against that last row, a merge of the two sorted texts ([`crate::manifest_diff`]), where
 //!    the chain stays within bound ([`diffed`]);
 //! 3. else whole: the first manifest the fork holds, or a chain past its bound.
@@ -12,6 +14,11 @@
 //! The intake applies it as its text streams (`push::intake`'s manifests); the replay and the re-base, which hold the text
 //! whole for their step already, through [`kept_from_text`]. Every diff is made within the content store's window, so
 //! its hunks are cut alike wherever it is made.
+//!
+//! **A row's delta is whole lines**, so a pull reads what a changeset wrote from it and never the manifest it makes
+//! (A-997, `serve::getbundle`). `mpatch` takes a client's hunk that begins or ends inside a line, and what that hunk
+//! writes can read as a line the manifest does not hold, so a pull that trusted one would leave a file's revision out, or
+//! send one the changeset does not name.
 
 use slates_vcs::ContentStore;
 
@@ -46,9 +53,23 @@ pub(crate) fn last(index: &HgIndex, store: &ContentStore) -> Option<Last> {
   })
 }
 
-/// Rule 1: the stored fields of a manifest `len` bytes long kept as its client's delta, `delta_len` bytes against
-/// `base`, where `base` is `last` and the chain stays within bound; none otherwise.
+/// Rule 1 for a client's delta nothing has held to `base`'s lines: [`as_kept`] for the delta that writes nothing, which
+/// rewrites none of them; none for any other, whose row is its diff.
 pub(crate) fn as_sent(
+  last: Option<&Last>,
+  base: &Node,
+  delta_len: u64,
+  len: u64,
+) -> Option<Stored> {
+  (delta_len == 0)
+    .then(|| as_kept(last, base, delta_len, len))
+    .flatten()
+}
+
+/// Rule 1: the stored fields of a manifest `len` bytes long kept as a delta of whole lines, `delta_len` bytes against
+/// `base` (another fork's row, kept by this rule), where `base` is `last` and the chain stays within bound; none
+/// otherwise.
+pub(crate) fn as_kept(
   last: Option<&Last>,
   base: &Node,
   delta_len: u64,
