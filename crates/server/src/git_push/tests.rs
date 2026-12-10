@@ -20,6 +20,7 @@ use slates_ipc::protocol::{
 use super::{AGENT, Answering, HOOK_NOT_RUN, ROOT_UNPUBLISHED, ReceivePack, Unpresented};
 use crate::state::ShardState;
 use crate::verbs::dispatch;
+use std::collections::BTreeMap;
 
 /// Shape: the bytes an edge hands the driver at a time: fewer than any request holds and no multiple of a packet's
 /// length, so every push arrives over several calls and some packet across two.
@@ -15598,6 +15599,12 @@ async fn w13_2_e_asked_to_land(
   let (_, mut push) = on_state(|state| started(state, repository));
   on_state(|state| push.input(state, request)).expect("taken");
   on_state(|state| push.end(state)).expect("ended");
+  let landing = w13_2_e_asks_to_land(&mut push).await;
+  (push, landing)
+}
+
+/// Steps `push`, read whole, as an edge does up to its landing: the landing it asks of its edge.
+async fn w13_2_e_asks_to_land(push: &mut ReceivePack) -> Box<super::Landing> {
   loop {
     let step = on_state(|state| push.answer_step(state, &mut Vec::new())).expect("a step");
     assert!(
@@ -15607,7 +15614,7 @@ async fn w13_2_e_asked_to_land(
     push.bring_back_waited().await;
     slates_rt::futures::yield_now().await;
     match push.take_homing() {
-      Some(super::Carry::Land(landing)) => return (push, landing),
+      Some(super::Carry::Land(landing)) => return landing,
       Some(asked) => {
         let (origin, shards) = on_state(|state| (state.shard, state.shards.clone()));
         let carried = super::carry(origin, &shards, asked).await;
@@ -16539,4 +16546,611 @@ async fn w13_2_e_hold_helpers(workers: usize) -> Vec<std::sync::mpsc::Sender<()>
     held.push(release);
   }
   held
+}
+
+/// Shape: the commits of each push of [`W132E2aHistory`]: more than the sort has buckets, so a helper numbers them.
+const W13_2_E2A_COMMITS: usize = 300;
+
+/// Shape: the small blobs beside them in each pack: enough that its object rows fill tables of a 256 KiB window.
+const W13_2_E2A_BLOBS: usize = 4_000;
+
+/// Format: the committer's date [`w13_2_e_commit`] writes.
+const W13_2_E2A_DATE: u64 = 1_700_000_000;
+
+/// Objects as a pack brings them: each one's type and bytes.
+type W132E2aObjects = Vec<(slates_git::object_name::Kind, Vec<u8>)>;
+
+/// A history pushed in two, and the rows its store must hold of it, worked out here from the objects as they are
+/// written: an oracle that asks nothing of the store's own code.
+#[derive(Default)]
+struct W132E2aHistory {
+  /// Each commit's tree, parents and generation number, one more than its parents' greatest, made as the commit is.
+  commits: BTreeMap<ObjectId, (ObjectId, Vec<ObjectId>, u64)>,
+  /// What each annotated tag names.
+  tags: BTreeMap<ObjectId, ObjectId>,
+  /// Each object's row.
+  rows: BTreeMap<ObjectId, slates_git::store::rows::ObjectRow>,
+  /// Each ref and its value.
+  refs: BTreeMap<Vec<u8>, ObjectId>,
+  /// What each ref's tree holds: the bytes of its one file, none for a ref that peels to a blob.
+  files: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+}
+
+/// The CRC-32 git's pack index keeps of an entry (IEEE 802.3, reflected), a bit at a time.
+fn w13_2_e2a_crc(bytes: &[u8]) -> u32 {
+  !bytes.iter().fold(u32::MAX, |crc, byte| {
+    (0..u8::BITS).fold(crc ^ u32::from(*byte), |crc, _| {
+      (crc >> 1) ^ (0xedb8_8320 * (crc & 1))
+    })
+  })
+}
+
+/// `bytes` named as a `kind` of object.
+fn w13_2_e2a_named(kind: slates_git::object_name::Kind, bytes: &[u8]) -> ObjectId {
+  slates_git::object_name::name_of(ObjectFormat::Sha1, kind, bytes).unwrap()
+}
+
+/// A tree of one file `f.txt` holding `file`: its id and bytes.
+fn w13_2_e2a_tree(file: &[u8]) -> (ObjectId, Vec<u8>) {
+  use slates_git::object_name::Kind;
+  let mut tree = b"100644 f.txt\0".to_vec();
+  tree.extend_from_slice(w13_2_e2a_named(Kind::Blob, file).as_bytes());
+  (w13_2_e2a_named(Kind::Tree, &tree), tree)
+}
+
+impl W132E2aHistory {
+  /// A commit over `parents` of one file saying `word`: its id, its blob and tree put in `objects`, itself in `late`.
+  fn commit(
+    &mut self,
+    (objects, late): (&mut W132E2aObjects, &mut W132E2aObjects),
+    word: &str,
+    parents: &[ObjectId],
+  ) -> ObjectId {
+    use slates_git::object_name::Kind;
+    let file = format!("{word}\n").into_bytes();
+    let (tree, tree_bytes) = w13_2_e2a_tree(&file);
+    let (id, bytes) = w13_2_e_commit(tree, parents, word);
+    let above = parents.iter().map(|parent| self.commits[parent].2).max();
+    let generation = above.unwrap_or(0) + 1;
+    self
+      .commits
+      .insert(id, (tree, parents.to_vec(), generation));
+    objects.extend([(Kind::Blob, file), (Kind::Tree, tree_bytes)]);
+    late.push((Kind::Commit, bytes));
+    id
+  }
+
+  /// [`W13_2_E2A_COMMITS`] commits from `from` on, every seventh a merge of one thirteen before it, and the first over
+  /// `also` too: their ids, oldest first.
+  fn line(
+    &mut self,
+    into: (&mut W132E2aObjects, &mut W132E2aObjects),
+    word: &str,
+    (from, also): (Option<ObjectId>, Option<ObjectId>),
+  ) -> Vec<ObjectId> {
+    let (objects, late) = into;
+    let mut made: Vec<ObjectId> = Vec::new();
+    for at in 0..W13_2_E2A_COMMITS {
+      let mut parents: Vec<ObjectId> = made.last().copied().or(from).into_iter().collect();
+      if at == 0 {
+        parents.extend(also);
+      }
+      if at % 7 == 0 {
+        parents.extend(at.checked_sub(13).map(|back| made[back]));
+      }
+      made.push(self.commit(
+        (&mut *objects, &mut *late),
+        &format!("{word} {at}"),
+        &parents,
+      ));
+    }
+    made
+  }
+
+  /// An annotated tag `name` of `target`, put in `objects`: its id.
+  fn tag(
+    &mut self,
+    objects: &mut W132E2aObjects,
+    name: &str,
+    target: (ObjectId, &str),
+  ) -> ObjectId {
+    let (id, bytes) = tag_object(name, target);
+    self.tags.insert(id, target.0);
+    objects.push((slates_git::object_name::Kind::Tag, bytes));
+    id
+  }
+
+  /// Notes that the push sets `name` to `value`, whose tree holds `file`: the command that does.
+  fn sets(&mut self, name: &str, value: ObjectId, file: Option<&str>) -> (String, String, Vec<u8>) {
+    let held = file.map(|word| format!("{word}\n").into_bytes());
+    self.files.insert(name.as_bytes().to_vec(), held);
+    let old = self.refs.insert(name.as_bytes().to_vec(), value);
+    let old = old.map(|old| old.to_string()).unwrap_or_default();
+    (old, value.to_string(), name.as_bytes().to_vec())
+  }
+
+  /// The request that pushes `objects` with `commands`, each object's row noted: positions go to its objects by type and
+  /// then id, after those given before (A-639).
+  fn request(
+    &mut self,
+    objects: &W132E2aObjects,
+    commands: &[(String, String, Vec<u8>)],
+  ) -> Vec<u8> {
+    use slates_git::object_name::Kind;
+    let (pack, offsets) = whole_pack_with_offsets(objects);
+    let ids: Vec<ObjectId> = objects
+      .iter()
+      .map(|(kind, bytes)| w13_2_e2a_named(*kind, bytes))
+      .collect();
+    let order = [Kind::Commit, Kind::Tree, Kind::Blob, Kind::Tag];
+    let mut placed: Vec<(usize, ObjectId)> = objects
+      .iter()
+      .zip(&ids)
+      .map(|((kind, _), id)| (order.iter().position(|of| of == kind).unwrap(), *id))
+      .collect();
+    placed.sort_unstable();
+    let base = self.rows.len();
+    let given: BTreeMap<ObjectId, u64> = placed
+      .iter()
+      .enumerate()
+      .map(|(at, (_, id))| (*id, u64::try_from(base + at).unwrap()))
+      .collect();
+    let end = u64::try_from(pack.len() - ObjectFormat::Sha1.raw_len()).unwrap();
+    for (at, ((kind, bytes), id)) in objects.iter().zip(&ids).enumerate() {
+      let entry = (offsets[at], offsets.get(at + 1).copied().unwrap_or(end));
+      let row = self.row((*id, *kind, bytes.len()), (&pack, entry), &given);
+      self.rows.insert(*id, row);
+    }
+    let commands: Vec<(&str, &str, &[u8])> = commands
+      .iter()
+      .map(|(old, new, name)| (old.as_str(), new.as_str(), name.as_slice()))
+      .collect();
+    request(&commands, CAPABILITIES, &pack)
+  }
+
+  /// The row of the object `id`, whose entry lies from `entry.0` to `entry.1` in `pack`, the push's objects at `given`.
+  fn row(
+    &self,
+    (id, kind, len): (ObjectId, slates_git::object_name::Kind, usize),
+    (pack, entry): (&[u8], (u64, u64)),
+    given: &BTreeMap<ObjectId, u64>,
+  ) -> slates_git::store::rows::ObjectRow {
+    use slates_git::store::rows::{CommitRow, ObjectRow, PackedRow};
+    let at = |id: &ObjectId| match given.get(id) {
+      Some(position) => *position,
+      None => self.rows[id].position,
+    };
+    let raw = &pack[usize::try_from(entry.0).unwrap()..usize::try_from(entry.1).unwrap()];
+    ObjectRow {
+      kind,
+      len: u64::try_from(len).unwrap(),
+      position: at(&id),
+      pack: Some(PackedRow {
+        offset: entry.0,
+        len: entry.1 - entry.0,
+        crc: w13_2_e2a_crc(raw),
+        base: None,
+      }),
+      commit: self
+        .commits
+        .get(&id)
+        .map(|(tree, parents, generation)| CommitRow {
+          tree: at(tree),
+          date: W13_2_E2A_DATE,
+          generation: *generation,
+          parents: parents.iter().map(at).collect(),
+        }),
+      tag_target: self.tags.get(&id).map(at),
+    }
+  }
+
+  /// The first push, to an empty repository: its blobs and trees, its tags, then every commit, the newest first, so the
+  /// pack ends with the commits. A branch, an annotated tag, a tag of a tag of a tag, and a tag of a commit, a tree and
+  /// a blob each; with the oldest commit and the chain's tag, for the second push to name.
+  fn first(&mut self) -> (Vec<u8>, (ObjectId, ObjectId)) {
+    use slates_git::object_name::Kind;
+    let mut objects: W132E2aObjects = (0..W13_2_E2A_BLOBS)
+      .map(|at| (Kind::Blob, format!("first beside {at}\n").into_bytes()))
+      .collect();
+    let mut late = Vec::new();
+    let line = self.line((&mut objects, &mut late), "first", (None, None));
+    let (tree, _) = w13_2_e2a_tree(b"first 9\n");
+    let blob = w13_2_e2a_named(Kind::Blob, b"first 9\n");
+    let one = self.tag(&mut objects, "one", (line[30], "commit"));
+    let inner = self.tag(&mut objects, "inner", (line[40], "commit"));
+    let middle = self.tag(&mut objects, "middle", (inner, "tag"));
+    let chain = self.tag(&mut objects, "chain", (middle, "tag"));
+    let of_tree = self.tag(&mut objects, "of-tree", (tree, "tree"));
+    let of_blob = self.tag(&mut objects, "of-blob", (blob, "blob"));
+    objects.extend(late.into_iter().rev());
+    let commands = [
+      self.sets("refs/heads/main", *line.last().unwrap(), Some("first 299")),
+      self.sets("refs/tags/one", one, Some("first 30")),
+      self.sets("refs/tags/chain", chain, Some("first 40")),
+      self.sets("refs/tags/light", line[50], Some("first 50")),
+      self.sets("refs/tags/of-tree", of_tree, Some("first 9")),
+      self.sets("refs/tags/of-blob", of_blob, None),
+    ];
+    (self.request(&objects, &commands), (line[5], chain))
+  }
+
+  /// The second push, over the first: its line begins with a merge of the branch's head and `old`, so two parents of
+  /// different generations are the repository's; a tag of a new commit, one of `old`, and one of `chain`, the first
+  /// push's tag of a tag of a tag.
+  fn second(&mut self, (old, chain): (ObjectId, ObjectId)) -> Vec<u8> {
+    use slates_git::object_name::Kind;
+    let mut objects: W132E2aObjects = (0..W13_2_E2A_BLOBS)
+      .map(|at| (Kind::Blob, format!("second beside {at}\n").into_bytes()))
+      .collect();
+    let mut late = Vec::new();
+    let head = self.refs[b"refs/heads/main".as_slice()];
+    let line = self.line((&mut objects, &mut late), "second", (Some(head), Some(old)));
+    let two = self.tag(&mut objects, "two", (line[30], "commit"));
+    let back = self.tag(&mut objects, "back", (old, "commit"));
+    let above = self.tag(&mut objects, "above", (chain, "tag"));
+    objects.extend(late.into_iter().rev());
+    let commands = [
+      self.sets("refs/heads/main", *line.last().unwrap(), Some("second 299")),
+      self.sets("refs/tags/two", two, Some("second 30")),
+      self.sets("refs/tags/back", back, Some("first 5")),
+      self.sets("refs/tags/above", above, Some("first 40")),
+    ];
+    self.request(&objects, &commands)
+  }
+}
+
+/// `request` pushed to `repository` from this shard as an edge drives it, with `workers` bulk helpers of the test's own,
+/// or none: what it was answered, and what it counted of commits numbered and rows encoded by helpers and of tags peeled
+/// as they settled.
+async fn w13_2_e2a_pushed_beside(
+  repository: RepositoryId,
+  request: &[u8],
+  workers: usize,
+) -> (Vec<Vec<u8>>, [u64; 3]) {
+  let counted = || {
+    w13_2_e_counts([
+      crate::vcs_store::HELPER_GENERATIONS_COMMITS,
+      super::HELPER_ENCODED_OBJECT_ROWS,
+      super::PEELED_TAG_CACHE_HITS,
+    ])
+  };
+  let before = counted();
+  let own = crate::bulk_pool::TestInlineGuard::disable();
+  let mut pool = (workers > 0).then(|| {
+    crate::bulk_pool::BulkPool::start_with(
+      slates_machine::derived!(workers, "the width under test", ["test"]),
+      slates_machine::derived!(8usize, "more than one push waits for", ["test"]),
+    )
+  });
+  crate::bulk_pool::install(pool.as_ref().and_then(crate::bulk_pool::BulkPool::end));
+  let received = homed_drive(repository, request).await.expect("pushed");
+  crate::bulk_pool::install(None);
+  if let Some(pool) = &mut pool {
+    pool.stop();
+  }
+  drop(own);
+  let after = counted();
+  (
+    reasons(&received),
+    core::array::from_fn(|at| after[at] - before[at]),
+  )
+}
+
+/// Each row `repository` holds of the objects `ids` names.
+fn w13_2_e2a_rows(
+  repository: RepositoryId,
+  ids: &[ObjectId],
+) -> BTreeMap<ObjectId, slates_git::store::rows::ObjectRow> {
+  on_state(|state| {
+    let (content, store) = state.vcs_stores.git_ref(repository).expect("its store");
+    ids
+      .iter()
+      .filter_map(|id| Some((*id, store.repository.object(content, id)?)))
+      .collect()
+  })
+}
+
+/// The file the green of each ref of `repository` in `names` holds.
+fn w13_2_e2a_files(
+  repository: RepositoryId,
+  names: &[Vec<u8>],
+) -> BTreeMap<Vec<u8>, Option<Vec<u8>>> {
+  let file = |state: &mut ShardState, name: &[u8]| {
+    let name = core::str::from_utf8(name).unwrap();
+    let mut held = files(
+      state,
+      repository,
+      name.strip_prefix("refs/heads/").unwrap_or(name),
+    );
+    assert!(held.len() < 2, "one file at most: {held:?}");
+    held.pop().map(|(_, bytes)| bytes)
+  };
+  on_state(|state| {
+    names
+      .iter()
+      .map(|name| (name.clone(), file(state, name)))
+      .collect()
+  })
+}
+
+/// What one repository shows of [`W132E2aHistory`], pushed with helpers of one width.
+struct W132E2aShown {
+  answers: [(Vec<Vec<u8>>, [u64; 3]); 2],
+  rows: BTreeMap<ObjectId, slates_git::store::rows::ObjectRow>,
+  refs: Vec<(ObjectId, Vec<u8>)>,
+  files: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+  /// The tables the shard's content store keeps once it is pushed.
+  tables: u64,
+}
+
+/// Both `pushes` to `repository`, with `workers` helpers: what it then shows of the objects `ids` and the refs `names`.
+async fn w13_2_e2a_shown(
+  repository: RepositoryId,
+  pushes: &[Vec<u8>; 2],
+  (ids, names): (&[ObjectId], &[Vec<u8>]),
+  workers: usize,
+) -> W132E2aShown {
+  let first = w13_2_e2a_pushed_beside(repository, &pushes[0], workers).await;
+  let second = w13_2_e2a_pushed_beside(repository, &pushes[1], workers).await;
+  W132E2aShown {
+    answers: [first, second],
+    rows: w13_2_e2a_rows(repository, ids),
+    refs: on_state(|state| super::advertised_refs(state, repository)),
+    files: w13_2_e2a_files(repository, names),
+    tables: on_state(|state| {
+      let (content, _) = state.vcs_stores.git_ref(repository).expect("its store");
+      content.census().tables
+    }),
+  }
+}
+
+/// Asserts that each of the pushes with `workers` helpers was answered `ok`, its tags peeled as they settled, and that
+/// the helpers, where there are any, numbered its every commit and encoded rows of its objects.
+fn assert_w13_2_e2a_counted(shown: &W132E2aShown, workers: usize) {
+  let commits = u64::try_from(W13_2_E2A_COMMITS).unwrap();
+  // The tags each push peels through its own objects: a chain counts each of its own.
+  for ((answers, [numbered, encoded, peeled]), tags) in shown.answers.iter().zip([6, 3]) {
+    assert!(
+      answers.iter().all(|answer| answer == b"ok"),
+      "{workers} helpers: {answers:?}"
+    );
+    assert_eq!(
+      (*numbered, *encoded > 0),
+      (if workers > 0 { commits } else { 0 }, workers > 0),
+      "{workers} helpers: commits numbered, rows encoded"
+    );
+    assert!(*peeled >= tags, "{workers} helpers: {peeled} tags");
+  }
+}
+
+/// Asserts that what the pushes with `workers` helpers left is what `history` says they must.
+fn assert_w13_2_e2a_held(shown: &W132E2aShown, history: &W132E2aHistory, workers: usize) {
+  for (id, row) in &history.rows {
+    assert_eq!(
+      shown.rows.get(id),
+      Some(row),
+      "{workers} helpers: the row of {id}"
+    );
+  }
+  let refs: Vec<(ObjectId, Vec<u8>)> = history
+    .refs
+    .iter()
+    .map(|(name, value)| (*value, name.clone()))
+    .collect();
+  assert_eq!(shown.refs, refs, "{workers} helpers");
+  assert_eq!(shown.files, history.files, "{workers} helpers");
+}
+
+/// W13.2-E2a (A-1000; §4.17.1 "Objects" item 3, A-614, A-639, A-850): what the bulk helpers take of a push's answer
+/// leaves the store its shard alone would. Do: push a history in two, each pack ending with its commits, the newest
+/// first, with sixteen helpers, with one and with none, to a repository each: merges throughout; the second push over
+/// the first, one of its commits merging two of the repository's of different generations; annotated tags of commits, a
+/// tree, a blob, tags of tags, and in the second push tags of what the first left. Expect: every push `ok`; every
+/// object's row, its position, its entry and CRC-32, a commit's generation number and parents and a tag's target, what
+/// the objects say; every ref where it was pushed and its green holding the files of what it peels to; the three stores'
+/// tables the same bytes, so the second and third add none; and the helpers counted numbering every commit and encoding
+/// rows where there are any, and neither where there are none, the tags peeled as they settled in each.
+#[test]
+fn git_push_helper_generations_object_rows_peeled_tags_match_serial_oracle_with_late_commits() {
+  const WIDTHS: [usize; 3] = [16, 1, 0];
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  crate::test_store::keep_landed(&daemon);
+  let repositories =
+    ["sixteen-beside", "one-beside", "none-beside"].map(|name| git_repository_on(&daemon, name));
+  let mut history = W132E2aHistory::default();
+  let (first, held) = history.first();
+  let pushes = [first, history.second(held)];
+  let ids: Vec<ObjectId> = history.rows.keys().copied().collect();
+  let names: Vec<Vec<u8>> = history.refs.keys().cloned().collect();
+  let shown = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      let mut shown = Vec::new();
+      for (repository, workers) in repositories.into_iter().zip(WIDTHS) {
+        shown.push(w13_2_e2a_shown(repository, &pushes, (&ids, &names), workers).await);
+      }
+      shown
+    },
+    HISTORY_PATIENCE,
+  );
+  daemon.stop();
+  for (shown, workers) in shown.iter().zip(WIDTHS) {
+    assert_w13_2_e2a_counted(shown, workers);
+    assert_w13_2_e2a_held(shown, &history, workers);
+  }
+  let tables: Vec<u64> = shown.iter().map(|shown| shown.tables).collect();
+  assert!(tables[0] > 4, "object rows fill tables: {tables:?}");
+  assert_eq!(
+    tables, [tables[0]; 3],
+    "the same tables, however many helpers"
+  );
+}
+
+/// Shape: what both first pushes of
+/// [`git_push_concurrent_first_pushes_sharing_object_replay_cleanly_without_diverged`] hold.
+const W13_2_E2A_SHARED: &[u8] = b"a file both first pushes bring\n";
+
+/// A first push creating `name` at a commit of the shared file and one of its own saying `word`: its request and the
+/// ids of its objects.
+fn w13_2_e2a_first_push(name: &[u8], word: &str) -> (Vec<u8>, Vec<ObjectId>) {
+  use slates_git::object_name::Kind;
+  let own = format!("{word}\n").into_bytes();
+  let mut tree = b"100644 own.txt\0".to_vec();
+  tree.extend_from_slice(w13_2_e2a_named(Kind::Blob, &own).as_bytes());
+  tree.extend_from_slice(b"100644 shared.txt\0");
+  tree.extend_from_slice(w13_2_e2a_named(Kind::Blob, W13_2_E2A_SHARED).as_bytes());
+  let (commit, bytes) = w13_2_e_commit(w13_2_e2a_named(Kind::Tree, &tree), &[], word);
+  let objects = [
+    (Kind::Commit, bytes),
+    (Kind::Tree, tree),
+    (Kind::Blob, own),
+    (Kind::Blob, W13_2_E2A_SHARED.to_vec()),
+  ];
+  let ids = objects
+    .iter()
+    .map(|(kind, bytes)| w13_2_e2a_named(*kind, bytes))
+    .collect();
+  let create = [("", commit.to_string())];
+  let create: Vec<(&str, &str, &[u8])> = create
+    .iter()
+    .map(|(old, new)| (*old, new.as_str(), name))
+    .collect();
+  (
+    request(&create, CAPABILITIES, &pack_of_objects(&objects)),
+    ids,
+  )
+}
+
+/// Lands `landing`, which `push` asked its edge for, and steps `push` to its answer.
+async fn w13_2_e2a_landed((mut push, landing): (ReceivePack, Box<super::Landing>)) -> Vec<Vec<u8>> {
+  let (origin, shards) = on_state(|state| (state.shard, state.shards.clone()));
+  let carried = super::carry(origin, &shards, super::Carry::Land(landing)).await;
+  on_state(|state| push.homed(state, carried));
+  let received = w13_2_e_answered(&mut push, &mut Vec::new()).await;
+  dropped_in_a_step(push);
+  reasons(&received)
+}
+
+/// What a repository holds of two first pushes: its refs, and the row of each of their objects it holds.
+type W132E2aHeld = (
+  Vec<(ObjectId, Vec<u8>)>,
+  BTreeMap<ObjectId, slates_git::store::rows::ObjectRow>,
+);
+
+/// Two first pushes to one repository, as they ended.
+struct W132E2aOverlapped {
+  /// What the first was answered, then the second, then the second sent again where it was refused.
+  answers: Vec<Vec<Vec<u8>>>,
+  /// The writings of names that asked nothing of the index until the first was answered, then until the second was.
+  skips: [u64; 2],
+  /// What the repository held, then what its store held made again from its log.
+  held: [W132E2aHeld; 2],
+}
+
+/// Pushes `one` and `two` to the empty `repository`, the second read whole, and where `named` its names homed and
+/// landed too, before the first lands; then sends the second again where it was refused, and makes the store again from
+/// its log.
+async fn w13_2_e2a_overlapped(
+  repository: RepositoryId,
+  (one, two): (&[u8], &[u8]),
+  named: bool,
+  ids: &[ObjectId],
+) -> W132E2aOverlapped {
+  let skips = || w13_2_e_counts([crate::vcs_store::EMPTY_REPO_NAMES_SKIPS])[0];
+  let held = || {
+    (
+      on_state(|state| super::advertised_refs(state, repository)),
+      w13_2_e2a_rows(repository, ids),
+    )
+  };
+  let began = skips();
+  let first = w13_2_e_asked_to_land(repository, one).await;
+  let (_, mut second) = on_state(|state| started(state, repository));
+  on_state(|state| second.input(state, two)).expect("taken");
+  on_state(|state| second.end(state)).expect("ended");
+  let landing = if named {
+    Some(w13_2_e_asks_to_land(&mut second).await)
+  } else {
+    None
+  };
+  let first = w13_2_e2a_landed(first).await;
+  let between = skips();
+  let second = match landing {
+    Some(landing) => w13_2_e2a_landed((second, landing)).await,
+    None => {
+      let received = w13_2_e_answered(&mut second, &mut Vec::new()).await;
+      dropped_in_a_step(second);
+      reasons(&received)
+    }
+  };
+  let ended = skips();
+  let mut answers = vec![first, second];
+  if answers[1] != [b"ok"] {
+    answers.push(reasons(&pushed_awaited(repository, two).await));
+  }
+  let before = held();
+  on_state(|state| {
+    crate::vcs_store::rebuild(state, repository);
+    while crate::vcs_store::rebuild_turn_once_within(state, repository, 0) {}
+    crate::vcs_store::paths::whole_build::settle(state);
+  });
+  W132E2aOverlapped {
+    answers,
+    skips: [between - began, ended - between],
+    held: [before, held()],
+  }
+}
+
+/// Asserts that `ended` holds both refs and each of `objects` objects once, and the same made again from its log.
+fn assert_w13_2_e2a_replayed(ended: &W132E2aOverlapped, objects: usize) {
+  let [before, after] = &ended.held;
+  assert_eq!((before.0.len(), before.1.len()), (2, objects));
+  assert_eq!(after, before, "the store made again is the live one");
+}
+
+/// W13.2-E2a (A-1000; the replay's own comparison, §4.16): a push's names are asked of the repository as it stands at
+/// each writing, never as it stood when the push began. Do: push two creates to an empty repository, each bringing a
+/// shared file, the second read whole before the first lands; to another, the second's names homed and landed before
+/// then too; send a refused push again; make each store again from its log. Expect: the first `ok`, both its writings
+/// of its names asking nothing of the index; the second, its names first written after, `ok` too, the shared file left
+/// out of them; the second whose names were written before refused at its append, since they are no longer what it
+/// brings, and `ok` sent again, its first writing the only one that asked nothing; and every ref and every object's row
+/// after the replay as before it. Red with a push's first answer kept: the second's record names the shared file too,
+/// its replay is refused as diverged, and its ref is lost.
+#[test]
+fn git_push_concurrent_first_pushes_sharing_object_replay_cleanly_without_diverged() {
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  crate::test_store::keep_landed(&daemon);
+  let repositories = [("named-after", false), ("named-before", true)]
+    .map(|(name, named)| (git_repository_on(&daemon, name), named));
+  let (one, mut ids) = w13_2_e2a_first_push(b"refs/heads/main", "one");
+  let (two, more) = w13_2_e2a_first_push(b"refs/heads/other", "two");
+  ids.extend(more);
+  // The shared file is named by both.
+  let objects = ids.len() - 1;
+  let [after, before] = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      let pushes = (one.as_slice(), two.as_slice());
+      let [(after, late), (before, early)] = repositories;
+      [
+        w13_2_e2a_overlapped(after, pushes, late, &ids).await,
+        w13_2_e2a_overlapped(before, pushes, early, &ids).await,
+      ]
+    },
+    HISTORY_PATIENCE,
+  );
+  daemon.stop();
+  let ok = vec![b"ok".to_vec()];
+  assert_eq!(after.answers, [ok.clone(), ok.clone()]);
+  assert_eq!(after.skips, [2, 0], "the second's names looked up");
+  assert_w13_2_e2a_replayed(&after, objects);
+  let moved = vec![FAILED_TO_UPDATE.to_vec()];
+  assert_eq!(before.answers, [ok.clone(), moved, ok]);
+  assert_eq!(
+    before.skips,
+    [3, 0],
+    "the second's append looked its names up"
+  );
+  assert_w13_2_e2a_replayed(&before, objects);
 }

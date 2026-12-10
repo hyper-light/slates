@@ -212,6 +212,31 @@ pub trait Appends {
   fn append_atomic(&mut self, entries: Vec<Entry>) -> Result<(), Unappended>;
 }
 
+/// What an object names, as far as a verdict peels a ref through it ([`Verdicts::settled_by`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Names {
+  /// A commit's tree and first parent.
+  Commit {
+    /// Its tree.
+    tree: ObjectId,
+    /// Its first parent; none for a root commit.
+    first_parent: Option<ObjectId>,
+  },
+  /// The object an annotated tag names.
+  Tag {
+    /// That object.
+    target: ObjectId,
+  },
+  /// A tree: itself the files a ref naming it holds.
+  Tree,
+  /// A blob, which holds no files.
+  Blob,
+}
+
+/// What names an object names where that was read before, its bytes not read again: none for an object nobody read it of
+/// (`crate::store::Repository::names` on a server).
+pub type Settled<'s> = dyn Fn(&ObjectId) -> Option<Names> + 's;
+
 /// A push's own objects of any kind, as its quarantine holds them (A-719 part 3): what a verdict
 /// reads a pushed commit or tag from, the session no longer holding the push's bytes.
 pub trait PushedBytes {
@@ -242,6 +267,10 @@ pub struct Verdicts<'w, G: ?Sized, R: ?Sized, O> {
   away_seen: WaitOnce<u64>,
   /// The works it built in one call, with no prepared build of their push to take ([`Verdicts::one_call_builds`]).
   one_call: Cell<u64>,
+  /// What the objects a ref is peeled through name, where it was read as they settled; none to read each one's bytes.
+  settled: Option<&'w Settled<'w>>,
+  /// The annotated tags peeled from `settled` ([`Verdicts::settled_tags`]).
+  settled_tags: Cell<u64>,
 }
 
 /// A command's work built a unit at a time over the turns before its verdict (A-752; §4.3's step budget): a push over
@@ -379,7 +408,24 @@ where
       prepared: Cell::new(None),
       away_seen: WaitOnce::default(),
       one_call: Cell::new(0),
+      settled: None,
+      settled_tags: Cell::new(0),
     }
+  }
+
+  /// These verdicts, peeling each ref through what `settled` says its objects name, an object's bytes read only where it
+  /// says nothing: a push of a thousand tags read each tag and its commit from the pack again, one delta chain after
+  /// another, for what their admission had parsed.
+  pub fn settled_by(self, settled: &'w Settled<'w>) -> Self {
+    Self {
+      settled: Some(settled),
+      ..self
+    }
+  }
+
+  /// The annotated tags these verdicts peeled with no read of their bytes ([`Verdicts::settled_by`]).
+  pub fn settled_tags(&self) -> u64 {
+    self.settled_tags.get()
   }
 
   /// These verdicts, the let-go window a peel last stopped for `away_seen` ([`Verdicts::away_seen`]).
@@ -768,27 +814,47 @@ where
     pushed: &Pushed<'_>,
     name: &[u8],
   ) -> Result<(ObjectId, Option<ObjectId>), Declined> {
-    let format = head.format();
-    let mut scratch = Admission::new(u64::MAX);
-    let mut target = *head;
-    let (mut kind, mut content) = self.object(head, pushed).ok_or_else(|| missing(name))?;
-    while kind == Kind::Tag {
-      let tag = Tag::parse(&content, &mut scratch).map_err(|_| missing(name))?;
-      target = tag.object(format).ok_or_else(|| missing(name))?;
-      (kind, content) = self.object(&target, pushed).ok_or_else(|| missing(name))?;
+    let mut at = *head;
+    loop {
+      match self.names(&at, pushed).ok_or_else(|| missing(name))? {
+        Names::Tag { target } => at = target,
+        Names::Commit { tree, first_parent } => return Ok((tree, first_parent)),
+        Names::Tree => return Ok((at, None)),
+        Names::Blob => {
+          let empty = crate::object_name::empty_tree(head.format()).ok_or_else(|| missing(name))?;
+          return Ok((empty, None));
+        }
+      }
     }
+  }
+
+  /// What the object `id` names: as it settled ([`Verdicts::settled_by`]), else read from its bytes. None for an object
+  /// neither the push nor the repository gives, or whose bytes git's parser refuses.
+  fn names(&self, id: &ObjectId, pushed: &Pushed<'_>) -> Option<Names> {
+    if let Some(names) = self.settled.and_then(|settled| settled(id)) {
+      if matches!(names, Names::Tag { .. }) {
+        self
+          .settled_tags
+          .set(self.settled_tags.get().saturating_add(1));
+      }
+      return Some(names);
+    }
+    let (kind, content) = self.object(id, pushed)?;
+    let mut scratch = Admission::new(u64::MAX);
     match kind {
+      Kind::Tag => Tag::parse(&content, &mut scratch)
+        .ok()?
+        .object(id.format())
+        .map(|target| Names::Tag { target }),
       Kind::Commit => {
-        let commit = Commit::parse(&content, &mut scratch).map_err(|_| missing(name))?;
-        let tree = commit.tree(format).ok_or_else(|| missing(name))?;
-        Ok((tree, commit.parents(format).next()))
+        let commit = Commit::parse(&content, &mut scratch).ok()?;
+        Some(Names::Commit {
+          tree: commit.tree(id.format())?,
+          first_parent: commit.parents(id.format()).next(),
+        })
       }
-      Kind::Tree => Ok((target, None)),
-      // A blob, or (never, the chain followed) a tag: no tree, so no files.
-      Kind::Blob | Kind::Tag => {
-        let empty = crate::object_name::empty_tree(format).ok_or_else(|| missing(name))?;
-        Ok((empty, None))
-      }
+      Kind::Tree => Some(Names::Tree),
+      Kind::Blob => Some(Names::Blob),
     }
   }
 

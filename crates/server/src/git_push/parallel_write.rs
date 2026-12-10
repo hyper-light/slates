@@ -746,18 +746,35 @@ impl PackHashing {
   }
 }
 
+/// What the bulk helpers did for seals.
+#[derive(Clone, Copy, Default)]
+struct SealedBeside {
+  /// Objects sorted.
+  sorted: u64,
+  /// Index tables built.
+  tables: u64,
+  /// Object rows encoded for those tables.
+  rows: u64,
+}
+
 std::thread_local! {
-  /// What this shard's helpers did for seals since it was last counted ([`count_sealed_beside`]): the objects sorted,
-  /// then the index tables built. Kept here because a seal takes its jobs' answers with the shard's state lent.
-  static SEALED_BESIDE: core::cell::Cell<(u64, u64)> = const { core::cell::Cell::new((0, 0)) };
+  /// What this shard's helpers did for seals since it was last counted ([`count_sealed_beside`]). Kept here because a
+  /// seal takes its jobs' answers with the shard's state lent.
+  static SEALED_BESIDE: core::cell::Cell<SealedBeside> =
+    const { core::cell::Cell::new(SealedBeside { sorted: 0, tables: 0, rows: 0 }) };
 }
 
 /// Counts on `state` what the bulk helpers did for seals on this shard since it was last counted
-/// ([`super::PARALLEL_SORTED_ENTRIES`], [`super::PARALLEL_INDEX_TABLES`]).
+/// ([`super::PARALLEL_SORTED_ENTRIES`], [`super::PARALLEL_INDEX_TABLES`], [`super::HELPER_ENCODED_OBJECT_ROWS`]).
 pub(super) fn count_sealed_beside(state: &mut crate::state::ShardState) {
-  let (sorted, tables) = SEALED_BESIDE.take();
+  let SealedBeside {
+    sorted,
+    tables,
+    rows,
+  } = SEALED_BESIDE.take();
   state.count(super::PARALLEL_SORTED_ENTRIES, sorted);
   state.count(super::PARALLEL_INDEX_TABLES, tables);
+  state.count(super::HELPER_ENCODED_OBJECT_ROWS, rows);
 }
 
 /// Lets go what the bulk helpers did for seals on this shard since it was last counted ([`count_sealed_beside`]): the
@@ -766,17 +783,17 @@ pub(super) fn drain_sealed_beside() {
   let _ = SEALED_BESIDE.try_with(core::cell::Cell::take);
 }
 
-/// A job of a push's seal, from its handing to its answer's taking.
-enum SealJob {
+/// A job of a push's seal that answers an `A`, from its handing to its answer's taking.
+enum SealJob<A> {
   /// Handed: on a helper, or to run as its answer is taken where none had room for it.
-  Handed(JobHandle<HelperAnswer>),
+  Handed(JobHandle<A>),
   /// On a helper, the seal's task to be woken by its end.
-  Awaited(Pin<Box<dyn Future<Output = Option<HelperAnswer>> + Send>>),
+  Awaited(Pin<Box<dyn Future<Output = Option<A>> + Send>>),
   /// Ended on its helper while the seal's task awaited it: its answer, none where its helper ended without one.
-  Ended(Option<HelperAnswer>),
+  Ended(Option<A>),
 }
 
-impl SealJob {
+impl<A: Send + 'static> SealJob<A> {
   /// Moves a job on a helper on to how it stands, `waiting` to be woken by its end: ready once it has ended, or where
   /// it runs only as its answer is taken.
   fn poll_ended(&mut self, waiting: &mut Context<'_>) -> Poll<()> {
@@ -796,7 +813,9 @@ impl SealJob {
       *self = SealJob::Ended(answer);
     })
   }
+}
 
+impl SealJob<HelperAnswer> {
   /// How it stands now, and whether a helper ran it.
   fn taken(&mut self) -> (Taken, bool) {
     match self {
@@ -829,7 +848,7 @@ impl SealJob {
 #[derive(Default)]
 pub(super) struct SealHelpers {
   /// The jobs out, oldest first.
-  jobs: VecDeque<SealJob>,
+  jobs: VecDeque<SealJob<HelperAnswer>>,
 }
 
 impl core::fmt::Debug for SealHelpers {
@@ -877,19 +896,67 @@ impl Helpers for SealHelpers {
 /// Notes `answer`, a helper's, for [`count_sealed_beside`].
 pub(super) fn note_sealed_beside(answer: &HelperAnswer) {
   let of = |len: usize| u64::try_from(len).unwrap_or(u64::MAX);
-  let (sorted, tables) = match answer {
-    HelperAnswer::Sorted(places) => (of(places.len()), 0),
-    HelperAnswer::Tables(Ok(tables), _) => (0, of(tables.len())),
-    HelperAnswer::Tables(Err(_), _) => (0, 0),
-  };
-  SEALED_BESIDE.with(|noted| {
-    let (sorted_before, tables_before) = noted.get();
-    noted.set((
-      sorted_before.saturating_add(sorted),
-      tables_before.saturating_add(tables),
-    ));
+  let SealedBeside {
+    mut sorted,
+    mut tables,
+    mut rows,
+  } = SEALED_BESIDE.get();
+  match answer {
+    HelperAnswer::Sorted(places) => sorted = sorted.saturating_add(of(places.len())),
+    HelperAnswer::Tables(Ok(built), encoded) => {
+      tables = tables.saturating_add(of(built.len()));
+      rows = rows.saturating_add(of(encoded.len()));
+    }
+    HelperAnswer::Tables(Err(_), _) => {}
+  }
+  SEALED_BESIDE.set(SealedBeside {
+    sorted,
+    tables,
+    rows,
   });
 }
+
+/// A job that answers nothing here: what it made it sends itself.
+type Silent = Box<dyn FnOnce() + Send>;
+
+/// A push's commits being numbered on a bulk helper beside its seal's turns
+/// (`slates_git::store::Staging::take_numbering`): what the seal awaits where its turns reach the first row that needs a
+/// number before the helper ends.
+pub(crate) struct NumberedBeside {
+  /// The job.
+  job: SealJob<()>,
+}
+
+impl NumberedBeside {
+  /// Gives a bulk helper the job `take` answers, taken only once a helper has room for it: the numbering of every commit
+  /// is one job, which no turn of the shard's could run whole, so where no helper has room nothing is taken and the
+  /// seal's turns number the commits a few at a time.
+  pub(crate) fn begun(take: impl FnOnce() -> Option<Silent>) -> Option<NumberedBeside> {
+    let (give, given) = std::sync::mpsc::sync_channel::<Silent>(ONE_JOB);
+    let job = crate::bulk_pool::spawn_job(move || {
+      // Nothing is given where the push turned out to have nothing to number.
+      if let Ok(numbering) = given.recv() {
+        numbering();
+      }
+    });
+    if !job.is_offloaded() {
+      return None;
+    }
+    // A helper that died since lets the job go with the commits it took, and the seal is refused for it.
+    let _ = give.try_send(take()?);
+    Some(NumberedBeside {
+      job: SealJob::Handed(job),
+    })
+  }
+
+  /// Ready once the helper has ended the job.
+  pub(crate) fn poll_ended(&mut self, waiting: &mut Context<'_>) -> Poll<()> {
+    self.job.poll_ended(waiting)
+  }
+}
+
+/// Shape: one push's numbering is one job.
+const ONE_JOB: usize = 1;
 
 /// The bulk helpers for a push's seal, where this shard has any.
 pub(crate) fn seal_helpers() -> Option<Box<dyn Helpers>> {

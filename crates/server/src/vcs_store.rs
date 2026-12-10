@@ -2473,6 +2473,19 @@ pub(crate) struct SealedPush {
   attempt: homes::AttemptHolds,
 }
 
+std::thread_local! {
+  /// The times this shard's pushes' names were written with no look in their repository's index since it was last
+  /// counted ([`EMPTY_REPO_NAMES_SKIPS`]). Kept here because they are written with the shard's stores lent, its counters
+  /// out of reach.
+  static EMPTY_NAMES: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// Lets go the names' writings not counted yet ([`EMPTY_NAMES`]): the shard they would be counted on has ended
+/// (`crate::git_push::drain_on_shard_take`).
+pub(crate) fn drain_empty_names() {
+  let _ = EMPTY_NAMES.try_with(core::cell::Cell::take);
+}
+
 /// Puts a push's names' rows `bytes` into the shard's content store as one content, held for its record (A-724 piece
 /// 8c), lent the room the shard can admit for the step and settled after: its identity; none where refused.
 pub(crate) fn put_names(state: &mut ShardState, bytes: &[u8]) -> Option<slates_vcs::ContentId> {
@@ -2540,10 +2553,18 @@ pub(crate) fn release_names(state: &mut ShardState, identity: &slates_vcs::Conte
 
 impl SealedPush {
   /// The rows of the names the record would write now (A-724 piece 8c): each object the repository lacks, as
-  /// `record::RecordWriter::names_of` names it, encoded (`record_names::encode_names`), and their count.
+  /// `record::RecordWriter::names_of` names it, encoded (`record_names::encode_names`), and their count. A repository
+  /// that has given no position holds no object, so it lacks each of them with no look in its index
+  /// ([`EMPTY_REPO_NAMES_SKIPS`]).
   pub(crate) fn names_now(&self, stores: &VcsStores) -> Result<(Vec<u8>, u64), GitRefused> {
     let (content, store) = stores.git_ref(self.repository).ok_or(GitRefused::NoStore)?;
-    let names = self.objects.names_of(lacks(content, store));
+    // Read here, at every writing of the names: another push may have landed since this one's last.
+    let names = if store.repository.next_position() == 0 {
+      EMPTY_NAMES.set(EMPTY_NAMES.get().saturating_add(1));
+      self.objects.names_of(|_| true)
+    } else {
+      self.objects.names_of(lacks(content, store))
+    };
     let count = u64::try_from(names.len()).unwrap_or(u64::MAX);
     let bytes = record_names::encode_names(&names).map_err(|_| GitRefused::NoStore)?;
     Ok((bytes, count))
@@ -2576,6 +2597,7 @@ impl SealedPush {
   /// does (`slates_git::store::Push::landed`; B10 of the landed let-go's lift).
   pub(crate) fn landed_as(&mut self, state: &mut ShardState, sequence: u64) {
     self.landed = sequence;
+    state.count(EMPTY_REPO_NAMES_SKIPS, EMPTY_NAMES.take());
     within_budget(state, 0, |stores| {
       if let Some(content) = stores.content_mut() {
         self.push.landed(content);
@@ -2727,6 +2749,7 @@ impl SealedPush {
     pending: CommittedSlotsPending,
   ) {
     record_committed_slots(self, pending.slots);
+    state.count(EMPTY_REPO_NAMES_SKIPS, EMPTY_NAMES.take());
     if pending.intra_batch_hits > 0 {
       state.count(INTRA_BATCH_BASES_HIT, pending.intra_batch_hits);
     }
@@ -3643,18 +3666,24 @@ impl GitPush {
           .sealing(content, push)
           .map(|staging| {
             let helped = staging.helped_by(helpers);
-            (helped, store.repository.stage_room(push))
+            let staging = store.repository.number_apart(push, helped);
+            (staging, store.repository.stage_room(push))
           })
           .map_err(GitRefused::Store)
       }
       None => Err(GitRefused::NoStore),
     });
     match begun {
-      Ok((staging, room)) => Ok(SealingPush {
-        push: self,
-        staging,
-        room,
-      }),
+      Ok((staging, room)) => {
+        let mut sealing = SealingPush {
+          push: self,
+          staging,
+          room,
+          numbering: None,
+        };
+        sealing.number_beside();
+        Ok(sealing)
+      }
       Err(refused) => {
         abandon_push(state, self.push);
         Err(refused)
@@ -3694,6 +3723,8 @@ pub(crate) struct SealingPush {
   staging: slates_git::store::Staging,
   /// Derived: the most its rows could charge the store, lent each turn (`Repository::stage_room`).
   room: u64,
+  /// Its commits being numbered beside its turns, once a bulk helper has them.
+  numbering: Option<crate::git_push::NumberedBeside>,
 }
 
 /// What a turn of a push's seal left.
@@ -3711,12 +3742,27 @@ impl SealingPush {
     self.staging.is_waiting()
   }
 
-  /// Ready once its next turn has something to do (`slates_git::store::Staging::poll_helped`).
+  /// Ready once its next turn has something to do: the helper that numbers its commits has ended, where they are what it
+  /// waits for, or a job of its staging's has (`slates_git::store::Staging::poll_helped`).
   pub(crate) fn poll_helped(
     &mut self,
     waiting: &mut core::task::Context<'_>,
   ) -> core::task::Poll<()> {
-    self.staging.poll_helped(waiting)
+    match &mut self.numbering {
+      Some(numbering) if self.staging.awaits_numbering() => numbering.poll_ended(waiting),
+      _ => self.staging.poll_helped(waiting),
+    }
+  }
+
+  /// Gives a bulk helper the push's commits to number beside its turns (`slates_git::store::Staging::take_numbering`),
+  /// where its staging has them to give and a helper has room now: asked again after each turn until its turns come to
+  /// number them.
+  fn number_beside(&mut self) {
+    if !self.staging.has_numbering() {
+      return;
+    }
+    let (push, staging) = (&mut self.push.push, &mut self.staging);
+    self.numbering = crate::git_push::NumberedBeside::begun(|| staging.take_numbering(push));
   }
 
   /// One turn of the seal, held to `ns` of the shard's clock and a unit at least, its rows' room lent. Refused, the push
@@ -3739,12 +3785,16 @@ impl SealingPush {
       None => Err(GitRefused::NoStore),
     });
     match turned {
-      Ok(false) => Ok(SealTurn::More(Box::new(self))),
+      Ok(false) => {
+        self.number_beside();
+        Ok(SealTurn::More(Box::new(self)))
+      }
       Ok(true) => {
         state.count(
           PUSH_PRECOMPUTED_ENTRY_CRCS,
           self.push.push.precomputed_entry_crcs(),
         );
+        state.count(HELPER_GENERATIONS_COMMITS, self.staging.numbered_apart());
         Ok(SealTurn::Sealed(Box::new(SealedPush {
           repository,
           push: self.push.push,
@@ -5907,6 +5957,12 @@ pub(crate) const PUSH_READ_CACHE_BUDGET_MOST: &str = "git_push.read_cache_budget
 /// Counter: pack entries staged from unpack-captured `(raw_len, crc32, base)` metadata without
 /// re-reading pack headers or re-hashing raw entry bytes during sealing. Format: a counter name.
 pub(crate) const PUSH_PRECOMPUTED_ENTRY_CRCS: &str = "git_push.precomputed_entry_crcs";
+/// Counter: commits of pushes given their generation numbers by a bulk helper beside their seal's turns
+/// ([`SealingPush::number_beside`]). Format: a counter name.
+pub(crate) const HELPER_GENERATIONS_COMMITS: &str = "vcs.git.push.helper_generations_commits";
+/// Counter: the times a push's names were written with no look in its repository's index, the repository holding no
+/// object as they were ([`SealedPush::names_now`]). Format: a counter name.
+pub(crate) const EMPTY_REPO_NAMES_SKIPS: &str = "vcs.git.push.empty_repo_names_skips";
 /// Counter: non-atomic batch moves whose A-850 base resolved to an earlier move staged in the same
 /// batch (Wave 12-C non-vacuity counter). Format: a counter name.
 pub(crate) const INTRA_BATCH_BASES_HIT: &str = "git_push.intra_batch_bases_hit";

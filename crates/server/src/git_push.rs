@@ -157,7 +157,7 @@ use verify_pool::{
 
 #[cfg(unix)]
 pub(crate) use hooks::{HookAnswer, HookCall};
-pub(crate) use parallel_write::seal_helpers;
+pub(crate) use parallel_write::{NumberedBeside, seal_helpers};
 
 /// Format: the agent receive-pack advertises (`agent=`), the name upload-pack gives this server too (A-640).
 const AGENT: &[u8] = slates_git::upload::AGENT.as_bytes();
@@ -1493,6 +1493,7 @@ pub(crate) fn drain_on_shard_take() {
   }
   let _ = FORGETTING.try_with(|forgetting| forgetting.set(false));
   parallel_write::drain_sealed_beside();
+  crate::vcs_store::drain_empty_names();
 }
 
 /// Fills `buffer` up to `PIECE_BYTES` (or remaining `len - *at`) from the origin shard's content
@@ -4911,6 +4912,14 @@ pub(crate) const PARALLEL_SORTED_ENTRIES: &str = "vcs.git.push.parallel_radix_so
 /// ([`parallel_write::SealHelpers`]) rather than in their seal's turns. Format: a counter name.
 pub(crate) const PARALLEL_INDEX_TABLES: &str = "vcs.git.push.parallel_index_tables";
 
+/// Counter: object rows of pushes encoded by the bulk helpers as they built the rows' tables
+/// ([`parallel_write::SealHelpers`]) rather than in their seal's turns. Format: a counter name.
+pub(crate) const HELPER_ENCODED_OBJECT_ROWS: &str = "vcs.git.push.helper_encoded_object_rows";
+
+/// Counter: annotated tags verdicts peeled by what was read of them as they settled, their bytes not read again
+/// (`slates_git::receive::works::Verdicts::settled_by`). Format: a counter name.
+pub(crate) const PEELED_TAG_CACHE_HITS: &str = "vcs.git.push.peeled_tag_cache_hits";
+
 /// Counter: windows of pushes' packs kept under a hash the bulk helpers made ([`parallel_write::PackHashing`]), the
 /// shard hashing none of them: a pack longer than a window brings every one of its windows so. Format: a counter name.
 pub(crate) const PREHASHED_PACK_WINDOWS: &str = "vcs.git.push.prehashed_pack_windows";
@@ -7975,16 +7984,17 @@ impl ServerJudge<'_> {
     } = self;
     let began = state.clock.monotonic_ns();
     let room = crate::vcs_store::admittable_room(state).bytes();
-    let (entry, (examined, one_call)) = with_room(state, |state| {
+    let (entry, (examined, one_call, settled_tags)) = with_room(state, |state| {
       let Some(store) = state.vcs_stores.git_ref(record.id) else {
         return (
           Err(refused_declined(&command.name, words(&GitRefused::NoStore))),
-          (0, 0),
+          (0, 0, 0),
         );
       };
       let (content, git) = store;
       let indexed = IndexedObjects::new(&git.repository, content, room).noting(waits);
       let objects = PushedObjects::new(&git.repository, content, push.quarantine()).noting(waits);
+      let settled = |id: &ObjectId| git.repository.names(content, push.quarantine(), id);
       let greens = ShardGreens {
         state,
         record,
@@ -7993,13 +8003,20 @@ impl ServerJudge<'_> {
         owing: std::cell::Cell::new(None),
         examined: std::cell::Cell::new(0),
       };
-      let verdicts =
-        Verdicts::new(&greens, &indexed, &objects, *name, room).prepared(preparing.take());
+      let verdicts = Verdicts::new(&greens, &indexed, &objects, *name, room)
+        .settled_by(&settled)
+        .prepared(preparing.take());
       let entry = verdicts.judge(command, pushed);
-      (entry, (greens.examined.get(), verdicts.one_call_builds()))
+      let counts = (
+        greens.examined.get(),
+        verdicts.one_call_builds(),
+        verdicts.settled_tags(),
+      );
+      (entry, counts)
     });
     state.count(HOLDING_EXAMINED, examined);
     state.count(ONE_CALL_BUILDS, one_call);
+    state.count(PEELED_TAG_CACHE_HITS, settled_tags);
     let took = state.clock.monotonic_ns().saturating_sub(began);
     state.count(JUDGE_NS, took);
     state.count_max(JUDGE_NS_MOST, took);
@@ -8063,13 +8080,14 @@ impl ServerJudge<'_> {
     let quantum = state.config.step_quantum_ns();
     let room = crate::vcs_store::admittable_room(state).bytes();
     let judge_began = state.clock.monotonic_ns();
-    let (prepared, owing, examined) = with_room(state, |state| {
+    let (prepared, owing, (examined, settled_tags)) = with_room(state, |state| {
       let Some(store) = state.vcs_stores.git_ref(record.id) else {
-        return (None, None, 0);
+        return (None, None, (0, 0));
       };
       let (content, git) = store;
       let indexed = IndexedObjects::new(&git.repository, content, room).noting(waits);
       let objects = PushedObjects::new(&git.repository, content, push.quarantine()).noting(waits);
+      let settled = |id: &ObjectId| git.repository.names(content, push.quarantine(), id);
       let greens = ShardGreens {
         state,
         record,
@@ -8078,13 +8096,17 @@ impl ServerJudge<'_> {
         owing: std::cell::Cell::new(None),
         examined: std::cell::Cell::new(0),
       };
-      let verdicts = Verdicts::new(&greens, &indexed, &objects, *name, room).peeled(**peel_away);
+      let verdicts = Verdicts::new(&greens, &indexed, &objects, *name, room)
+        .settled_by(&settled)
+        .peeled(**peel_away);
       let prepared = verdicts.prepare_create(command, pushed);
       **peel_away = verdicts.away_seen();
-      (Some(prepared), greens.owing.get(), greens.examined.get())
+      let counts = (greens.examined.get(), verdicts.settled_tags());
+      (Some(prepared), greens.owing.get(), counts)
     });
     let judge_took = state.clock.monotonic_ns().saturating_sub(judge_began);
     state.count(HOLDING_EXAMINED, examined);
+    state.count(PEELED_TAG_CACHE_HITS, settled_tags);
     if let Some(green) = owing {
       **create_prepared = None;
       return self.door(green);
@@ -8143,13 +8165,14 @@ impl ServerJudge<'_> {
       hash_bytes: state.config.archive_slice_bytes_within(quantum).max(1),
     };
     let room = crate::vcs_store::admittable_room(state).bytes();
-    let (built, owing, examined) = with_room(state, |state| {
+    let (built, owing, (examined, settled_tags)) = with_room(state, |state| {
       let Some(store) = state.vcs_stores.git_ref(record.id) else {
-        return Ok::<_, Declined>((true, None, 0));
+        return Ok::<_, Declined>((true, None, (0, 0)));
       };
       let (content, git) = store;
       let indexed = IndexedObjects::new(&git.repository, content, room).noting(waits);
       let objects = PushedObjects::new(&git.repository, content, push.quarantine()).noting(waits);
+      let settled = |id: &ObjectId| git.repository.names(content, push.quarantine(), id);
       let greens = ShardGreens {
         state,
         record,
@@ -8158,13 +8181,17 @@ impl ServerJudge<'_> {
         owing: std::cell::Cell::new(None),
         examined: std::cell::Cell::new(0),
       };
-      let verdicts = Verdicts::new(&greens, &indexed, &objects, *name, room).peeled(**peel_away);
+      let verdicts = Verdicts::new(&greens, &indexed, &objects, *name, room)
+        .settled_by(&settled)
+        .peeled(**peel_away);
       let built = verdicts.prepare(command, pushed, preparing, (began, env), slices);
       **peel_away = verdicts.away_seen();
-      Ok((built, greens.owing.get(), greens.examined.get()))
+      let counts = (greens.examined.get(), verdicts.settled_tags());
+      Ok((built, greens.owing.get(), counts))
     })
-    .unwrap_or((true, None, 0));
+    .unwrap_or((true, None, (0, 0)));
     state.count(HOLDING_EXAMINED, examined);
+    state.count(PEELED_TAG_CACHE_HITS, settled_tags);
     // A green the command reached that owes its push is made first, through the door, and the command waits for it a
     // turn at a time (P2): its verdict reads it. A turn that only found it builds nothing and is not counted.
     if let Some(green) = owing {

@@ -10,16 +10,23 @@
 //! counted by type first, so each type's run starts where the types before it end and each object takes its type's next
 //! position.
 //!
-//! **Beside the shard.** Two parts of the work read nothing of the store: putting a pack's objects in the order of
-//! their ids, and building the run's tables, framed and hashed. Where the owner lends [`Helpers`]
-//! ([`Staging::helped_by`]) both run there, a bucket's or a table's worth a job, their answers taken in the order the
-//! jobs were handed while the turns go on; where it lends none, the same work runs in the turns. The position rows are
-//! all of one shape, so a table's worth of them is known by count and a job takes their ids alone; an object row's
-//! length is its own, and it names positions only the turns read, so the turns encode it and gather the rows up to
-//! where a table ends ([`TableRows`]). The last rows of objects, which fill no table, go to the run's own builder,
-//! where the first position rows join them. The order and the tables are the same either way, and whatever the helpers
-//! do meanwhile: their width is read afresh at each job, and one job goes out even where it is none, so a staging whose
-//! helpers are gone goes on as its own turns would.
+//! **Beside the shard.** Three parts of the work read nothing of the store: putting a pack's objects in the order of
+//! their ids, building the run's tables, framed and hashed, and numbering the commits. Where the owner lends
+//! [`Helpers`] ([`Staging::helped_by`]) the first two run there, a bucket's or a table's worth a job, their answers
+//! taken in the order the jobs were handed while the turns go on; where it lends none, the same work runs in the turns.
+//! The position rows are all of one shape, so a table's worth of them is known by count and a job takes their ids
+//! alone; an object row's length is its own, but its shape alone tells it ([`RowLengths`]), and it names positions only
+//! the turns read, so the turns resolve it and gather the rows up to where a table ends ([`ResolvedRows`]), and the job
+//! encodes them. The last rows of objects, which fill no table, go to the run's own builder, where the first position
+//! rows join them. The order and the tables are the same either way, and whatever the helpers do meanwhile: their width
+//! is read afresh at each job, and one job goes out even where it is none, so a staging whose helpers are gone goes on
+//! as its own turns would.
+//!
+//! **The commits' numbers** are one job, not a table's worth of one, since a commit's number needs its parents': the
+//! owner takes it whole ([`Repository::number_apart`], [`Staging::take_numbering`]) with the commits it numbers, which
+//! nothing before the first object row reads, and the turn before that row takes them back. A pack sends a commit after
+//! what it names as often as before, so the job begins once the pack is whole. It reads no row: the numbers of the
+//! parents the repository holds are read for it first, a parent a unit ([`Step::Above`]).
 //!
 //! **Pacing.** Within one turn, units of a step run in place in adaptive batches sized from the measured clock rate so
 //! the shard clock is sampled O(log N) times per turn rather than once per object, while `quantum.ns == 0` still runs
@@ -35,19 +42,26 @@
 //! back by [`Staging::abandon`].
 
 use core::task::{Context, Poll};
+use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 
 use slates_vcs::IndexRefused;
 use slates_vcs::index::{
   HelperAnswer, HelperJob, Helpers, PrebuiltTable, SortedRunBuilder, TableRows, Taken,
 };
+use slates_vcs::table::{TABLE_FRAME_BYTES, body_len, row_len};
 use slates_vcs::{ContentId, ContentRefused, ContentStore, Index, NewRow};
 
 use super::super::hook_view::Quantum;
 use super::super::learn::Clock;
 use super::super::naming::kind_of;
-use super::super::push::{PackEntry, Push, RadixOrder, Staged, StoredAt, sorted_places};
+use super::super::push::{
+  Commits, PackEntry, Push, RADIX_BUCKETS, RadixOrder, Staged, StoredAt, sorted_places,
+};
 use super::super::rows;
-use super::{GenerationMap, ObjectIdBuildHasher, PositionMap, Repository, StoreRefused};
+use super::{
+  GenerationMap, ObjectIdBuildHasher, PositionMap, Repository, StoreRefused, number_all,
+  number_from,
+};
 use crate::object_name::{Kind, ObjectId};
 
 /// Derived: binary halving so each adaptive clock batch targets half the remaining quantum,
@@ -115,6 +129,16 @@ impl KindSlots {
       Kind::Tree => &mut self.tree,
       Kind::Blob => &mut self.blob,
       Kind::Tag => &mut self.tag,
+    }
+  }
+
+  /// `kind`'s slot.
+  fn slot(&self, kind: Kind) -> u64 {
+    match kind {
+      Kind::Commit => self.commit,
+      Kind::Tree => self.tree,
+      Kind::Blob => self.blob,
+      Kind::Tag => self.tag,
     }
   }
 
@@ -324,7 +348,30 @@ pub struct Staging {
   helpers: Option<Box<dyn Helpers>>,
   /// Whether its last turn ended with nothing to do until a helper ends a job.
   waiting: bool,
+  /// Where its push's commits' generation numbers are made.
+  numbers: Numbers,
+  /// The commits numbered on a thread beside the shard ([`Staging::numbered_apart`]).
+  numbered_apart: u64,
 }
+
+/// Where the generation numbers of a push's commits are made.
+#[derive(Debug, Default)]
+enum Numbers {
+  /// In the turns ([`Step::Generations`]), or made already.
+  #[default]
+  Turns,
+  /// On any thread the owner gives the job to ([`Staging::take_numbering`]), the numbers of the parents the push does
+  /// not bring read here for it; in the turns, where it is not taken before they come to number them.
+  Ready(GenerationMap),
+  /// On that thread, which sends the commits back here.
+  Out(Receiver<Numbered>),
+}
+
+/// A push's commits as the thread that numbered them sends them back, or with its refusal at a parent nobody holds.
+type Numbered = (Commits, Result<(), StoreRefused>);
+
+/// Shape: a push's numbering answers once.
+const NUMBERED_ANSWERS: usize = 1;
 
 /// Outcome of inspecting one slot in [`Step::PositionRows`].
 enum SlotStep {
@@ -582,24 +629,221 @@ impl PositionsApart {
   }
 }
 
-/// The object rows whose tables the helpers build: each encoded by the turns, in the ids' order, and gathered up to
-/// where its table ends.
+/// A new object's row as the turns resolve it: what its entry is a delta against by the position that was given, so the
+/// thread that encodes it reads neither the push nor the store. What a commit or a tag names lies beside it, as words
+/// ([`Repository::names_into`]).
+#[derive(Clone, Copy, Debug)]
+struct ResolvedRow {
+  /// The object, at its position.
+  object: FreshItem,
+  /// Its length.
+  len: u64,
+  /// Its entry in the push's pack; none for one held whole.
+  pack: Option<rows::PackedRow>,
+}
+
+impl ResolvedRow {
+  /// Encodes its payload into `payload`, the object naming `words`, and answers its key.
+  fn encode_into(&self, words: &[u64], payload: &mut Vec<u8>) -> rows::RowKey {
+    let FreshItem { id, kind, position } = self.object;
+    let (commit, tag_target) = match (kind, words) {
+      (Kind::Commit, [tree, date, generation, parents @ ..]) => {
+        (Some((*tree, *date, *generation, parents)), None)
+      }
+      (Kind::Tag, [target]) => (None, Some(*target)),
+      _ => (None, None),
+    };
+    rows::encode_parts_into(
+      (kind, self.len, position),
+      self.pack,
+      commit,
+      tag_target,
+      payload,
+    );
+    rows::object_key(&id)
+  }
+}
+
+/// Where a row of [`ResolvedRows`] ends among the words and the contents its table's rows name.
+#[derive(Clone, Copy, Debug)]
+struct ResolvedEnd {
+  /// The end of its words.
+  words: usize,
+  /// Its content's place.
+  content: usize,
+}
+
+/// The object rows of one table, resolved by the turns in the ids' order, for any thread to encode and build the table
+/// of. One of an object in a pack takes no more here than in its table, which a table out is charged for ([`TablesOut`]).
 #[derive(Debug, Default)]
+struct ResolvedRows {
+  /// The rows, and where each ends in what follows.
+  rows: Vec<(ResolvedRow, ResolvedEnd)>,
+  /// What their commits and tags name, one row's words after another's.
+  words: Vec<u64>,
+  /// The contents they lie in, one they share with the row before them once.
+  contents: Vec<ContentId>,
+  /// The bytes they take in their table.
+  bytes: usize,
+}
+
+impl ResolvedRows {
+  /// None yet, with room for as many as `last` held: the next table's are about as many.
+  fn as_long_as(last: &ResolvedRows) -> ResolvedRows {
+    let mut next = ResolvedRows::default();
+    let _ = next.rows.try_reserve(last.rows.len());
+    let _ = next.words.try_reserve(last.words.len());
+    next
+  }
+
+  /// Takes `row`, naming `words` and lying in `content`, `row_bytes` long in a table.
+  fn push(&mut self, row: ResolvedRow, (words, content): (&[u64], ContentId), row_bytes: usize) {
+    if self.contents.last() != Some(&content) {
+      self.contents.push(content);
+    }
+    self.words.extend_from_slice(words);
+    let end = ResolvedEnd {
+      words: self.words.len(),
+      content: self.contents.len().saturating_sub(1),
+    };
+    self.rows.push((row, end));
+    self.bytes = self.bytes.saturating_add(row_bytes);
+  }
+
+  /// The row at `at` with the words it names and the content it lies in; none past the last.
+  fn row(&self, at: usize) -> Option<(&ResolvedRow, &[u64], &[ContentId])> {
+    let (row, end) = self.rows.get(at)?;
+    let from = at
+      .checked_sub(1)
+      .and_then(|before| self.rows.get(before))
+      .map_or(0, |(_, before)| before.words);
+    let words = self.words.get(from..end.words)?;
+    let content = self
+      .contents
+      .get(end.content..end.content.saturating_add(1))?;
+    Some((row, words, content))
+  }
+
+  /// Encodes the rows into `encoded`, emptied first, and builds the table they fill in a store of `window` bytes: the
+  /// answer brings `encoded` back, its rows those encoded here. Refused where they do not fit one table, the turns having
+  /// cut them past where the run's builder would.
+  fn build(&self, window: usize, mut encoded: TableRows) -> HelperAnswer {
+    encoded.clear();
+    let mut payload = Vec::new();
+    for at in 0..self.rows.len() {
+      let Some((row, words, contents)) = self.row(at) else {
+        return HelperAnswer::Tables(Err(IndexRefused::LayerMissing), encoded);
+      };
+      let key = row.encode_into(words, &mut payload);
+      let gathered = encoded.gather(
+        window,
+        NewRow {
+          key: &key,
+          contents,
+          payload: &payload,
+        },
+      );
+      if gathered != Ok(true) {
+        let refused = gathered.err().unwrap_or(IndexRefused::LayerMissing);
+        return HelperAnswer::Tables(Err(refused), encoded);
+      }
+    }
+    HelperAnswer::Tables(encoded.build(window), encoded)
+  }
+}
+
+/// The bytes an object row takes in a table, by its type and whether it lies in a pack: what cuts a table's rows before
+/// any of them is encoded. Read off the encoder itself ([`RowLengths::measured`]), so a row's format is written once.
+#[derive(Clone, Copy, Debug)]
+struct RowLengths {
+  /// Of an object held whole, a commit's without parents.
+  whole: KindSlots,
+  /// Of one in a pack, a commit's without parents.
+  packed: KindSlots,
+  /// What each parent adds.
+  parent: u64,
+}
+
+impl RowLengths {
+  /// What the encoder's rows of each shape take, the objects' ids as long as `id`; none past the integers.
+  fn measured(id: &ObjectId) -> Option<RowLengths> {
+    let key_len = rows::object_key(id).as_ref().len();
+    let mut payload = Vec::new();
+    let mut taken = |kind: Kind, pack: Option<rows::PackedRow>, parents: &[u64]| {
+      let commit = (kind == Kind::Commit).then_some((0, 0, 0, parents));
+      rows::encode_parts_into((kind, 0, 0), pack, commit, None, &mut payload);
+      let one_content = body_len(1, payload.len())?;
+      row_len(key_len, one_content).map(crate::to_u64)
+    };
+    let entry = rows::PackedRow {
+      offset: 0,
+      len: 0,
+      crc: 0,
+      base: None,
+    };
+    let (mut whole, mut packed) = (KindSlots::default(), KindSlots::default());
+    for (kind, _) in KindSlots::default().ordered() {
+      *whole.slot_mut(kind) = taken(kind, None, &[])?;
+      *packed.slot_mut(kind) = taken(kind, Some(entry), &[])?;
+    }
+    let parent = taken(Kind::Commit, None, &[0])?.checked_sub(whole.commit)?;
+    Some(RowLengths {
+      whole,
+      packed,
+      parent,
+    })
+  }
+
+  /// What `row`, naming `words`, takes; none past the integers.
+  fn of(&self, row: &ResolvedRow, words: &[u64]) -> Option<usize> {
+    let shape = if row.pack.is_some() {
+      &self.packed
+    } else {
+      &self.whole
+    };
+    let parents = match (row.object.kind, words) {
+      (Kind::Commit, [_, _, _, parents @ ..]) => crate::to_u64(parents.len()),
+      _ => 0,
+    };
+    let taken = shape
+      .slot(row.object.kind)
+      .checked_add(self.parent.checked_mul(parents)?)?;
+    usize::try_from(taken).ok()
+  }
+}
+
+/// The object rows whose tables the helpers build: each resolved by the turns, in the ids' order, and gathered up to
+/// where its table ends, then encoded where the table is built.
+#[derive(Debug)]
 struct ObjectsApart {
   /// The rows gathered for the next table.
-  rows: TableRows,
+  next: ResolvedRows,
+  /// What a row of each shape takes.
+  lengths: RowLengths,
   /// Whether they fill it: the next object's row begins the table after it.
   full: bool,
   /// Of the last rows, which fill no table, how many the run's own builder has.
   rest: usize,
-  /// The emptied rows of a table adopted, for their buffers to gather the next.
+  /// The encoded rows of a table adopted, for their buffers to encode the next in.
   spare: TableRows,
   /// The tables out to be built.
   tables: TablesOut,
 }
 
 impl ObjectsApart {
-  /// What comes next, the helpers `width` wide, with objects still to encode where `more`.
+  /// None gathered yet of the rows of `fresh`; none where it names no object.
+  fn of(fresh: &[FreshItem]) -> Option<ObjectsApart> {
+    Some(ObjectsApart {
+      next: ResolvedRows::default(),
+      lengths: RowLengths::measured(&fresh.first()?.id)?,
+      full: false,
+      rest: 0,
+      spare: TableRows::default(),
+      tables: TablesOut::default(),
+    })
+  }
+
+  /// What comes next, the helpers `width` wide, with objects still to resolve where `more`.
   fn next(&mut self, store: &mut ContentStore, (more, width): (bool, usize)) -> ApartStep {
     if self.full {
       return if self.tables.has_room(width) {
@@ -609,7 +853,7 @@ impl ObjectsApart {
       };
     }
     if more {
-      return if !self.rows.is_empty() || self.tables.admit(store) {
+      return if !self.next.rows.is_empty() || self.tables.admit(store) {
         ApartStep::Gather
       } else {
         ApartStep::Wait
@@ -622,46 +866,62 @@ impl ObjectsApart {
     }
   }
 
-  /// Gathers `row`, or ends the table before it: what ends the batch, `ran` units in, where the table is full.
+  /// Gathers `row`, naming `words` and lying in `content`, or ends the table before it, where the run's builder would
+  /// begin the next: what ends the batch, `ran` units in, where the table is full.
   fn gather(
     &mut self,
     window: usize,
-    row: NewRow<'_>,
+    (row, words, content): (ResolvedRow, &[u64], ContentId),
     ran: usize,
   ) -> Result<Option<BatchOutcome>, StoreRefused> {
-    self.full = !self.rows.gather(window, row)?;
+    let row_bytes = self
+      .lengths
+      .of(&row, words)
+      .ok_or(IndexRefused::RowPastWindow)?;
+    let filled = TABLE_FRAME_BYTES
+      .saturating_add(self.next.bytes)
+      .saturating_add(row_bytes);
+    self.full = !self.next.rows.is_empty() && filled > window;
+    if !self.full {
+      self.next.push(row, (words, content), row_bytes);
+    }
     Ok(self.full.then(|| BatchOutcome::Worked(ran.max(1))))
   }
 
-  /// Hands the rows gathered to `helpers`, to build the table they fill of a store of `window` bytes.
+  /// Hands the rows gathered to `helpers`, to encode and build the table they fill of a store of `window` bytes.
   fn hand(&mut self, window: usize, helpers: &mut (dyn Helpers + 'static)) {
-    let mut rows = core::mem::replace(&mut self.rows, core::mem::take(&mut self.spare));
+    let after = ResolvedRows::as_long_as(&self.next);
+    let rows = core::mem::replace(&mut self.next, after);
+    let encoded = core::mem::take(&mut self.spare);
     self.full = false;
-    self.tables.hand(
-      helpers,
-      Box::new(move || {
-        let built = rows.build(window);
-        rows.clear();
-        HelperAnswer::Tables(built, rows)
-      }),
-    );
+    self
+      .tables
+      .hand(helpers, Box::new(move || rows.build(window, encoded)));
   }
 
-  /// Gives up to `stride` of the last rows to the run's own `builder`, every table before them adopted: how many, none
-  /// once it has them all.
+  /// Encodes up to `stride` of the last rows into `payload` and gives them to the run's own `builder`, every table before
+  /// them adopted: how many, none once it has them all.
   fn give_rest(
     &mut self,
     store: &mut ContentStore,
-    builder: &mut SortedRunBuilder,
+    (builder, payload): (&mut SortedRunBuilder, &mut Vec<u8>),
     stride: usize,
   ) -> Result<usize, StoreRefused> {
     // The builder charges each row it takes, in place of what the gathered ones were charged for.
     self.tables.give_back(store, true)?;
     let mut ran = 0_usize;
     while ran < stride
-      && let Some(row) = self.rows.row(self.rest)
+      && let Some((row, words, contents)) = self.next.row(self.rest)
     {
-      builder.push(store, row)?;
+      let key = row.encode_into(words, payload);
+      builder.push(
+        store,
+        NewRow {
+          key: &key,
+          contents,
+          payload,
+        },
+      )?;
       self.rest = self.rest.saturating_add(1);
       ran = ran.saturating_add(1);
     }
@@ -669,32 +929,42 @@ impl ObjectsApart {
   }
 }
 
-/// Where the turns put the object rows they encode.
+/// Where the turns put the object rows they resolve.
 enum RowSink<'a> {
-  /// The run's builder, which flushes a table as the next row would pass it.
+  /// The run's builder, each row encoded first, which flushes a table as the next row would pass it.
   Run(&'a mut SortedRunBuilder),
-  /// The rows of the next table, for a helper to build it.
+  /// The rows of the next table, for a helper to encode them and build it.
   Apart(&'a mut ObjectsApart),
 }
 
 impl RowSink<'_> {
-  /// Takes `row`, `ran` units into a batch that may flush a table where `allow_flush`; or leaves it, and answers what
-  /// ends the batch before it.
+  /// Takes `row`, which names `buffers`' words and lies in `content`, `ran` units into a batch that may flush a table
+  /// where `allow_flush`; or leaves it, and answers what ends the batch before it.
   fn take(
     &mut self,
     store: &mut ContentStore,
-    row: NewRow<'_>,
+    (row, content): (ResolvedRow, ContentId),
+    RowBuffers { payload, words }: &mut RowBuffers,
     (ran, allow_flush): (usize, bool),
   ) -> Result<Option<BatchOutcome>, StoreRefused> {
     let builder = match self {
       RowSink::Run(builder) => builder,
-      RowSink::Apart(apart) => return apart.gather(store.window(), row, ran),
+      RowSink::Apart(apart) => return apart.gather(store.window(), (row, words, content), ran),
     };
-    let lengths = (row.key.len(), row.contents.len(), row.payload.len());
+    let key = row.encode_into(words, payload);
+    let contents = [content];
+    let lengths = (key.len(), contents.len(), payload.len());
     if let PreFlush::Stop(outcome) = check_pre_flush(store, builder, lengths, (ran, allow_flush))? {
       return Ok(Some(outcome));
     }
-    builder.push(store, row)?;
+    builder.push(
+      store,
+      NewRow {
+        key: &key,
+        contents: &contents,
+        payload,
+      },
+    )?;
     Ok(None)
   }
 
@@ -707,17 +977,26 @@ impl RowSink<'_> {
   }
 }
 
-/// The buffers the turns encode an object row in, reused from row to row: its payload, and a commit's parents'
-/// positions.
+/// The buffers the turns resolve and encode an object row in, reused from row to row: its payload, and the words it
+/// names ([`Repository::names_into`]).
 #[derive(Debug, Default)]
 struct RowBuffers {
   payload: Vec<u8>,
-  parents: Vec<u64>,
+  words: Vec<u64>,
 }
 
 /// A staging's step.
 #[derive(Debug)]
 enum Step {
+  /// The generation number of each parent the push does not bring read from the repository's rows, a parent a unit, for
+  /// the thread that numbers its commits ([`Numbers::Ready`]), which reads no row. Begun only where one may
+  /// ([`Repository::number_apart`]), the repository holding objects.
+  Above {
+    /// The next of the parents the commits name.
+    next: usize,
+    /// The numbers read.
+    read: GenerationMap,
+  },
   /// The push's pack's objects put in the order of their ids (module docs): scattered into buckets an object a unit,
   /// then sorted a bucket a unit, or by the helpers. Begun only for a pack of more objects than buckets; a shorter one
   /// is sorted at the first read of it in order.
@@ -795,7 +1074,7 @@ enum Step {
     builder: SortedRunBuilder,
     /// The rows whose tables the helpers build; none where the turns do. Boxed, since no other step is as large.
     apart: Option<Box<ObjectsApart>>,
-    /// What each row is encoded in.
+    /// What each row is resolved and encoded in.
     buffers: RowBuffers,
   },
   /// Pass 2: each new object's `b'p'` row streamed in ascending position order (by `kinds`) into
@@ -868,6 +1147,47 @@ impl Staging {
     }
   }
 
+  /// Whether it has its push's commits' numbering to give ([`Staging::take_numbering`]).
+  pub fn has_numbering(&self) -> bool {
+    matches!(self.numbers, Numbers::Ready(_))
+  }
+
+  /// The numbering of `push`'s commits, a job for any thread ([`Repository::number_apart`]): it takes the commits with
+  /// it, and the turn before the push's first object row takes them back, numbered, or is refused as the turns that
+  /// numbered them would be, or where the job was let go unrun. None where there is none to give.
+  pub fn take_numbering(&mut self, push: &mut Push) -> Option<Box<dyn FnOnce() + Send>> {
+    if !self.has_numbering() {
+      return None;
+    }
+    let (back, numbered) = sync_channel(NUMBERED_ANSWERS);
+    let Numbers::Ready(mut numbers) = core::mem::replace(&mut self.numbers, Numbers::Out(numbered))
+    else {
+      return None;
+    };
+    let mut commits = push.take_commits();
+    Some(Box::new(move || {
+      let missing = |id: &ObjectId| Err(StoreRefused::Missing { id: *id });
+      let made = number_all(&commits, &mut numbers, &missing);
+      commits.number(|id| numbers.get(id).copied().unwrap_or(0));
+      // Not sent only where the staging is gone, and with it whoever wanted the numbers.
+      let _ = back.try_send((commits, made));
+    }))
+  }
+
+  /// Whether its last turn ended waiting for its commits' numbering, rather than for a job of its helpers.
+  pub fn awaits_numbering(&self) -> bool {
+    self.waiting
+      && matches!(
+        (&self.step, &self.numbers),
+        (Step::Rows { .. }, Numbers::Out(_))
+      )
+  }
+
+  /// The commits of its push numbered on a thread beside the shard, once they are back.
+  pub fn numbered_apart(&self) -> u64 {
+    self.numbered_apart
+  }
+
   /// Gives back what a staging ended before its end holds: its fork.
   pub fn abandon(mut self, store: &mut ContentStore) -> Result<(), StoreRefused> {
     abandon_step(&mut self.step, store)
@@ -900,7 +1220,8 @@ impl Staging {
       | Step::Rows { fresh, .. }
       | Step::PositionRows { fresh, .. } => crate::to_u64(fresh.capacity())
         .saturating_mul(crate::to_u64(core::mem::size_of::<FreshItem>())),
-      Step::Ordering { .. }
+      Step::Above { .. }
+      | Step::Ordering { .. }
       | Step::Packing
       | Step::Forking
       | Step::Sealing { .. }
@@ -938,7 +1259,8 @@ fn abandon_step(step: &mut Step, store: &mut ContentStore) -> Result<(), StoreRe
       ..
     } => abandon_run(store, (fork, builder), apart.map(|apart| apart.tables)),
     Step::Sealing { fork, builder, .. } => abandon_run(store, (fork, builder), None),
-    Step::Ordering { .. }
+    Step::Above { .. }
+    | Step::Ordering { .. }
     | Step::Generations { .. }
     | Step::Packing
     | Step::Forking
@@ -971,21 +1293,40 @@ impl Repository {
     if let Some(old) = push.take_staged() {
       old.fork.release(store)?;
     }
-    let step = match push.placed_to_order() {
-      Some(order) => Step::Ordering {
-        order,
-        places: Vec::new(),
-        out: 0,
-      },
-      None => numbering(push),
-    };
+    let mut numbers = Numbers::Turns;
     Ok(Staging {
-      step,
+      step: ordering(push, &mut numbers),
       stride: 1,
       flush_ns: 0,
       helpers: None,
       waiting: false,
+      numbers,
+      numbered_apart: 0,
     })
+  }
+
+  /// `staging`, a seal just begun, with `push`'s commits to be numbered on a thread beside its turns (module docs), for
+  /// an owner that gives one the job ([`Staging::take_numbering`]). Left to the turns where the staging has no helpers,
+  /// and for no more commits than the sort has buckets: what the turns order whole (`Push::placed_to_order`) they
+  /// number whole.
+  pub fn number_apart(&self, push: &Push, staging: Staging) -> Staging {
+    if staging.helpers.is_none() || push.commits().by_id().len() <= RADIX_BUCKETS {
+      return staging;
+    }
+    if self.next_position == 0 {
+      // A repository of no object has no row to read: a parent the push does not bring is nowhere.
+      return Staging {
+        numbers: Numbers::Ready(GenerationMap::default()),
+        ..staging
+      };
+    }
+    Staging {
+      step: Step::Above {
+        next: 0,
+        read: GenerationMap::default(),
+      },
+      ..staging
+    }
   }
 
   /// A stage of `push`, sealed, begun (module docs): its new objects staged. A push staged before gives its stage back
@@ -1008,6 +1349,8 @@ impl Repository {
       flush_ns: 0,
       helpers: None,
       waiting: false,
+      numbers: Numbers::Turns,
+      numbered_apart: 0,
     })
   }
 
@@ -1028,12 +1371,7 @@ impl Repository {
       staging.flush_ns,
     );
     loop {
-      let outcome = match self.step_batch(
-        store,
-        push,
-        (&mut staging.step, staging.helpers.as_deref_mut()),
-        (pace.stride, pace.allow_flush()),
-      ) {
+      let outcome = match self.step_batch(store, push, staging, (pace.stride, pace.allow_flush())) {
         Ok(outcome) => outcome,
         Err(refused) => {
           abandon_step(&mut staging.step, store)?;
@@ -1073,16 +1411,32 @@ impl Repository {
     Ok(())
   }
 
-  /// Runs up to `stride` units of `step` in place, or executes one transition unit at phase end.
+  /// Runs up to `stride` units of `staging`'s step in place, or executes one transition unit at phase end.
   fn step_batch(
     &mut self,
     store: &mut ContentStore,
     push: &mut Push,
-    (step, helpers): (&mut Step, Beside<'_>),
+    staging: &mut Staging,
     (stride, allow_flush): (usize, bool),
   ) -> Result<BatchOutcome, StoreRefused> {
+    if matches!(
+      (&staging.step, &staging.numbers),
+      (Step::Rows { .. }, Numbers::Out(_))
+    ) {
+      return take_numbered(push, staging);
+    }
+    let Staging {
+      step,
+      helpers,
+      numbers,
+      ..
+    } = staging;
+    let helpers = helpers.as_deref_mut();
     match step {
-      Step::Ordering { .. } => ordering_batch(store.window(), push, (step, helpers), stride),
+      Step::Above { .. } => self.above_batch(store, push, (step, numbers), stride),
+      Step::Ordering { .. } => {
+        ordering_batch(store.window(), push, (step, helpers, numbers), stride)
+      }
       Step::Generations { .. } => self.generations_batch(store, push, step, stride),
       Step::Packing => packing_step(store, push, step),
       Step::Forking => self.forking_step(store, push, step),
@@ -1099,6 +1453,37 @@ impl Repository {
       Step::Sealing { .. } => sealing_step(store, push, step),
       Step::Ended => Ok(BatchOutcome::Ended),
     }
+  }
+
+  /// Reads the generation numbers of up to `stride` of the parents `push`'s commits name that it does not bring, or,
+  /// every one read, leaves its numbering ready to be taken and goes on to what a seal begins with otherwise.
+  fn above_batch(
+    &self,
+    store: &ContentStore,
+    push: &Push,
+    (step, numbers): (&mut Step, &mut Numbers),
+    stride: usize,
+  ) -> Result<BatchOutcome, StoreRefused> {
+    let Step::Above { next, read } = step else {
+      return Ok(BatchOutcome::Ended);
+    };
+    let commits = push.commits();
+    let mut ran = 0usize;
+    while ran < stride
+      && let Some(parent) = commits.named().get(*next)
+    {
+      if !read.contains_key(parent) && !commits.by_id().contains_key(parent) {
+        read.insert(*parent, self.indexed_generation(store, parent)?);
+      }
+      *next = next.saturating_add(1);
+      ran = ran.saturating_add(1);
+    }
+    if ran > 0 {
+      return Ok(BatchOutcome::Worked(ran));
+    }
+    *numbers = Numbers::Ready(core::mem::take(read));
+    *step = ordering(push, numbers);
+    Ok(BatchOutcome::Transitioned)
   }
 
   /// Executes up to `stride` commit generation units in place, or seals `push` when complete.
@@ -1118,12 +1503,13 @@ impl Repository {
     else {
       return Ok(BatchOutcome::Ended);
     };
+    let above = |id: &ObjectId| self.indexed_generation(store, id);
     let mut ran = 0usize;
     while ran < stride {
       let Some(id) = ids.get(*next).copied() else {
         break;
       };
-      self.generations_from(store, push, id, done, stack)?;
+      number_from(push.commits(), id, (&mut *done, &mut *stack), &above)?;
       *next = next.saturating_add(1);
       ran = ran.saturating_add(1);
     }
@@ -1339,14 +1725,14 @@ impl Repository {
     step: &mut Step,
     budget: (usize, bool),
   ) -> Result<BatchOutcome, StoreRefused> {
-    match self.encode_rows(store, push, step, budget)? {
+    match self.resolve_rows(store, push, step, budget)? {
       Some(outcome) => Ok(outcome),
       None => transition_after_object_rows(step),
     }
   }
 
   /// [`Self::rows_batch`] where the helpers build the tables: the oldest one built adopted into the run, the rows of the
-  /// next encoded and gathered, or those that fill it handed over; then the last rows, which fill none, given to the
+  /// next resolved and gathered, or those that fill it handed over; then the last rows, which fill none, given to the
   /// run's builder. The run's first table brings its filter with it, pre-warmed before the first row is gathered.
   fn rows_apart_batch(
     &self,
@@ -1360,6 +1746,7 @@ impl Repository {
       at,
       builder,
       apart: Some(apart),
+      buffers,
       ..
     } = step
     else {
@@ -1381,20 +1768,20 @@ impl Repository {
         apart.hand(store.window(), helpers);
         Ok(BatchOutcome::OffStride)
       }
-      ApartStep::Rest => match apart.give_rest(store, builder, stride)? {
+      ApartStep::Rest => match apart.give_rest(store, (builder, &mut buffers.payload), stride)? {
         0 => transition_after_object_rows(step),
         ran => Ok(BatchOutcome::Worked(ran)),
       },
       ApartStep::Gather => {
-        let gathered = self.encode_rows(store, push, step, (stride, true))?;
+        let gathered = self.resolve_rows(store, push, step, (stride, true))?;
         Ok(gathered.unwrap_or(BatchOutcome::Transitioned))
       }
     }
   }
 
-  /// Encodes the rows of up to `budget.0` objects from the next on into the step's [`RowSink`]: what ended the batch,
-  /// none once every object's row is encoded.
-  fn encode_rows(
+  /// Resolves the rows of up to `budget.0` objects from the next on into the step's [`RowSink`]: what ended the batch,
+  /// none once every object's row is there.
+  fn resolve_rows(
     &self,
     store: &mut ContentStore,
     push: &mut Push,
@@ -1548,17 +1935,17 @@ impl Repository {
     Ok(batch_progress(ran, sink.flushed_tables() > flushed_before))
   }
 
-  /// Encodes `object`'s `b'o'` row's payload into `buffers` and returns its stack key.
-  fn encode_object_row(
+  /// Resolves `object`'s `b'o'` row: its entry's base by position, and into `words` what it names
+  /// ([`Repository::names_into`]).
+  fn resolve_object_row(
     &self,
     store: &ContentStore,
     push: &Push,
     positions: &PositionMap,
-    (object, len, offset): (FreshItem, u64, Option<InPackFresh>),
-    RowBuffers { payload, parents }: &mut RowBuffers,
-  ) -> Result<rows::RowKey, StoreRefused> {
-    let FreshItem { id, kind, position } = object;
-    let pack = match offset {
+    (object, len, entry): (FreshItem, u64, Option<InPackFresh>),
+    words: &mut Vec<u64>,
+  ) -> Result<ResolvedRow, StoreRefused> {
+    let pack = match entry {
       Some((offset, raw, crc, base)) => Some(rows::PackedRow {
         offset,
         len: raw,
@@ -1569,52 +1956,80 @@ impl Repository {
       }),
       None => None,
     };
-    let tag_target = if kind == Kind::Tag {
-      push
-        .tag_target(&id)
-        .and_then(|target| self.position_of(store, positions, &target).ok())
-    } else {
-      None
-    };
-    let commit = self
-      .commit_parts_into(store, push, positions, (&id, kind), parents)?
-      .map(|(tree, date, generation)| (tree, date, generation, parents.as_slice()));
-    rows::encode_parts_into((kind, len, position), pack, commit, tag_target, payload);
-    Ok(rows::object_key(&id))
+    self.names_into(store, push, positions, (&object.id, object.kind), words)?;
+    Ok(ResolvedRow { object, len, pack })
   }
 
-  /// Encodes `object`'s `b'o'` row and puts it in `sink`. Returns `Some(outcome)` when what it meets
+  /// Resolves `object`'s `b'o'` row and puts it in `sink`. Returns `Some(outcome)` when what it meets
   /// there (pre-flush pacing, table-0 filter pre-warming, a full table) stops the batch before it.
   fn try_push_object_row(
     &self,
     store: &mut ContentStore,
     push: &Push,
     positions: &PositionMap,
-    (object, content, len, offset): (FreshItem, ContentId, u64, Option<InPackFresh>),
+    (object, content, len, entry): (FreshItem, ContentId, u64, Option<InPackFresh>),
     (sink, buffers): (&mut RowSink<'_>, &mut RowBuffers),
     pacing: (usize, bool),
   ) -> Result<Option<BatchOutcome>, StoreRefused> {
-    let key = self.encode_object_row(store, push, positions, (object, len, offset), buffers)?;
-    let contents = [content];
-    let row = NewRow {
-      key: &key,
-      contents: &contents,
-      payload: &buffers.payload,
-    };
-    sink.take(store, row, pacing)
+    let row = self.resolve_object_row(
+      store,
+      push,
+      positions,
+      (object, len, entry),
+      &mut buffers.words,
+    )?;
+    sink.take(store, (row, content), buffers, pacing)
   }
 }
 
-/// The step that numbers `push`'s commits, none numbered yet.
-fn numbering(push: &Push) -> Step {
-  let mut done = GenerationMap::with_hasher(ObjectIdBuildHasher::new());
-  let _ = done.try_reserve(push.commits().len());
+/// The step a seal of `push` begins with: its pack's objects put in order, where that is done apart, else the step after.
+fn ordering(push: &Push, numbers: &mut Numbers) -> Step {
+  match push.placed_to_order() {
+    Some(order) => Step::Ordering {
+      order,
+      places: Vec::new(),
+      out: 0,
+    },
+    None => after_ordering(push, numbers),
+  }
+}
+
+/// The step after [`Step::Ordering`]: `push`'s commits numbered in the turns, or, a thread beside them having them
+/// (`numbers`), the one after that.
+fn after_ordering(push: &Push, numbers: &mut Numbers) -> Step {
+  if matches!(numbers, Numbers::Out(_)) {
+    return Step::Packing;
+  }
+  let mut done = match core::mem::take(numbers) {
+    Numbers::Ready(read) => read,
+    _ => GenerationMap::default(),
+  };
+  let commits = push.commits().by_id();
+  let _ = done.try_reserve(commits.len());
   Step::Generations {
-    ids: push.commits().keys().copied().collect(),
+    ids: commits.keys().copied().collect(),
     next: 0,
     done,
     stack: Vec::new(),
   }
+}
+
+/// Takes `push`'s commits back from the thread that numbered them, and seals it: what ends the batch, where they are not
+/// back yet. Refused as that thread was, or where it let them go.
+fn take_numbered(push: &mut Push, staging: &mut Staging) -> Result<BatchOutcome, StoreRefused> {
+  let Numbers::Out(numbered) = &staging.numbers else {
+    return Ok(BatchOutcome::Transitioned);
+  };
+  let (commits, made) = match numbered.try_recv() {
+    Ok(numbered) => numbered,
+    Err(TryRecvError::Empty) => return Ok(BatchOutcome::Waiting),
+    Err(TryRecvError::Disconnected) => return Err(IndexRefused::LayerMissing.into()),
+  };
+  staging.numbers = Numbers::Turns;
+  made?;
+  staging.numbered_apart = crate::to_u64(commits.by_id().len());
+  push.seal_with(commits);
+  Ok(BatchOutcome::Transitioned)
 }
 
 /// The next of the helpers' answers, where one has come: none while the oldest job runs, refused where its answer will
@@ -1634,11 +2049,11 @@ fn position_rows_a_table(window: usize, raw_len: usize) -> Option<usize> {
 }
 
 /// Executes up to `stride` units of [`Step::Ordering`]: objects scattered, then buckets sorted here, or handed to the
-/// helpers a table's worth of objects a job, as many jobs out as they are wide; then numbers the push's commits.
+/// helpers a table's worth of objects a job, as many jobs out as they are wide; then goes on to the step after.
 fn ordering_batch(
   window: usize,
   push: &mut Push,
-  (step, helpers): (&mut Step, Beside<'_>),
+  (step, helpers, numbers): (&mut Step, Beside<'_>, &mut Numbers),
   stride: usize,
 ) -> Result<BatchOutcome, StoreRefused> {
   let Step::Ordering { order, places, out } = step else {
@@ -1662,7 +2077,7 @@ fn ordering_batch(
     return Ok(outcome);
   }
   push.set_placed_order(core::mem::take(places));
-  *step = numbering(push);
+  *step = after_ordering(push, numbers);
   Ok(BatchOutcome::Transitioned)
 }
 
@@ -1993,6 +2408,7 @@ fn positions_batch(
     })
     .collect();
   let expected_rows = crate::to_u64(fresh.len()).saturating_mul(ROWS_PER_OBJECT);
+  let apart = ObjectsApart::of(&fresh).filter(|_| helped).map(Box::new);
   *step = Step::Rows {
     base,
     kinds,
@@ -2001,7 +2417,7 @@ fn positions_batch(
     positions,
     fork,
     builder: SortedRunBuilder::new(expected_rows),
-    apart: helped.then(Box::default),
+    apart,
     buffers: RowBuffers::default(),
   };
   Ok(BatchOutcome::Transitioned)
@@ -2237,7 +2653,20 @@ mod tests {
     let mut ids: Vec<ObjectId> = staged.positions.keys().copied().collect();
     ids.sort();
     let mut payload_buf = Vec::new();
-    let mut parents_buf = Vec::new();
+    let position_of = |id: &ObjectId| {
+      let given = staged.positions.get(id).copied();
+      given.or_else(|| repo.indexed_position(store, id)).unwrap()
+    };
+    let commits: std::collections::BTreeMap<ObjectId, (u64, u64, u64, Vec<u64>)> = push
+      .commits()
+      .by_id()
+      .iter()
+      .map(|(id, arrived)| {
+        let parents = push.commit_parents(arrived).iter().map(position_of);
+        let named = (position_of(&arrived.tree), arrived.date, arrived.generation);
+        (*id, (named.0, named.1, named.2, parents.collect()))
+      })
+      .collect();
     for id in ids {
       let position = staged.positions[&id];
       let held = push.object(&id).unwrap();
@@ -2247,16 +2676,9 @@ mod tests {
         .then(|| push.tag_target(&id))
         .flatten()
         .and_then(|target| repo.position_of(store, &staged.positions, &target).ok());
-      let commit = repo
-        .commit_parts_into(
-          store,
-          push,
-          &staged.positions,
-          (&id, kind),
-          &mut parents_buf,
-        )
-        .unwrap()
-        .map(|(tree, date, generation)| (tree, date, generation, parents_buf.as_slice()));
+      let commit = commits
+        .get(&id)
+        .map(|(tree, date, generation, parents)| (*tree, *date, *generation, parents.as_slice()));
       rows::encode_parts_into(
         (kind, held.len, position),
         pack,
@@ -3802,5 +4224,102 @@ mod tests {
     push.abandon(&mut store).unwrap();
     repo.release(&mut store).unwrap();
     assert_eq!((store.len(), store.used(), store.charged()), (0, 0, 0));
+  }
+
+  /// What a push's owner does with the numbering its staging gives ([`super::Staging::take_numbering`]).
+  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+  enum Numberer {
+    /// Runs it on another thread as soon as it is given.
+    AtOnce,
+    /// Takes it as soon as it is given, and runs it only once the staging has nothing else to wait for.
+    OnceAwaited,
+    /// Never takes it.
+    Never,
+    /// Takes it and lets it go unrun.
+    LetsGo,
+  }
+
+  /// Stages `push` in unit turns with four helpers, its numbering left to `numberer`: the commits numbered apart, or
+  /// the staging's refusal.
+  fn staged_numbered_by(
+    (store, repo, push): (&mut ContentStore, &mut Repository, &mut Push),
+    numberer: Numberer,
+  ) -> Result<u64, StoreRefused> {
+    let helpers = Box::new(LateHelpers::new(4, 0));
+    let staging = repo.sealing(store, push)?.helped_by(Some(helpers));
+    let mut staging = repo.number_apart(push, staging);
+    let mut taken = None;
+    let mut clock = StepClock(0);
+    let mut ended = false;
+    while !ended {
+      if numberer != Numberer::Never && staging.has_numbering() {
+        taken = staging.take_numbering(push);
+      }
+      if numberer == Numberer::LetsGo {
+        taken = None;
+      }
+      if (numberer == Numberer::AtOnce || staging.awaits_numbering())
+        && let Some(numbering) = taken.take()
+      {
+        std::thread::spawn(numbering).join().unwrap();
+      }
+      let quantum = Quantum {
+        clock: &mut clock,
+        ns: 0,
+      };
+      ended = repo.stage_turn(store, push, &mut staging, quantum)?;
+    }
+    Ok(staging.numbered_apart())
+  }
+
+  /// A line of `count` commits over one tree, with the tree and its file: a pack's worth, the newest commit first.
+  fn commit_line(count: usize) -> Vec<FixtureObject> {
+    let file = make_object(Kind::Blob, b"one file\n".to_vec());
+    let mut tree = b"100644 f.txt\0".to_vec();
+    tree.extend_from_slice(file.id.as_bytes());
+    let tree = make_object(Kind::Tree, tree);
+    let mut objects = vec![file, tree.clone()];
+    let mut parent = String::new();
+    for at in 0..count {
+      let who = "A <a@example.com> 1700000000 +0000";
+      let commit = format!(
+        "tree {}\n{parent}author {who}\ncommitter {who}\n\n{at}\n",
+        tree.id
+      );
+      let commit = make_object(Kind::Commit, commit.into_bytes());
+      parent = format!("parent {}\n", commit.id);
+      objects.push(commit);
+    }
+    objects.reverse();
+    objects
+  }
+
+  /// W13.2-E2a (A-1000; A-614's generation numbers made beside the shard). Do: stage a push of a line of more commits
+  /// than the sort has buckets, its owner running the numbering it is given on another thread at once, only once the
+  /// staging waits for it, and never; then letting it go unrun. Expect: the same rows, tables, positions, holds and
+  /// charges whoever numbered the commits, every commit numbered apart by the first two owners and none by the third,
+  /// whose turns number them; the last refused, typed, with nothing held after.
+  #[test]
+  fn commits_are_numbered_alike_by_any_thread_and_by_the_turns() {
+    let count = RADIX_BUCKETS + 1;
+    let objects = commit_line(count);
+    let staged_by = |numberer: Numberer| {
+      let (mut store, mut repo, mut push) = admitted(&objects, true);
+      let staged = staged_numbered_by((&mut store, &mut repo, &mut push), numberer);
+      let left = staged.map(|apart| (staged_run(&store, &mut push), apart));
+      assert_given_back(store, repo, push);
+      left
+    };
+    let (turns, none) = staged_by(Numberer::Never).unwrap();
+    assert_eq!(none, 0, "the turns numbered them");
+    for numberer in [Numberer::AtOnce, Numberer::OnceAwaited] {
+      let (run, apart) = staged_by(numberer).unwrap();
+      assert_eq!(run, turns, "{numberer:?}");
+      assert_eq!(apart, u64::try_from(count).unwrap(), "{numberer:?}");
+    }
+    assert_eq!(
+      staged_by(Numberer::LetsGo).map(drop),
+      Err(IndexRefused::LayerMissing.into())
+    );
   }
 }

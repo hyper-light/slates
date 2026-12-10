@@ -30,9 +30,10 @@ use crate::Admission;
 use crate::object_name::{Kind, ObjectFormat, ObjectId};
 use crate::objects::Ident;
 use crate::objects::commit::Commit;
+use crate::receive::works::Names;
 
 use super::hook_view::Quantum;
-use super::naming::NameRefused;
+use super::naming::{NameRefused, kind_of};
 use super::packed::{self, Base, Bases, InPack, PackSource, PackedRefused, Scratch};
 use super::repository::{ObjectIdBuildHasher, PositionMap};
 
@@ -826,6 +827,49 @@ pub(crate) struct Arrived {
   pub(crate) generation: u64,
 }
 
+/// A push's commits, what was read of each as it was admitted: apart from its other objects, so a thread beside the
+/// shard numbers them while the push is staged without them ([`Push::take_commits`]).
+#[derive(Debug, Default)]
+pub(crate) struct Commits {
+  /// Each commit, by its id.
+  by_id: BTreeMap<ObjectId, Arrived>,
+  /// Flat contiguous parent pool indexed by [`Arrived::parents_start`]..`+parents_len`, replacing
+  /// per-commit `Vec<ObjectId>` heap allocations (~86k allocations on `git/git`) with one
+  /// `LargeMapped`-eligible buffer unmapped immediately on `release_holds`.
+  parents: Vec<ObjectId>,
+}
+
+impl Commits {
+  /// The commits, by id.
+  pub(crate) fn by_id(&self) -> &BTreeMap<ObjectId, Arrived> {
+    &self.by_id
+  }
+
+  /// Every parent the commits name, one commit's after another's, as they arrived.
+  pub(crate) fn named(&self) -> &[ObjectId] {
+    &self.parents
+  }
+
+  /// The parents of `arrived`, one of these commits, in its header's order.
+  pub(crate) fn parents_of(&self, arrived: &Arrived) -> &[ObjectId] {
+    let Ok(start) = usize::try_from(arrived.parents_start) else {
+      return &[];
+    };
+    let Ok(len) = usize::try_from(arrived.parents_len) else {
+      return &[];
+    };
+    let end = start.saturating_add(len);
+    self.parents.get(start..end).unwrap_or_default()
+  }
+
+  /// Gives each commit the generation number `of` says it has.
+  pub(crate) fn number(&mut self, of: impl Fn(&ObjectId) -> u64) {
+    for (id, arrived) in &mut self.by_id {
+      arrived.generation = of(id);
+    }
+  }
+}
+
 /// A sealed push's rows, written before it lands in its own fork of its repository's index (A-722 part 3;
 /// [`crate::store::Repository::stage`]): each object new to the repository given a position after the repository's
 /// next when the fork was made, tentatively, and its rows written into the fork, sealed into tables. The commit that
@@ -981,11 +1025,7 @@ impl Shedding {
 pub struct Push {
   format: ObjectFormat,
   quarantine: Quarantine,
-  commits: BTreeMap<ObjectId, Arrived>,
-  /// Flat contiguous parent pool indexed by [`Arrived::parents_start`]..`+parents_len`, replacing
-  /// per-commit `Vec<ObjectId>` heap allocations (~86k allocations on `git/git`) with one
-  /// `LargeMapped`-eligible buffer unmapped immediately on `release_holds`.
-  commit_parents: Vec<ObjectId>,
+  commits: Commits,
   /// Each admitted annotated tag's target object id and declared target kind, by tag id: stored in
   /// the tag's `ObjectRow` at staging time so peeling never inflates pack data after let-go, and
   /// served to connectivity checks without re-inflating tags.
@@ -1052,6 +1092,8 @@ pub struct Push {
   reading: RefCell<Scratch>,
   /// What its landing gave up, to be freed after the landing's step ([`Shedding`]); empty until it lands.
   shedding: Shedding,
+  /// The positions its landing gave its objects ([`Push::gave`]); none until it lands.
+  given: core::ops::Range<u64>,
   /// Non-vacuity counter: entries served directly from precomputed `(raw_len, crc, base)` without
   /// re-reading pack headers or re-hashing raw pack bytes in [`Push::entry_of`].
   precomputed_entry_crcs: Cell<u64>,
@@ -1063,8 +1105,7 @@ impl Push {
     Push {
       format,
       quarantine: Quarantine::new(),
-      commits: BTreeMap::new(),
-      commit_parents: Vec::new(),
+      commits: Commits::default(),
       tags: BTreeMap::new(),
       parents_held: 0,
       sealed: false,
@@ -1087,6 +1128,7 @@ impl Push {
       largest: 0,
       reading: RefCell::new(Scratch::default()),
       shedding: Shedding::default(),
+      given: 0..0,
       precomputed_entry_crcs: Cell::new(0),
     }
   }
@@ -1239,8 +1281,8 @@ impl Push {
     })
   }
 
-  /// Stores a parsed commit in `self.commits`, appending its parent ids to the flat
-  /// `self.commit_parents` pool so commits allocate zero per-commit `Vec`s.
+  /// Stores a parsed commit in `self.commits`, appending its parent ids to their flat
+  /// pool so commits allocate zero per-commit `Vec`s.
   fn append_commit<R>(
     &mut self,
     id: ObjectId,
@@ -1248,16 +1290,16 @@ impl Push {
     parents: &[ObjectId],
     date: u64,
   ) -> Result<(), PushRefused<R>> {
-    let start = u32::try_from(self.commit_parents.len())
+    let start = u32::try_from(self.commits.parents.len())
       .map_err(|_| PushRefused::Content(ContentRefused::CountExhausted))?;
     let len = u32::try_from(parents.len())
       .map_err(|_| PushRefused::Content(ContentRefused::CountExhausted))?;
     let _ = start
       .checked_add(len)
       .ok_or(PushRefused::Content(ContentRefused::CountExhausted))?;
-    self.commit_parents.extend_from_slice(parents);
+    self.commits.parents.extend_from_slice(parents);
     let named = parents.len();
-    let replaced = self.commits.insert(
+    let replaced = self.commits.by_id.insert(
       id,
       Arrived {
         tree,
@@ -1274,16 +1316,9 @@ impl Push {
     Ok(())
   }
 
-  /// Borrows the parent commit ids of `arrived` from the flat `commit_parents` pool.
+  /// Borrows the parent commit ids of `arrived` from the commits' flat pool.
   pub(crate) fn commit_parents(&self, arrived: &Arrived) -> &[ObjectId] {
-    let Ok(start) = usize::try_from(arrived.parents_start) else {
-      return &[];
-    };
-    let Ok(len) = usize::try_from(arrived.parents_len) else {
-      return &[];
-    };
-    let end = start.saturating_add(len);
-    self.commit_parents.get(start..end).unwrap_or_default()
+    self.commits.parents_of(arrived)
   }
 
   /// Admits an object whose Git `id`, plain BLAKE3 `identity`, and commit/tag `meta` were already
@@ -1834,10 +1869,29 @@ impl Push {
     self.tags.get(id).map(|(target, _)| *target)
   }
 
+  /// What the held object `id` names, as its admission read it: none for an object the push does not hold, or no longer
+  /// does ([`Push::release_holds`]), and for a tag git's parser refused.
+  pub(crate) fn names(&self, id: &ObjectId) -> Option<Names> {
+    if let Some(target) = self.tag_target(id) {
+      return Some(Names::Tag { target });
+    }
+    if let Some(commit) = self.commits.by_id.get(id) {
+      return Some(Names::Commit {
+        tree: commit.tree,
+        first_parent: self.commit_parents(commit).first().copied(),
+      });
+    }
+    match kind_of(self.object(id)?.number)? {
+      Kind::Tree => Some(Names::Tree),
+      Kind::Blob => Some(Names::Blob),
+      Kind::Commit | Kind::Tag => None,
+    }
+  }
+
   /// Pre-parsed connectivity metadata for admitted commit or tag `id`, avoiding pack re-inflation
   /// and header re-parsing during connectivity checks.
   pub fn pushed_meta(&self, id: &ObjectId) -> Option<crate::unpack::PushedMeta<'_>> {
-    if let Some(commit) = self.commits.get(id) {
+    if let Some(commit) = self.commits.by_id.get(id) {
       return Some(crate::unpack::PushedMeta::Commit {
         tree: commit.tree,
         parents: self.commit_parents(commit),
@@ -1919,23 +1973,35 @@ impl Push {
     })
   }
 
-  /// The commits held, with what was read of each.
-  pub(crate) fn commits(&self) -> &BTreeMap<ObjectId, Arrived> {
+  /// The commits held, with what was read of each: none while they are numbered beside the push
+  /// ([`Push::take_commits`]).
+  pub(crate) fn commits(&self) -> &Commits {
     &self.commits
+  }
+
+  /// Takes the commits out, for another thread to number them while the push is staged as far as it goes without them:
+  /// [`Push::seal_with`] brings them back.
+  pub(crate) fn take_commits(&mut self) -> Commits {
+    core::mem::take(&mut self.commits)
   }
 
   /// The commits held and the parents they name, all together: what their rows' parts take.
   pub(crate) fn commit_parts(&self) -> (usize, usize) {
-    (self.commits.len(), self.parents_held)
+    (self.commits.by_id.len(), self.parents_held)
   }
 
   /// Seals the push with every commit's generation number looked up via `generation_of`, finalizing
   /// exact zero-indegree reachability when every admitted object entered through direct full-byte
   /// admission ([`Push::admit`] / [`Push::admit_placed`]).
   pub(crate) fn seal_with_lookup(&mut self, generation_of: impl Fn(&ObjectId) -> u64) {
-    for (id, arrived) in &mut self.commits {
-      arrived.generation = generation_of(id);
-    }
+    let mut commits = self.take_commits();
+    commits.number(generation_of);
+    self.seal_with(commits);
+  }
+
+  /// [`Push::seal_with_lookup`] of `commits`, the push's own, numbered apart from it ([`Push::take_commits`]).
+  pub(crate) fn seal_with(&mut self, commits: Commits) {
+    self.commits = commits;
     if let ReachabilityState::Tracking(direct) = &self.reachability {
       let computed = self.finish_direct_reachability(direct);
       self.reachability = ReachabilityState::Decided(computed);
@@ -1962,7 +2028,7 @@ impl Push {
         mark_bit(&mut referenced, index);
       }
     };
-    for arrived in self.commits.values() {
+    for arrived in self.commits.by_id.values() {
       mark(&arrived.tree);
       for parent in self.commit_parents(arrived) {
         mark(parent);
@@ -2134,7 +2200,7 @@ impl Push {
       room,
       failed: false,
     };
-    for arrived in self.commits.values() {
+    for arrived in self.commits.by_id.values() {
       scan.mark_target(&arrived.tree);
       for parent in self.commit_parents(arrived) {
         scan.mark_target(parent);
@@ -2358,8 +2424,7 @@ impl Push {
   /// whatever its objects' count, and each object held whole. Its maps by object (its commits, its objects' places,
   /// its pack's entries) are given up whole, not freed, to be freed after the landing's step ([`Shedding`]).
   pub(crate) fn release_holds(&mut self, store: &mut ContentStore) -> Result<(), ContentRefused> {
-    self.shedding.commits = core::mem::take(&mut self.commits);
-    self.commit_parents = Vec::new();
+    self.shedding.commits = self.take_commits().by_id;
     self.shedding.tags = core::mem::take(&mut self.tags);
     self.shedding.placed = core::mem::take(&mut self.placed).items;
     self.shedding.entries = core::mem::take(&mut self.entries).into_vec();
@@ -2402,6 +2467,7 @@ impl Push {
     crate::to_u64(
       self
         .commits
+        .by_id
         .len()
         .saturating_add(self.tags.len())
         .saturating_add(self.placed.len())
@@ -2418,9 +2484,19 @@ impl Push {
     core::mem::take(&mut self.shedding)
   }
 
-  /// Keeps the positions its stage gave, which its landing took, to be freed with the rest it gave up ([`Shedding`]).
-  pub(crate) fn shed_positions(&mut self, positions: PositionMap) {
+  /// Notes that its landing gave its objects the positions `given`, and keeps `positions`, each object's, to be freed
+  /// with the rest the landing gave up ([`Shedding`]). A later ref's landing of the same push gives none, and changes
+  /// nothing noted.
+  pub(crate) fn landed_at(&mut self, given: core::ops::Range<u64>, positions: PositionMap) {
+    if !positions.is_empty() {
+      self.given = given;
+    }
     self.shedding.positions = Some(positions.into_iter());
+  }
+
+  /// Whether its landing gave one of its objects `position`.
+  pub(crate) fn gave(&self, position: u64) -> bool {
+    self.given.contains(&position)
   }
 
   /// The rows staged, if the push was staged.
@@ -3704,7 +3780,7 @@ mod tests {
 
     // Verify flat `commit_parents` pool & `pushed_meta` for 1-parent and 3-parent commits.
     assert_eq!(
-      push.commit_parents.len(),
+      push.commits().named().len(),
       5,
       "1 + 1 + 3 parents in flat pool"
     );

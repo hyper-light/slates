@@ -11,6 +11,7 @@ use slates_vcs::{ContentId, ContentRefused, ContentStore, Index, IndexRefused};
 use crate::object_name::{Kind, ObjectFormat, ObjectId};
 use crate::objects::tag::Tag;
 use crate::objects::tree::Tree;
+use crate::receive::works::Names;
 use crate::{Admission, to_u64};
 
 use super::encoding::Encoding;
@@ -20,7 +21,7 @@ use super::learn::{Clock, Depth, Exchange, Levels, Rebuild, Window};
 use super::naming::{GitNaming, kind_of};
 use super::packed::{self, Base, Bases, InPack, Scratch};
 use super::positions::Positions;
-use super::push::{PackMeta, Push, PushReachability, Staged, StoredAt, stored_bytes};
+use super::push::{Commits, PackMeta, Push, PushReachability, Staged, StoredAt, stored_bytes};
 use super::rows::{self, ObjectRow};
 use admitting::{StagedBase, StagedPeeled};
 use reach::Sets;
@@ -148,6 +149,67 @@ pub(crate) type PositionMap = std::collections::HashMap<ObjectId, u64, ObjectIdB
 /// O(1) without per-commit `Index::get` lookups.
 pub(super) type PeeledIdMap =
   std::collections::HashMap<ObjectId, (u64, usize), ObjectIdBuildHasher>;
+
+/// The generation numbers of every one of `commits` ([`number_from`]), into `done`.
+fn number_all(
+  commits: &Commits,
+  done: &mut GenerationMap,
+  above: &impl Fn(&ObjectId) -> Result<u64, StoreRefused>,
+) -> Result<(), StoreRefused> {
+  let _ = done.try_reserve(commits.by_id().len());
+  let mut stack = Vec::new();
+  for id in commits.by_id().keys() {
+    number_from(commits, *id, (&mut *done, &mut stack), above)?;
+  }
+  Ok(())
+}
+
+/// The generation numbers of `start` and of every one of `commits` below it, into `done`: each one more than its
+/// parents' greatest, parents first, without recursion. A parent that is in neither is asked of `above`.
+fn number_from(
+  commits: &Commits,
+  start: ObjectId,
+  (done, stack): (&mut GenerationMap, &mut Vec<(ObjectId, bool)>),
+  above: &impl Fn(&ObjectId) -> Result<u64, StoreRefused>,
+) -> Result<(), StoreRefused> {
+  stack.clear();
+  stack.push((start, false));
+  while let Some((id, parents_done)) = stack.pop() {
+    if done.contains_key(&id) {
+      continue;
+    }
+    let Some(arrived) = commits.by_id().get(&id) else {
+      continue;
+    };
+    let parents = commits.parents_of(arrived);
+    if parents_done {
+      let greatest = greatest_of(parents, done, above)?;
+      done.insert(id, greatest.saturating_add(1));
+      continue;
+    }
+    stack.push((id, true));
+    let due = parents
+      .iter()
+      .filter(|parent| !done.contains_key(*parent) && commits.by_id().contains_key(*parent));
+    stack.extend(due.map(|parent| (*parent, false)));
+  }
+  Ok(())
+}
+
+/// The greatest generation number among `parents`, each from `done` or asked of `above`; zero for none.
+fn greatest_of(
+  parents: &[ObjectId],
+  done: &GenerationMap,
+  above: &impl Fn(&ObjectId) -> Result<u64, StoreRefused>,
+) -> Result<u64, StoreRefused> {
+  parents.iter().try_fold(0, |greatest: u64, parent| {
+    let generation = match done.get(parent) {
+      Some(generation) => *generation,
+      None => above(parent)?,
+    };
+    Ok(greatest.max(generation))
+  })
+}
 
 /// Why the store refused. Each changes nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1668,6 +1730,7 @@ impl Repository {
       }
       Place::Pushed { .. } => push
         .commits()
+        .by_id()
         .get(id)
         .map(|arrived| arrived.tree)
         .ok_or(StoreRefused::Unreadable { id: *id }),
@@ -1682,7 +1745,7 @@ impl Repository {
     push: &Push,
     id: &ObjectId,
   ) -> Result<Vec<ObjectId>, StoreRefused> {
-    if let Some(arrived) = push.commits().get(id) {
+    if let Some(arrived) = push.commits().by_id().get(id) {
       return Ok(push.commit_parents(arrived).to_vec());
     }
     let found = self
@@ -1709,9 +1772,15 @@ impl Repository {
     push: &Push,
     id: &ObjectId,
   ) -> Result<u64, StoreRefused> {
-    if let Some(arrived) = push.commits().get(id) {
+    if let Some(arrived) = push.commits().by_id().get(id) {
       return Ok(arrived.generation);
     }
+    self.indexed_generation(store, id)
+  }
+
+  /// The generation number the row of the commit `id` gives it, its parents not read: refused where the repository holds
+  /// no such object, or one that is no commit.
+  fn indexed_generation(&self, store: &ContentStore, id: &ObjectId) -> Result<u64, StoreRefused> {
     let found = self
       .index
       .get(store, &rows::object_key(id))
@@ -1942,13 +2011,50 @@ impl Repository {
     }
   }
 
-  /// The object a tag names.
+  /// What the object `id`, one `push` brought, names, its bytes not read: as they were read at its admission, or, once
+  /// the push landed and let that go, as the row it landed as says. None for an object the push did not bring, which is
+  /// read from its bytes, a window of them let go brought back as any read's is, and for a tag whose target neither
+  /// says.
+  pub fn names(&self, store: &ContentStore, push: &Push, id: &ObjectId) -> Option<Names> {
+    if let Some(names) = push.names(id) {
+      return Some(names);
+    }
+    let row = self
+      .object(store, id)
+      .filter(|row| push.gave(row.position))?;
+    match row.kind {
+      Kind::Commit => {
+        let commit = row.commit?;
+        let first_parent = match commit.parents.first() {
+          Some(parent) => Some(self.id_at(store, *parent)?),
+          None => None,
+        };
+        Some(Names::Commit {
+          tree: self.id_at(store, commit.tree)?,
+          first_parent,
+        })
+      }
+      Kind::Tag => {
+        let target = self.id_at(store, row.tag_target?)?;
+        Some(Names::Tag { target })
+      }
+      Kind::Tree => Some(Names::Tree),
+      Kind::Blob => Some(Names::Blob),
+    }
+  }
+
+  /// The object a tag names: as its push read it at its admission, else from its bytes.
   fn tag_reference(
     &self,
     store: &ContentStore,
     id: &ObjectId,
     place: &Place,
   ) -> Result<ObjectId, StoreRefused> {
+    if let Place::Pushed { push, .. } = place
+      && let Some(target) = push.tag_target(id)
+    {
+      return Ok(target);
+    }
     let malformed = StoreRefused::Malformed { id: *id };
     self.with_bytes_of(store, id, place, |bytes| {
       let tag = Tag::parse(bytes, &mut Admission::new(store.room())).map_err(|_| malformed)?;
@@ -1960,75 +2066,11 @@ impl Repository {
   /// the push or the repository's commit rows. Refused at a parent neither holds, or one that is no commit.
   pub fn seal(&self, store: &ContentStore, push: &mut Push) -> Result<(), StoreRefused> {
     self.same_format(push)?;
-    let mut generations = GenerationMap::with_hasher(ObjectIdBuildHasher::new());
-    let _ = generations.try_reserve(push.commits().len());
-    let mut stack = Vec::new();
-    let ids: Vec<ObjectId> = push.commits().keys().copied().collect();
-    for id in ids {
-      self.generations_from(store, push, id, &mut generations, &mut stack)?;
-    }
-    push.seal_with_lookup(|id| generations.get(id).copied().unwrap_or(0));
+    let mut numbers = GenerationMap::default();
+    let above = |id: &ObjectId| self.indexed_generation(store, id);
+    number_all(push.commits(), &mut numbers, &above)?;
+    push.seal_with_lookup(|id| numbers.get(id).copied().unwrap_or(0));
     Ok(())
-  }
-
-  /// The generation numbers of `start` and of every commit of the push below it, parents first, without recursion.
-  fn generations_from(
-    &self,
-    store: &ContentStore,
-    push: &Push,
-    start: ObjectId,
-    done: &mut GenerationMap,
-    stack: &mut Vec<(ObjectId, bool)>,
-  ) -> Result<(), StoreRefused> {
-    if done.contains_key(&start) {
-      return Ok(());
-    }
-    stack.clear();
-    stack.push((start, false));
-    while let Some((id, parents_done)) = stack.pop() {
-      let Some(arrived) = push.commits().get(&id).filter(|_| !done.contains_key(&id)) else {
-        continue;
-      };
-      let parents = push.commit_parents(arrived);
-      if parents_done {
-        let greatest = self.parents_generation(store, parents, done)?;
-        done.insert(id, greatest.saturating_add(1));
-        continue;
-      }
-      stack.push((id, true));
-      for parent in parents {
-        if push.commits().contains_key(parent) && !done.contains_key(parent) {
-          stack.push((*parent, false));
-        }
-      }
-    }
-    Ok(())
-  }
-
-  /// The greatest generation number among `parents`, each from `done` or the repository's commit rows; zero for none.
-  fn parents_generation(
-    &self,
-    store: &ContentStore,
-    parents: &[ObjectId],
-    done: &GenerationMap,
-  ) -> Result<u64, StoreRefused> {
-    let mut greatest: u64 = 0;
-    for parent in parents {
-      let generation = match done.get(parent) {
-        Some(generation) => *generation,
-        None => {
-          let found = self
-            .index
-            .get(store, &rows::object_key(parent))
-            .ok_or(StoreRefused::Missing { id: *parent })?;
-          let (_, _, generation) = rows::decode_commit_header(found.payload())
-            .ok_or(StoreRefused::NotACommit { id: *parent })?;
-          generation
-        }
-      };
-      greatest = greatest.max(generation);
-    }
-    Ok(greatest)
   }
 
   /// The objects reachable from `from` that `stop` does not hold, read from the push and the index; a walk stops at each
@@ -2456,7 +2498,7 @@ impl Repository {
     self.depth.seen(push.deepest());
     // The positions the stage gave, one entry an object, are given up with the push's maps, freed after the step (P2
     // piece 3, `Shedding`).
-    push.shed_positions(positions);
+    push.landed_at(base..next, positions);
     push.release_holds(store)?;
     // The push's objects read lately go with it, their charge given back (A-861).
     push.release_recent(store);
@@ -2967,32 +3009,39 @@ impl Repository {
       .ok_or(StoreRefused::Missing { id: *id })
   }
 
-  /// Resolves a fresh commit's `(tree, date, generation)` and writes its parent positions into
-  /// `parents_buf`, avoiding a per-commit `Vec<u64>` heap allocation during staging.
-  fn commit_parts_into(
+  /// Puts in `words`, emptied first, what the row of the push's object `id` names: a commit's tree by position, its date,
+  /// its generation number, then its parents by position; a tag's object by position, nothing where none was given it;
+  /// nothing for a tree or a blob.
+  fn names_into(
     &self,
     store: &ContentStore,
     push: &Push,
     positions: &PositionMap,
     (id, kind): (&ObjectId, Kind),
-    parents_buf: &mut Vec<u64>,
-  ) -> Result<Option<(u64, u64, u64)>, StoreRefused> {
-    if kind != Kind::Commit {
-      return Ok(None);
+    words: &mut Vec<u64>,
+  ) -> Result<(), StoreRefused> {
+    words.clear();
+    match kind {
+      Kind::Tree | Kind::Blob => {}
+      Kind::Tag => words.extend(
+        push
+          .tag_target(id)
+          .and_then(|target| self.position_of(store, positions, &target).ok()),
+      ),
+      Kind::Commit => {
+        let arrived = push
+          .commits()
+          .by_id()
+          .get(id)
+          .ok_or(StoreRefused::Unreadable { id: *id })?;
+        let tree = self.position_of(store, positions, &arrived.tree)?;
+        words.extend([tree, arrived.date, arrived.generation]);
+        for parent in push.commit_parents(arrived) {
+          words.push(self.position_of(store, positions, parent)?);
+        }
+      }
     }
-    let arrived = push
-      .commits()
-      .get(id)
-      .ok_or(StoreRefused::Unreadable { id: *id })?;
-    parents_buf.clear();
-    for parent in push.commit_parents(arrived) {
-      parents_buf.push(self.position_of(store, positions, parent)?);
-    }
-    Ok(Some((
-      self.position_of(store, positions, &arrived.tree)?,
-      arrived.date,
-      arrived.generation,
-    )))
+    Ok(())
   }
 
   /// Each move's version as `commit` will make it, read from the repository as it stands and changing nothing: its
