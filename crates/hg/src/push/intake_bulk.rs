@@ -204,7 +204,14 @@ pub(super) fn verify_manifest_chain(work: ManifestChainWork) -> ManifestChainDon
       };
       return chain_fault(items, err.into());
     }
-    let whole_lines = manifest::rewrites_whole_lines(base_slice, &spec.delta);
+    let whole_lines = manifest::rewrites_whole_lines(
+      |at| {
+        usize::try_from(at)
+          .ok()
+          .and_then(|index| base_slice.get(index).copied())
+      },
+      &spec.delta,
+    );
     if spec.drop_base_after {
       chunk_bases.remove(&base_node);
     }

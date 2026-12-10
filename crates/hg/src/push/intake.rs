@@ -3215,9 +3215,10 @@ impl Rebase {
             .map(|base| base.node)
         })
         .flatten();
-      let as_kept = base
-        .and_then(|base| super::manifest_row::as_kept(last.as_ref(), &base, row.stored, kept.len));
-      match as_kept {
+      let as_sent = base.and_then(|base| {
+        super::manifest_row::as_sent(last.as_ref(), &base, row.stored, kept.len, true)
+      });
+      match as_sent {
         Some(stored) => {
           self.fork.append_stored(store, log, &[(again, stored)])?;
         }
@@ -3250,7 +3251,15 @@ fn precomputed_for<'a>(
   }
   let incoming_delta = previous
     .filter(|(node, base)| {
-      **node == revision.base && manifest::rewrites_whole_lines(base, revision.data)
+      **node == revision.base
+        && manifest::rewrites_whole_lines(
+          |at| {
+            usize::try_from(at)
+              .ok()
+              .and_then(|index| base.get(index).copied())
+          },
+          revision.data,
+        )
     })
     .map(|_| IncomingDelta {
       base: revision.base,

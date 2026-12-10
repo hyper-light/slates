@@ -201,21 +201,30 @@ pub fn validate_delta(text: &[u8], delta: &[u8]) -> Result<(), Refusal> {
   Ok(())
 }
 
-/// Whether every hunk of `delta` puts whole lines in the place of whole lines of `base`, a manifest's text: each begins
-/// and ends where a line of `base` does, and what it writes ends one. `mpatch` also takes a hunk that begins or ends
-/// inside a line, and what such a hunk writes can read as a line the text it makes does not hold: only a delta this holds
-/// for may be read for the lines of its text.
-pub(crate) fn rewrites_whole_lines(base: &[u8], delta: &[u8]) -> bool {
-  let between_lines = |at: u32| {
-    usize::try_from(at).is_ok_and(|at| {
-      at.checked_sub(1)
-        .is_none_or(|before| base.get(before) == Some(&NEWLINE))
-    })
+/// Whether every hunk of `delta` puts whole lines in the place of whole lines of its base manifest:
+/// hunks are in non-overlapping order, each begins and ends where a line of the base does, and what
+/// it writes ends one. `byte_at` returns the byte at a 0-based offset in the base manifest (or
+/// `None` if out of bounds or unavailable), queried in monotonically non-decreasing order with at
+/// most two one-byte reads per hunk. `mpatch` also takes a hunk that begins or ends inside a line,
+/// and what such a hunk writes can read as a line the text it makes does not hold: only a delta
+/// this holds for may be read for the lines of its text.
+pub(crate) fn rewrites_whole_lines(
+  mut byte_at: impl FnMut(u64) -> Option<u8>,
+  delta: &[u8],
+) -> bool {
+  let mut between_lines = |at: u32| {
+    u64::from(at)
+      .checked_sub(1)
+      .is_none_or(|before| byte_at(before) == Some(NEWLINE))
   };
+  let mut previous_end = 0_u32;
   crate::delta::hunks(delta).all(|hunk| {
     hunk.is_ok_and(|hunk| {
-      between_lines(hunk.start)
-        && between_lines(hunk.end)
+      let ordered = hunk.start >= previous_end;
+      previous_end = hunk.end;
+      ordered
+        && between_lines(hunk.start)
+        && (hunk.end == hunk.start || between_lines(hunk.end))
         && hunk.data.last().is_none_or(is_newline)
     })
   })
@@ -596,6 +605,81 @@ mod tests {
       encode(&[entry(b"b"), entry(b"a")], &mut Vec::new()),
       Err(EncodeRefusal::Order { entry: 1 })
     );
+  }
+
+  /// A-997: do check whole-line, empty, boundary-insert, sub-line, unterminated, out-of-order, and
+  /// out-of-bounds deltas through the byte-lookup seam. Expect true only for ordered whole-line
+  /// deltas, with monotonic queries and at most 0/1/2 lookups per start-insert/mid-insert/replace.
+  #[test]
+  fn rewrites_whole_lines_checks_boundaries_with_bounded_monotonic_lookups() {
+    let (base, _) = manifest_of(&[b"a", b"b", b"c"]);
+    let line_a_end =
+      u32::try_from(base.iter().position(|byte| *byte == b'\n').unwrap() + 1).unwrap();
+    let line_b_end = u32::try_from(
+      base[usize::try_from(line_a_end).unwrap()..]
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .unwrap()
+        + usize::try_from(line_a_end).unwrap()
+        + 1,
+    )
+    .unwrap();
+    let base_end = u32::try_from(base.len()).unwrap();
+    let one_line = [b"x\0".as_slice(), NODE_HEX, b"\n"].concat();
+    let encode = |hunks: &[(u32, u32, &[u8])]| {
+      let mut out = Vec::new();
+      for &(start, end, data) in hunks {
+        crate::delta::encode_hunk(&crate::delta::Hunk { start, end, data }, &mut out).unwrap();
+      }
+      out
+    };
+    let check = |delta: &[u8]| {
+      let mut reads = Vec::new();
+      let ok = super::rewrites_whole_lines(
+        |at| {
+          reads.push(at);
+          usize::try_from(at)
+            .ok()
+            .and_then(|index| base.get(index).copied())
+        },
+        delta,
+      );
+      assert!(reads.windows(2).all(|pair| pair[0] <= pair[1]));
+      (ok, reads.len())
+    };
+
+    assert_eq!(check(&[]), (true, 0));
+    assert_eq!(check(&encode(&[(0, 0, &one_line)])), (true, 0));
+    assert_eq!(
+      check(&encode(&[(line_a_end, line_a_end, &one_line)])),
+      (true, 1)
+    );
+    assert_eq!(
+      check(&encode(&[(line_a_end, line_b_end, &one_line)])),
+      (true, 2)
+    );
+    assert_eq!(check(&encode(&[(line_a_end, line_b_end, b"")])), (true, 2));
+    assert_eq!(
+      check(&encode(&[(base_end, base_end, &one_line)])),
+      (true, 1)
+    );
+    assert!(super::rewrites_whole_lines(
+      |_| None,
+      &encode(&[(0, 0, &one_line)])
+    ));
+
+    assert!(!check(&encode(&[(1, line_a_end, &one_line)])).0);
+    assert!(!check(&encode(&[(line_a_end, line_b_end - 1, &one_line)])).0);
+    assert!(!check(&encode(&[(line_a_end, line_b_end, b"no-newline")])).0);
+    assert!(
+      !check(&encode(&[
+        (line_b_end, base_end, &one_line),
+        (line_a_end, line_b_end, &one_line)
+      ]))
+      .0
+    );
+    assert!(!check(&encode(&[(base_end + 1, base_end + 1, &one_line)])).0);
+    assert!(!check(&[0_u8; 4]).0);
   }
 
   proptest! {

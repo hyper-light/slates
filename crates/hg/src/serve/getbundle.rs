@@ -12097,6 +12097,17 @@ mod manifest_names_tests {
   }
 
   impl Landed {
+    /// Answers an intake's `Stepped::Store` request from landed texts when let go, else the fork.
+    fn answer_intake(&self, taking: &mut Intake) {
+      if let Some(key) = taking.asked_text()
+        && let Some(row) = self.rows.get(&key)
+      {
+        taking.answer_text(self.kept.get(&row.text).cloned());
+        return;
+      }
+      taking.answer_from_fork(&self.store);
+    }
+
     /// Takes `payload`, a changegroup a client pushes, as a push's intake does, and lands it: its index the repository's,
     /// and each text it kept the changeset store's, at its place in `payload`. How many batches took manifests.
     fn push(&mut self, payload: &[u8], taken: Taken) -> usize {
@@ -12117,7 +12128,7 @@ mod manifest_names_tests {
         }
         match taking.step(payload, &mut self.store, &mut room).unwrap() {
           Stepped::Done => break,
-          Stepped::Store => taking.answer_from_fork(&self.store),
+          Stepped::Store => self.answer_intake(&mut taking),
           Stepped::More | Stepped::Wanted(_) => {}
         }
       }
@@ -12524,5 +12535,122 @@ mod manifest_names_tests {
     let pulled = landed.pull(&[&first]);
     assert_tip_sent(&pulled, (&tip, &now), &edited);
     assert_eq!(pulled.by_delta, 0, "most of the tree");
+  }
+
+  /// A-997 (non-vacuity for streaming Rule 1). Do: push a valid whole-line manifest delta whose
+  /// hunk spans an unchanged neighbour line alongside the edited line (distinct from `manifest_diff`
+  /// output) over a multi-link delta base chain, stepped and batched, and also stepped with its
+  /// base let go (`Base::Asked`). Expect: when the base is at hand, both stepped and batched take
+  /// Rule 1 (`as_sent`, zero diffing), storing the client's delta verbatim so a later let-go pull
+  /// reads it by delta with zero rebuild; when the base was let go, stepped falls back to Rule 2
+  /// (`Diffing`, canonical diff) and still serves exact pulls.
+  #[test]
+  fn a_streamed_whole_line_manifest_delta_is_kept_as_sent() {
+    let build = |let_go_base: bool| {
+      let mut landed = Landed::new();
+      let (first, tree) = landed.commit((None, &Tree::new()), &AIMED, |_| None);
+      let (parent, mut tree) = landed.commit(
+        (Some(&first), &tree),
+        &[("k0", Some("parent k0\n"))],
+        |text| Some(by_lines(&first, text)),
+      );
+      tree.insert("c", first_of("new c\n"));
+      let target = manifest_text(&tree);
+      let (_, canonical) = by_lines(&parent, &target);
+      let written = [
+        line("c", &first_of("new c\n")),
+        line("d/c", &first_of("another old one\n")),
+      ]
+      .concat();
+      let wide_delta = cut(&parent, &[(("c", 0), ("d/c", line_len("d/c")), written)]);
+      assert_ne!(
+        wide_delta, canonical,
+        "non-vacuity: distinct from Rule 2 diff"
+      );
+      let pushed = crafted(
+        (&parent, &tree),
+        &["c"],
+        &[("c", "new c\n")],
+        wide_delta.clone(),
+      );
+      tree.insert("later", first_of("later\n"));
+      let later_hunks = by_lines(&pushed.made, &manifest_text(&tree)).1;
+      let later_files = [("later", "later\n")];
+      let later = crafted((&pushed.made, &tree), &["later"], &later_files, later_hunks);
+      let payload = changegroup_of(&[&pushed, &later]);
+      let made = pushed.made;
+      if let_go_base {
+        landed.let_go();
+      }
+      (landed, parent, made, payload, wide_delta, canonical)
+    };
+
+    for taken in [Taken::Stepped, Taken::Batched] {
+      let (mut landed, parent, made, payload, wide_delta, _) = build(false);
+      let batches = landed.push(&payload, taken);
+      assert_eq!(batches > 0, matches!(taken, Taken::Batched), "{taken:?}");
+      let parent_rev = landed
+        .index
+        .rev(&landed.store, Log::Manifest, &parent.manifest)
+        .unwrap();
+      let rev = landed
+        .index
+        .rev(&landed.store, Log::Manifest, &made.manifest)
+        .unwrap();
+      let row = landed
+        .index
+        .revision(&landed.store, Log::Manifest, rev)
+        .unwrap();
+      assert_eq!(row.base, parent_rev, "{taken:?}");
+      assert_eq!(row.bytes, ContentId::of(&wide_delta), "{taken:?}");
+      assert_eq!(
+        row.stored,
+        u64::try_from(wide_delta.len()).unwrap(),
+        "{taken:?}"
+      );
+      landed.let_go();
+      let pulled = landed.pull_of(&[&made], &[&parent]);
+      assert_eq!(
+        pulled.manifests,
+        [(made.manifest, made.text.clone())],
+        "{taken:?}"
+      );
+      assert_eq!(
+        pulled.files,
+        [(b"c".to_vec(), vec![(first_of("new c\n"), made.node)])],
+        "{taken:?}"
+      );
+      assert_eq!(
+        (pulled.by_delta, pulled.made_whole, pulled.rebuilt),
+        (1, 0, 0),
+        "{taken:?}"
+      );
+    }
+
+    let (mut landed, parent, made, payload, wide_delta, canonical) = build(true);
+    let batches = landed.push(&payload, Taken::Stepped);
+    assert_eq!(batches, 0);
+    let parent_rev = landed
+      .index
+      .rev(&landed.store, Log::Manifest, &parent.manifest)
+      .unwrap();
+    let rev = landed
+      .index
+      .rev(&landed.store, Log::Manifest, &made.manifest)
+      .unwrap();
+    let row = landed
+      .index
+      .revision(&landed.store, Log::Manifest, rev)
+      .unwrap();
+    assert_eq!(row.base, parent_rev, "Base::Asked falls back to Rule 2");
+    assert_ne!(row.bytes, ContentId::of(&wide_delta));
+    assert_eq!(row.bytes, ContentId::of(&canonical));
+    landed.let_go();
+    let pulled = landed.pull_of(&[&made], &[&parent]);
+    assert_eq!(pulled.manifests, [(made.manifest, made.text.clone())]);
+    assert_eq!(
+      pulled.files,
+      [(b"c".to_vec(), vec![(first_of("new c\n"), made.node)])]
+    );
   }
 }

@@ -249,7 +249,7 @@ impl Taker {
     } else {
       place
     };
-    let keeping = self.keeping_of(revision, len, store);
+    let keeping = self.keeping_of(revision, &base, len, store);
     // A text of one window at most is kept as it is made, in a buffer the push let go, reserved to its length (main's
     // churn of hg's 57k push at e51d998bf: 5.37 GB under `manifest_take`, this copy grown from empty a revision; bisected
     // to b47217878), and given back once the revision ends ([`give_back`]).
@@ -344,26 +344,30 @@ impl Taker {
     })
   }
 
-  /// How `revision`'s row keeps its content, `len` its text's length, by [`manifest_row`]'s rule: its client's delta;
-  /// else its diff against the manifest the fork holds last; else whole, the fork's first.
+  /// How `revision`'s row keeps its content, `len` its text's length, by [`manifest_row`]'s rule: its client's delta
+  /// (verified to rewrite whole lines of `base` when its chain is loaded); else its diff against the manifest the fork
+  /// holds last; else whole, the fork's first.
   fn keeping_of(
     &mut self,
     revision: &crate::changegroup::Revision<'_>,
+    base: &Base,
     len: u64,
     store: &ContentStore,
   ) -> Keeping {
     let last = manifest_row::last(&self.fork, store);
-    let sent = (revision.base != NULL_NODE && !revision.is_full_text())
-      .then(|| {
-        manifest_row::as_sent(
-          last.as_ref(),
-          &revision.base,
-          to_u64(revision.data.len()),
-          len,
-        )
-      })
-      .flatten();
-    if let Some((base, _, chain)) = sent {
+    let delta_len = to_u64(revision.data.len());
+    let eligible = revision.base != NULL_NODE
+      && !revision.is_full_text()
+      && last.as_ref().is_some_and(|last| {
+        last.node == revision.base && last.chain.saturating_add(delta_len) <= len
+      });
+    let whole_lines = eligible
+      && base
+        .chain()
+        .is_some_and(|chain| delta_rewrites_whole_lines(chain, store, revision.data));
+    if let Some((base, _, chain)) =
+      manifest_row::as_sent(last.as_ref(), &revision.base, delta_len, len, whole_lines)
+    {
       return Keeping::Delta {
         base,
         chain,
@@ -922,6 +926,26 @@ impl Taker {
     self.stage = after;
     Ok(Stepped::More)
   }
+}
+
+/// Whether `delta` rewrites whole lines of `chain`, verified with at most two one-byte reads per
+/// hunk without reconstructing the base text (`manifest_row`'s rule 1).
+fn delta_rewrites_whole_lines(chain: &Chain, store: &ContentStore, delta: &[u8]) -> bool {
+  let mut cursor = Cursor::default();
+  let mut byte = Vec::new();
+  manifest::rewrites_whole_lines(
+    |at| {
+      byte.clear();
+      let mut reading = Reading {
+        chain,
+        cursor: &mut cursor,
+        store,
+      };
+      reading.read_into(at, 1, &mut byte)?;
+      byte.first().copied()
+    },
+    delta,
+  )
 }
 
 /// The bytes a manifest's diff holds now ([`Diffing::held`]).
