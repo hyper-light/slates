@@ -8152,6 +8152,10 @@ mod keyed_spill_tests {
   #[cfg(unix)]
   use hyper_block::sim::{Crash, Fault};
 
+  /// Shape: the bytes a device writes back as one, whole.
+  #[cfg(unix)]
+  const SECTOR: usize = 512;
+
   struct SpillHarness {
     seal: [u8; SEAL_BYTES],
     log: ChangesetLog<SimFile>,
@@ -8545,35 +8549,47 @@ mod keyed_spill_tests {
     harness
   }
 
-  /// Cuts the power after `ops` of the writes and flushes that clear a taken-back landing's bytes, the
-  /// device keeping what `crash` says of those not flushed, and opens the log cold: landings 1 and 2 are
-  /// there and nothing is reported lost. Returns whether the cut came before the clearing was done.
+  /// What the device may hold when the power goes: of the bytes written since its last flush none, all,
+  /// or those of the sector at `end` alone, which it is free to write back first.
   #[cfg(unix)]
-  fn cut_a_clearing_short(crash: Crash, ops: u64) -> bool {
+  fn left_by_a_power_cut(file: &SimFile, end: u64) -> [Vec<u8>; 3] {
+    let flushed = file.durable_image().unwrap();
+    file.crash(Crash::KeepAll).unwrap();
+    let written = file.durable_image().unwrap();
+    let from = usize::try_from(end).unwrap() / SECTOR * SECTOR;
+    let mut one_sector = flushed.clone();
+    one_sector[from..from + SECTOR].copy_from_slice(&written[from..from + SECTOR]);
+    [flushed, written, one_sector]
+  }
+
+  /// Cuts the power after `ops` of the writes and flushes that clear a taken-back landing's bytes, and
+  /// opens the log cold over each image the device may hold: landings 1 and 2 are there and nothing is
+  /// reported lost. Returns whether the cut came before the clearing was done.
+  #[cfg(unix)]
+  fn cut_a_clearing_short(ops: u64) -> bool {
     let mut harness = after_a_landing_taken_back();
     harness.log.file().inject(Fault::PowerCut { ops }).unwrap();
     let cut = harness.log.sync().is_err();
-    harness.log.file().crash(crash).unwrap();
-    let image = harness.log.file().durable_image().unwrap();
-    assert_eq!(
-      recovered(&image, harness.seal),
-      (vec![1, 2], 0),
-      "{crash:?} after {ops} writes and flushes"
-    );
+    for image in left_by_a_power_cut(harness.log.file(), harness.log.durable_end()) {
+      assert_eq!(
+        recovered(&image, harness.seal),
+        (vec![1, 2], 0),
+        "after {ops} writes and flushes"
+      );
+    }
     cut
   }
 
   /// W13.2-C2 R2 P2: Do: take back a landing of 100 KiB whose flush was made, and cut the power after each
-  /// write and flush of the sync that clears its bytes, the device keeping all, some or none of what was
-  /// not flushed. Expect: no cold open takes the landing for a durable one lost, since the mark that stops
-  /// it before the landing's bytes, and the fence that proves their flush, is the last of them to go.
+  /// write and flush of the sync that clears its bytes, the device having written back none, all or one
+  /// sector of what was not flushed. Expect: no cold open takes the landing for a durable one lost: the
+  /// mark that stops it before the landing's bytes goes only once they, and the fence that proves their
+  /// flush, are gone for good.
   #[cfg(unix)]
   #[test]
   fn a_taken_back_landings_clearing_reports_no_loss_wherever_the_power_is_cut() {
-    for crash in [Crash::KeepAll, Crash::Random, Crash::LoseAll] {
-      let cuts = (0u64..16).take_while(|ops| cut_a_clearing_short(crash, *ops));
-      assert!(cuts.count() > 2, "cut after each write and flush");
-    }
+    let cuts = (0u64..16).take_while(|ops| cut_a_clearing_short(*ops));
+    assert!(cuts.count() > 2, "cut after each write and flush");
   }
 
   /// W7-HG-PUSH: Do: plant a conflicting existing `P` row length for a payload whose incoming
