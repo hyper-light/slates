@@ -36,11 +36,13 @@
 //! changeset too large to hold whole (an import, a large pack) one bounded part a request: each part is written where
 //! it belongs in the open record and let go, so the RAM it takes is a part, never the changeset; the record is visible
 //! only at its commit mark, as a whole landing's is. The owner serves reads meanwhile; another landing, whole or sliced,
-//! waits in the owner's own bounded queue (the request channel's capacity again, refused `Busy` past it) until the open
-//! one commits or is let go. A client that lets its [`SlicedLanding`] go uncommitted, or whose task is dropped,
-//! abandons it: the owner learns so from the landing's liveness channel, whose sender the client held, at the next
-//! request it serves (the drop sends one to wake it), and the log's end never moved, so the next record is written over
-//! the abandoned bytes and recovery never sees them (a record verifies only with its trailer).
+//! a sync and a forget wait, in the order asked, in the owner's own bounded queue (the request channel's capacity again,
+//! refused `Busy` past it) until the open one commits or is let go. No whole landing lands after a later forget of its
+//! changeset is answered, whatever the answer: one still in the queue is let go unwritten. A client that lets its
+//! [`SlicedLanding`] go uncommitted, or whose task is dropped, abandons it: the owner learns so from the landing's
+//! liveness channel, whose sender the client held, at the next request it serves (the drop sends one to wake it), and
+//! the log's end never moved, so the next record is written over the abandoned bytes and recovery never sees them (a
+//! record verifies only with its trailer).
 //!
 //! **One flush for the landings that wait together** (A-767 item 2, Wave 13.2 `W13.2-C2`). A synchronous landing ends with
 //! the device's flush, milliseconds in which more landings queue behind it, and one flush makes durable whatever was
@@ -397,6 +399,25 @@ impl Request {
           sync: SyncPolicy::Sync,
           ..
         }
+    )
+  }
+
+  /// Whether it waits for the open sliced landing to end: a landing, which is written where the open one is; a sync,
+  /// which the log refuses beside an open record; and a forget, which syncs what is buffered and follows every landing
+  /// asked before it.
+  fn waits_for_open_landing(&self) -> bool {
+    matches!(
+      self,
+      Request::Land { .. } | Request::Begin { .. } | Request::Sync | Request::Forget { .. }
+    )
+  }
+
+  /// Whether it lands, whole, the changeset `sequence` of `repository`.
+  fn lands(&self, (repository, sequence): (u128, u64)) -> bool {
+    matches!(
+      self,
+      Request::Land { header, .. }
+        if header.repository == repository && header.sequence == sequence
     )
   }
 
@@ -1727,13 +1748,14 @@ fn land_parts_with(
   })
 }
 
-/// The owner's sliced landing, if one is open, and the landings held behind it.
+/// The owner's sliced landing, if one is open, and the requests held behind it.
 struct Landings {
   /// The open landing: its number and the liveness channel whose sender its client holds.
   open: Option<(u64, ChannelReceiver<()>)>,
-  /// Landings (whole or sliced) that arrived while one was open, in order.
+  /// Landings (whole or sliced), syncs and forgets that arrived while one was open, in order.
   held: VecDeque<Asked>,
-  /// The most held at once: the request channel's own capacity, so the owner's queue is bounded as the channel is.
+  /// The most held at once: the request channel's own capacity, so the owner's queue is bounded as the channel is; as
+  /// many again for a forget ([`Landings::hold_while_open`]).
   waiting: usize,
   /// The next landing's number.
   next: u64,
@@ -1752,7 +1774,7 @@ impl Landings {
     }
   }
 
-  /// The oldest held landing, once none is open.
+  /// The oldest held request, once no landing is open.
   fn next_held(&mut self) -> Option<Asked> {
     if self.open.is_some() {
       return None;
@@ -1781,19 +1803,24 @@ impl Landings {
     }
   }
 
-  /// `request`, to serve now; or `None` when it is a landing or sync that must wait for the open
-  /// one: held, or, when the queue is full, answered [`StoreError::Held`] (its asker's
-  /// [`OwnerError::Busy`]).
+  /// `request`, to serve now; or `None` when it must wait for the open landing
+  /// ([`Request::waits_for_open_landing`]): held, or, when the queue is full, answered
+  /// [`StoreError::Held`] (its asker's [`OwnerError::Busy`]). A forget refused would leave its changeset
+  /// in the store, so it lets go of the held landing it would undo and has as much room again.
   fn hold_while_open(&mut self, asked: Asked) -> Option<Asked> {
-    if self.open.is_none()
-      || !matches!(
-        asked.request,
-        Request::Land { .. } | Request::Begin { .. } | Request::Sync
-      )
-    {
+    if self.open.is_none() || !asked.request.waits_for_open_landing() {
       return Some(asked);
     }
-    if self.held.len() < self.waiting {
+    let mut room = self.waiting;
+    if let Request::Forget {
+      repository,
+      sequence,
+    } = asked.request
+    {
+      self.let_go_held((repository, sequence));
+      room = room.saturating_add(self.waiting);
+    }
+    if self.held.len() < room {
       self.held.push_back(asked);
       return None;
     }
@@ -1801,6 +1828,18 @@ impl Landings {
       answer.reply(None, Err(StoreError::Held));
     }
     None
+  }
+
+  /// Takes the whole landings of `changeset`, a repository and a sequence, out of the queue unwritten, each
+  /// answered [`StoreError::NoLanding`].
+  fn let_go_held(&mut self, changeset: (u128, u64)) {
+    self.held.retain_mut(|held| {
+      let let_go = held.request.lands(changeset);
+      if let Some(answer) = held.answer.take_if(|_| let_go) {
+        answer.reply(None, Err(StoreError::NoLanding));
+      }
+      !let_go
+    });
   }
 
   /// Opens a sliced landing; its number.
@@ -2399,7 +2438,9 @@ impl StoreHandle {
   }
 
   /// Forgets repository `repository`'s changeset `sequence`, one no register named ([`Store::forget`]): the rows forgotten
-  /// or moved, none where no such changeset landed.
+  /// or moved, none where no such changeset landed. A whole landing of it asked before never lands after this is
+  /// answered: one still waiting is let go unwritten, its asker, if any, told [`StoreError::NoLanding`]. Answered, as a
+  /// landing is, only once an open [`SlicedLanding`] ends: whoever holds one commits it or lets it go before waiting here.
   pub async fn forget(&self, repository: u128, sequence: u64) -> Result<u64, OwnerError> {
     match self
       .ask(Request::Forget {

@@ -96,7 +96,10 @@ mod reply_pool {
   use slates_land::store_root::{StoreGrant, StoreRoot};
   use slates_rt::runtime::{LocalRuntime, RuntimeConfig};
 
-  use super::super::{OwnerError, StoreOwner, reply_pool_hits, reply_pool_len, take_read_waits};
+  use super::super::{
+    OwnerError, SlicedLanding, StoreHandle, StoreOwner, reply_pool_hits, reply_pool_len,
+    take_read_waits,
+  };
   use crate::log::{Header, SectionKind, Tool};
   use crate::store::Sizing;
 
@@ -372,6 +375,59 @@ mod reply_pool {
       matches!(outcome, Err(OwnerError::Gone)),
       "expected OwnerError::Gone when owner stops with held request, got {outcome:?}"
     );
+  }
+
+  /// W13.2-C2 (the W13.2-E R2 review's P1): Do: hold a sliced landing open, ask a whole landing behind
+  /// it and let the ask go unanswered, as a push whose client is gone does, ask to forget its changeset,
+  /// then commit the sliced landing. Expect: the forget answered, the cancelled push's changeset is
+  /// never listed, by the running store or one opened again.
+  #[test]
+  fn request_forget_does_not_bypass_held_single_message_landing_while_sliced_landing_open() {
+    let dir = ScratchDir::new("forget-held");
+    let owner = start_owner(dir.path(), 4);
+    let handle = owner.handle();
+    let rt = one_shard_runtime();
+    let listed = rt
+      .block_on(async move {
+        let sliced = all_but_committed(&handle).await;
+        let cancelled = Box::pin(handle.land(
+          test_header(2),
+          vec![(SectionKind::Record, b"seq2".to_vec())],
+        ));
+        assert!(!PollOnce(Some(cancelled)).await, "behind the open landing");
+        let mut forget = pin!(handle.forget(19, 2));
+        assert!(!PollOnceRef(&mut forget).await, "asked");
+        let _ = sliced.commit().await.unwrap();
+        let _ = forget.await.unwrap();
+        sequences(&handle).await
+      })
+      .unwrap();
+    assert_eq!(listed, vec![1], "the forgotten changeset never lands");
+    owner.stop().unwrap();
+
+    let owner = start_owner(dir.path(), 4);
+    let handle = owner.handle();
+    let reopened = rt.block_on(async move { sequences(&handle).await });
+    assert_eq!(reopened.unwrap(), vec![1], "reopened");
+    owner.stop().unwrap();
+  }
+
+  /// A sliced landing of changeset 1, all of it written but its commit.
+  async fn all_but_committed(handle: &StoreHandle) -> SlicedLanding {
+    let header = Header {
+      sections: 1,
+      ..test_header(1)
+    };
+    let mut sliced = handle.begin(header).await.unwrap();
+    sliced.section(SectionKind::Record, 4).await.unwrap();
+    let _ = sliced.part(b"seq1".to_vec()).await.unwrap();
+    sliced
+  }
+
+  /// The sequences the store lists of [`test_header`]'s repository.
+  async fn sequences(handle: &StoreHandle) -> Vec<u64> {
+    let rows = handle.changesets(19, 0, 10).await.unwrap();
+    rows.iter().map(|row| row.sequence).collect()
   }
 
   /// W12-A2 R1 Blocker #1: Do: fill a `StoreHandle` request ring to capacity (`max_inflight = 1`)
@@ -1397,12 +1453,83 @@ mod group_commit {
 
   /// The answer to a request to forget landing 1.
   fn forget_first(store: &mut Store) -> Result<Reply, StoreError> {
-    let forget = Request::Forget {
-      repository: REPOSITORY,
-      sequence: 1,
-    };
-    let mut answers = Script::of(vec![forget]).serve(store);
+    let mut answers = Script::of(vec![forget(1)]).serve(store);
     answers.remove(0)
+  }
+
+  /// W13.2-C2 (the W13.2-E R2 review's P1): Do: buffer landing 1 and hold landing 2 open in steps, the
+  /// owner letting three requests wait; behind it ask landing 3, another repository's landing 3, landing
+  /// 5, to forget 3, to forget 1, and landing 4; then commit landing 2. Expect: landing 3 alone is let
+  /// go, no byte of it written; both forgets are served, though the queue was full, the second finding
+  /// the changeset buffered before the open landing; landing 4 is refused for want of room; and the
+  /// store, opened again too, lists what is left.
+  #[test]
+  fn owner_forget_waits_behind_an_open_landing_though_the_queue_is_full() {
+    let dir = ScratchDir::new("forget-queue-full");
+    let mut store = open_store(dir.path());
+    let (_client, alive) = sync::channel(1).unwrap();
+    let mut script = Script::of(forgets_behind_an_open_landing(alive));
+    script.waiting = 3;
+    let answers = script.serve(&mut store);
+    let refusals: Vec<Option<&StoreError>> = answers.iter().map(|at| at.as_ref().err()).collect();
+    assert!(
+      matches!(
+        &answers[3..],
+        [
+          Err(StoreError::NoLanding),
+          Ok(Reply::Landed(_)),
+          Ok(Reply::Landed(_)),
+          Ok(Reply::Count(0)),
+          Ok(Reply::Count(1..)),
+          Err(StoreError::Held),
+          Ok(Reply::Located(_)),
+        ]
+      ),
+      "{refusals:?}"
+    );
+    let (open, next) = (located(&answers[9]), located(&answers[4]));
+    assert_eq!(open.end(), next.offset, "landing 3 was never written");
+    assert_eq!(listed(&mut store), vec![2, 5]);
+    assert_eq!(listed_elsewhere(&mut store), vec![3]);
+    drop(store);
+    assert_reopens_with(dir.path(), &[2, 5]);
+  }
+
+  /// The requests [`owner_forget_waits_behind_an_open_landing_though_the_queue_is_full`] asks; `alive` is
+  /// the open landing's liveness.
+  fn forgets_behind_an_open_landing(alive: ChannelReceiver<()>) -> Vec<Request> {
+    let header = Header {
+      sections: 1,
+      ..test_header(2)
+    };
+    let body = b"buffered".to_vec();
+    vec![
+      land(1, vec![(SectionKind::Record, body)], SyncPolicy::Buffered),
+      Request::Begin { header, alive },
+      Request::Section {
+        landing: 0,
+        kind: SectionKind::Record,
+        len: 0,
+      },
+      landing(3),
+      landing_elsewhere(3),
+      landing(5),
+      forget(3),
+      forget(1),
+      landing(4),
+      Request::Commit {
+        landing: 0,
+        sync: SyncPolicy::Sync,
+      },
+    ]
+  }
+
+  /// A request to forget [`REPOSITORY`]'s changeset `sequence`.
+  fn forget(sequence: u64) -> Request {
+    Request::Forget {
+      repository: REPOSITORY,
+      sequence,
+    }
   }
 
   /// A store's rows, but for its own seal and grant, and a changeset's and the anchor's by key alone:
