@@ -4019,38 +4019,45 @@ fn is_loose_window_seen(
   last_seen == Some(key) || prefix_seen.contains(&key)
 }
 
-/// Appends distinct window starts covering `[from, to)` within `(pack, len)` into `out` up to
-/// `max_windows` using O(1) `last_seen` tracking plus `prefix_seen` from prior `Checking`/`Copy`
-/// spans, returning the highest window index covered when `[from, to)` is non-empty inside `len`.
+/// Accumulator state threaded across window-boundary jumps in [`collect_loose_upcoming_in_slice`].
+struct LooseUpcomingAccum<'a> {
+  window: u64,
+  max_windows: usize,
+  prefix_seen: &'a [(ContentId, u64)],
+  last_seen: Option<(ContentId, u64)>,
+  out: &'a mut Vec<packed::Waited>,
+}
+
+/// Appends distinct window starts covering `[from, to)` within `(pack, len)` into `accum.out` up to
+/// `accum.max_windows` using O(1) `last_seen` tracking plus `prefix_seen` from prior
+/// `Checking`/`Copy` spans, returning the highest window index covered when `[from, to)` is
+/// non-empty inside `len`.
 fn push_loose_span_windows(
   (pack, len): (ContentId, u64),
   (from, to): (u64, u64),
-  (window, max_windows): (u64, usize),
-  prefix_seen: &[(ContentId, u64)],
-  last_seen: &mut Option<(ContentId, u64)>,
-  out: &mut Vec<packed::Waited>,
+  accum: &mut LooseUpcomingAccum<'_>,
 ) -> Option<u64> {
-  if from >= to || from >= len || out.len() >= max_windows {
+  if from >= to || from >= len || accum.out.len() >= accum.max_windows {
     return None;
   }
   let end = to.min(len);
-  let first_idx = from.checked_div(window).unwrap_or(0);
-  let last_idx = end.saturating_sub(1).checked_div(window).unwrap_or(0);
+  let first_idx = from.checked_div(accum.window).unwrap_or(0);
+  let last_idx = end.saturating_sub(1).checked_div(accum.window).unwrap_or(0);
   for index in first_idx..=last_idx {
-    if out.len() >= max_windows {
+    if accum.out.len() >= accum.max_windows {
       break;
     }
     let key = (pack, index);
-    if is_loose_window_seen(prefix_seen, *last_seen, key) {
-      *last_seen = Some(key);
+    if is_loose_window_seen(accum.prefix_seen, accum.last_seen, key) {
+      accum.last_seen = Some(key);
       continue;
     }
-    let offset = index.saturating_mul(window);
+    let offset = index.saturating_mul(accum.window);
     if offset >= len {
       break;
     }
-    *last_seen = Some(key);
-    out.push(packed::Waited { pack, len, offset });
+    accum.last_seen = Some(key);
+    accum.out.push(packed::Waited { pack, len, offset });
   }
   Some(last_idx)
 }
@@ -4088,39 +4095,27 @@ fn next_loose_entry_step(
 }
 
 /// Processes `rest[0]` and returns `Some(step)` (`>= 1`) when another `partition_point` jump was
-/// taken, or `None` once `out` reaches `max_windows`.
+/// taken, or `None` once `accum.out` reaches `accum.max_windows`.
 fn step_loose_upcoming_entry(
   rest: &[OrderedEntry],
   entry: &OrderedEntry,
   pack_lens: &[(ContentId, u64)],
-  (window, max_windows): (u64, usize),
-  (prefix_seen, last_seen, out): (
-    &[(ContentId, u64)],
-    &mut Option<(ContentId, u64)>,
-    &mut Vec<packed::Waited>,
-  ),
+  accum: &mut LooseUpcomingAccum<'_>,
   on_cmp: &mut impl FnMut(),
 ) -> Option<usize> {
   let Some((pack, len)) = pack_lens_at(pack_lens, entry.pack) else {
     return Some(skip_pack_ordinal(rest, entry.pack, on_cmp));
   };
   let end = entry.offset.saturating_add(entry.raw_len.max(1)).min(len);
-  let last_idx = push_loose_span_windows(
-    (pack, len),
-    (entry.offset, end),
-    (window, max_windows),
-    prefix_seen,
-    last_seen,
-    out,
-  );
-  if out.len() >= max_windows {
+  let last_idx = push_loose_span_windows((pack, len), (entry.offset, end), accum);
+  if accum.out.len() >= accum.max_windows {
     return None;
   }
   Some(next_loose_entry_step(
     rest,
     (entry.pack, len),
     last_idx,
-    window,
+    accum.window,
     on_cmp,
   ))
 }
@@ -4135,23 +4130,23 @@ fn collect_loose_upcoming_in_slice(
   mut on_cmp: impl FnMut(),
 ) -> u64 {
   let mut jumps = 0_u64;
-  let mut last_seen = prefix_seen.last().copied();
+  let mut accum = LooseUpcomingAccum {
+    window,
+    max_windows,
+    prefix_seen,
+    last_seen: prefix_seen.last().copied(),
+    out,
+  };
   let mut rest = bounded;
-  while out.len() < max_windows {
+  while accum.out.len() < accum.max_windows {
     let Some(entry) = rest.first() else {
       break;
     };
     if entry.pack == WHOLE_PACK_ORDINAL {
       break;
     }
-    let Some(step) = step_loose_upcoming_entry(
-      rest,
-      entry,
-      pack_lens,
-      (window, max_windows),
-      (prefix_seen, &mut last_seen, out),
-      &mut on_cmp,
-    ) else {
+    let Some(step) = step_loose_upcoming_entry(rest, entry, pack_lens, &mut accum, &mut on_cmp)
+    else {
       break;
     };
     jumps = jumps.saturating_add(1);
@@ -5249,7 +5244,11 @@ mod w12d_direct_pack_tests {
       *pos = pos.saturating_add(1);
       off = off.saturating_add(raw_len.max(1));
     }
-    let extra_tail = if splitmix64(rng) % 4 == 0 { 0 } else { 19 };
+    let extra_tail = if splitmix64(rng).is_multiple_of(4) {
+      0
+    } else {
+      19
+    };
     (pack_id, off.saturating_add(extra_tail))
   }
 
@@ -5282,7 +5281,7 @@ mod w12d_direct_pack_tests {
     }
     entries.sort_unstable();
     let mut prefix_seen = Vec::new();
-    if splitmix64(rng) % 3 == 0
+    if splitmix64(rng).is_multiple_of(3)
       && let Some(&(pack_id, len)) = pack_lens.first()
       && len > 0
     {
@@ -5309,7 +5308,7 @@ mod w12d_direct_pack_tests {
     // (1) u64::MAX boundary with window=1 and window=65536 (must never spin or overflow).
     for window in [1_u64, 65_536] {
       let pack_lens = [(pack_a, u64::MAX), (pack_b, window.saturating_mul(4))];
-      let entries = vec![
+      let entries = [
         synth_ordered_entry(0, u64::MAX - 20, 4, 0),
         synth_ordered_entry(0, u64::MAX - 10, u64::MAX, 1),
         synth_ordered_entry(0, u64::MAX, 10, 2),
@@ -5326,7 +5325,7 @@ mod w12d_direct_pack_tests {
     // (2) Boundary-spanning entry sitting right at index `scan_cap - 1` vs `scan_cap`.
     let window = 100_u64;
     let pack_lens = [(pack_a, 1_000)];
-    let entries = vec![
+    let entries = [
       synth_ordered_entry(0, 0, 10, 0),
       synth_ordered_entry(0, 20, 10, 1),
       synth_ordered_entry(0, 80, 40, 2), // spans [80, 120) across boundary 100
@@ -5344,7 +5343,7 @@ mod w12d_direct_pack_tests {
       );
     }
     // (3) Unknown pack ordinal + all-WHOLE_PACK_ORDINAL.
-    let odd_entries = vec![
+    let odd_entries = [
       synth_ordered_entry(99, 0, 10, 0),
       synth_ordered_entry(99, 10, 10, 1),
       synth_ordered_entry(WHOLE_PACK_ORDINAL, 2, 0, 2),

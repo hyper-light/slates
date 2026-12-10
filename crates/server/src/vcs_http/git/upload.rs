@@ -299,14 +299,6 @@ pub(crate) trait StoreLender {
   ) {
   }
 
-  /// Releases any idle extra `DirectPack` wave FD permits held inside `prefetch` when a reply
-  /// goes overdue on a stalled TCP peer (W13.2-A3a). No-op by default.
-  fn release_idle_direct_pack_fds(
-    &mut self,
-    _prefetch: &mut crate::vcs_store::upload::PackPrefetch,
-  ) {
-  }
-
   /// Marks an active `DirectPack` pack source rejected after a parallel verified read failure so
   /// neither Path A nor Path B retries the rejected extent.
   fn reject_direct_pack(_pack: &mut <Self::Packs as PackSource>::Pack) {}
@@ -1029,7 +1021,6 @@ impl<L: StoreLender> Exchange for Upload<L> {
   /// bound so a slow or stalled peer never head-of-line blocks sibling fetches.
   fn reply_overdue(&mut self) {
     self.fetch_turn = None;
-    self.lender.release_idle_direct_pack_fds(&mut self.prefetch);
   }
 
   /// A write of the answer (A-859 part A / W12-D): feeds the unified Git pacing path on live
