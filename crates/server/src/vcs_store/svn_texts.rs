@@ -4279,6 +4279,45 @@ mod tests {
     );
   }
 
+  /// Leg 2 helper: verifies non-empty `TextReadPlan::missing` returns typed `Missing { count: 1 }`.
+  async fn assert_missing_text_refusal(
+    disk: &StoreHandle,
+    repo_u128: u128,
+    present_id: ContentIdentity,
+    cap: u64,
+  ) {
+    let unknown = *blake3::hash(b"absent-from-t-table").as_bytes();
+    let missing_err = read_planned_texts(disk, repo_u128, &[present_id, unknown], cap, true)
+      .await
+      .err();
+    assert!(
+      matches!(missing_err, Some(PlannedTextsError::Missing { count: 1 })),
+      "missing text must return typed Missing {{ count: 1 }}, got {missing_err:?}"
+    );
+  }
+
+  /// Leg 3 helper: verifies a forged plain BLAKE3 batch refuses with typed `CorruptText` naming
+  /// `expected_id`.
+  async fn assert_corrupt_text_refusal(
+    disk: &StoreHandle,
+    repo_u128: u128,
+    ids: &[ContentIdentity],
+    expected_id: ContentIdentity,
+    cap: u64,
+    label: &str,
+  ) {
+    let corrupt_err = read_planned_texts(disk, repo_u128, ids, cap, true)
+      .await
+      .err();
+    assert!(
+      matches!(
+        corrupt_err,
+        Some(PlannedTextsError::CorruptText { identity }) if identity == expected_id
+      ),
+      "{label}, got {corrupt_err:?}"
+    );
+  }
+
   /// Legs 2 & 3 helper: verifies typed `Missing` refusal and inline + BulkPool `CorruptText`
   /// BLAKE3 refusals.
   async fn assert_missing_and_corrupt_blake3_refusals(
@@ -4287,40 +4326,25 @@ mod tests {
     fx: &PlannedTextsFixture,
     cap: u64,
   ) {
-    let unknown = *blake3::hash(b"absent-from-t-table").as_bytes();
-    let missing_err = read_planned_texts(disk, repo_u128, &[fx.raw_ids[0], unknown], cap, true)
-      .await
-      .err();
-    assert!(
-      matches!(missing_err, Some(PlannedTextsError::Missing { count: 1 })),
-      "missing text must return typed Missing {{ count: 1 }}, got {missing_err:?}"
-    );
-    let inline_corrupt = read_planned_texts(disk, repo_u128, &[fx.forged_small_id], cap, true)
-      .await
-      .err();
-    assert!(
-      matches!(
-        inline_corrupt,
-        Some(PlannedTextsError::CorruptText { identity }) if identity == fx.forged_small_id
-      ),
-      "inline BLAKE3 must refuse forged small text, got {inline_corrupt:?}"
-    );
-    let parallel_corrupt = read_planned_texts(
+    assert_missing_text_refusal(disk, repo_u128, fx.raw_ids[0], cap).await;
+    assert_corrupt_text_refusal(
+      disk,
+      repo_u128,
+      &[fx.forged_small_id],
+      fx.forged_small_id,
+      cap,
+      "inline BLAKE3 must refuse forged small text",
+    )
+    .await;
+    assert_corrupt_text_refusal(
       disk,
       repo_u128,
       &[fx.raw_ids[0], fx.forged_large_id],
+      fx.forged_large_id,
       cap,
-      true,
+      "BulkPool BLAKE3 must refuse forged large text",
     )
-    .await
-    .err();
-    assert!(
-      matches!(
-        parallel_corrupt,
-        Some(PlannedTextsError::CorruptText { identity }) if identity == fx.forged_large_id
-      ),
-      "BulkPool BLAKE3 must refuse forged large text, got {parallel_corrupt:?}"
-    );
+    .await;
   }
 
   /// Leg 4 helper: verifies `OverBudget` falls back cleanly to `disk.texts` with `parallel_bytes == 0`.
@@ -4444,31 +4468,47 @@ mod tests {
     );
   }
 
+  /// Expected identities, payloads, chunk descriptors, and byte budgets for
+  /// [`assert_one_transient_fault_falls_back`].
+  struct TransientFaultOracle<'a> {
+    ids: &'a [ContentIdentity],
+    expected: &'a [Vec<u8>],
+    chunk: &'a [(ContentIdentity, u64)],
+    total: u64,
+    cap: u64,
+  }
+
   /// Verifies one transient non-corruption fault falls back cleanly to `disk.texts` across both
   /// `read_planned_texts` (`parallel_bytes == 0`) and `fetch_one_chunk` (`Ok(())`).
   async fn assert_one_transient_fault_falls_back(
     disk: &StoreHandle,
     repo_u128: u128,
-    (ids, expected, chunk): (&[ContentIdentity], &[Vec<u8>], &[(ContentIdentity, u64)]),
-    (total, cap): (u64, u64),
+    oracle: &TransientFaultOracle<'_>,
     fault: TestPlannedFault,
   ) {
     TEST_PLANNED_FAULT.with(|cell| cell.set(Some(fault)));
-    let res = read_planned_texts(disk, repo_u128, ids, cap, true)
+    let res = read_planned_texts(disk, repo_u128, oracle.ids, oracle.cap, true)
       .await
       .unwrap_or_else(|err| panic!("transient fault {fault:?} must fall back, got {err:?}"));
-    assert_eq!(res.texts, expected);
+    assert_eq!(res.texts, oracle.expected);
     assert_eq!(res.parallel_bytes, 0);
 
     TEST_PLANNED_FAULT.with(|cell| cell.set(Some(fault)));
     let mut loaded = BTreeMap::new();
     assert_eq!(
-      fetch_one_chunk(disk, repo_u128, chunk, (total, cap), &mut loaded).await,
+      fetch_one_chunk(
+        disk,
+        repo_u128,
+        oracle.chunk,
+        (oracle.total, oracle.cap),
+        &mut loaded
+      )
+      .await,
       Ok(()),
       "fetch_one_chunk must recover from transient fault {fault:?} without false E160004"
     );
-    assert_eq!(loaded.get(&ids[0]), Some(&expected[0]));
-    assert_eq!(loaded.get(&ids[1]), Some(&expected[1]));
+    assert_eq!(loaded.get(&oracle.ids[0]), Some(&oracle.expected[0]));
+    assert_eq!(loaded.get(&oracle.ids[1]), Some(&oracle.expected[1]));
   }
 
   /// Verifies one non-IO disk fault (`DiskError::Corrupt` / `DiskError::ShortRead`) refuses
@@ -4512,19 +4552,20 @@ mod tests {
       .collect();
     let total: u64 = chunk.iter().map(|&(_, size)| size).sum();
 
+    let oracle = TransientFaultOracle {
+      ids: &ids,
+      expected: &expected,
+      chunk: &chunk,
+      total,
+      cap,
+    };
+
     for fault in [
       TestPlannedFault::PlanDuplicateEmfile,
       TestPlannedFault::ExecuteDuplicateEmfile,
       TestPlannedFault::ExecuteCancelSlotsExhausted,
     ] {
-      assert_one_transient_fault_falls_back(
-        disk,
-        repo_u128,
-        (&ids, &expected, &chunk),
-        (total, cap),
-        fault,
-      )
-      .await;
+      assert_one_transient_fault_falls_back(disk, repo_u128, &oracle, fault).await;
     }
     for strict_fault in [
       TestPlannedFault::ExecuteDiskCorrupt,

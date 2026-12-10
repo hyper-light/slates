@@ -2071,6 +2071,158 @@ mod tests {
       .expect("exact boundary record + Texts entry must fit within PIECE_BYTES")
   }
 
+  /// One landed changeset leg collected by [`run_single_message_land_legs`].
+  struct LandedLeg {
+    seq: u64,
+    record: Vec<u8>,
+    texts: Vec<LandedText>,
+    bodies: Vec<Vec<u8>>,
+  }
+
+  /// Specification for a single-text boundary changeset landed by [`land_boundary_leg`].
+  struct BoundaryLegSpec<'a> {
+    seq: u64,
+    prefix: &'a str,
+    seed: u8,
+    record: &'a [u8],
+    extra_bytes: usize,
+    assert_msg: &'a str,
+    expect_msg: &'a str,
+  }
+
+  /// Packs landed changeset legs into [`SingleMessageOutput`] for post-restart replay.
+  fn collect_single_message_output(legs: [LandedLeg; 4]) -> SingleMessageOutput {
+    let mut records = Vec::with_capacity(legs.len());
+    let mut texts = Vec::new();
+    let mut bodies = Vec::new();
+    for leg in legs {
+      records.push((leg.seq, leg.record));
+      texts.extend(leg.texts);
+      bodies.extend(leg.bodies);
+    }
+    SingleMessageOutput {
+      records,
+      texts,
+      bodies,
+    }
+  }
+
+  /// Stages one text whose `payload + texts + record` bytes equal `PIECE_BYTES + spec.extra_bytes`,
+  /// asserts the measured total, and lands the changeset.
+  async fn land_boundary_leg(
+    disk: &StoreHandle,
+    repo_id: RepositoryId,
+    spec: BoundaryLegSpec<'_>,
+  ) -> LandedLeg {
+    let record = spec.record.to_vec();
+    let payload_len = exact_piece_payload_len(spec.prefix, record.len()) + spec.extra_bytes;
+    let bodies = vec![landing_test_bytes(spec.seed, payload_len)];
+    let texts = crate::state::with_state(|s| stage_landed_texts(s, spec.prefix, &bodies)).unwrap();
+    let (payload_bytes, texts_bytes, _) = measured(&texts).await.unwrap();
+    let assert_msg = spec.assert_msg;
+    assert_eq!(
+      payload_bytes + texts_bytes + u64::try_from(record.len()).unwrap(),
+      u64::try_from(PIECE_BYTES + spec.extra_bytes).unwrap(),
+      "{assert_msg}"
+    );
+    land_changeset(disk, (repo_id, spec.seq), vec![record.clone()], &texts)
+      .await
+      .expect(spec.expect_msg);
+    LandedLeg {
+      seq: spec.seq,
+      record,
+      texts,
+      bodies,
+    }
+  }
+
+  /// Verifies landing an unstaged text returns typed `Uncommitted::NotHeld`.
+  async fn assert_missing_text_not_held(disk: &StoreHandle, repo_id: RepositoryId, seq: u64) {
+    let missing = vec![LandedText {
+      path: b"/trunk/not_held.bin".to_vec(),
+      identity: *blake3::hash(b"never-staged").as_bytes(),
+      len: 32,
+    }];
+    let not_held = land_changeset(disk, (repo_id, seq), vec![b"rec".to_vec()], &missing).await;
+    assert_eq!(not_held, Err(Uncommitted::NotHeld));
+  }
+
+  /// Lands the `< PIECE_BYTES` commit and exact `== PIECE_BYTES` commit that take the
+  /// single-message path.
+  async fn land_single_message_fits_legs(
+    disk: &StoreHandle,
+    repo_id: RepositoryId,
+  ) -> [LandedLeg; 2] {
+    let small_bodies = vec![landing_test_bytes(41, 128), landing_test_bytes(42, 256)];
+    let small_rec = b"small-svn-commit-record-1".to_vec();
+    let small_texts =
+      crate::state::with_state(|s| stage_landed_texts(s, "small", &small_bodies)).unwrap();
+    land_changeset(disk, (repo_id, 1), vec![small_rec.clone()], &small_texts)
+      .await
+      .expect("single-message small commit land");
+    let small = LandedLeg {
+      seq: 1,
+      record: small_rec,
+      texts: small_texts,
+      bodies: small_bodies,
+    };
+
+    let exact = land_boundary_leg(
+      disk,
+      repo_id,
+      BoundaryLegSpec {
+        seq: 2,
+        prefix: "exact",
+        seed: 44,
+        record: b"exact-piece-bytes-record-2",
+        extra_bytes: 0,
+        assert_msg: "exact boundary leg must total exactly PIECE_BYTES",
+        expect_msg: "exact PIECE_BYTES single-message commit land",
+      },
+    )
+    .await;
+    [small, exact]
+  }
+
+  /// Lands the `== PIECE_BYTES + 1` total-bytes commit, verifies `NotHeld` for a missing text,
+  /// and lands the `payload == PIECE_BYTES + 1` predigested commit.
+  async fn land_piecewise_fallback_legs(
+    disk: &StoreHandle,
+    repo_id: RepositoryId,
+  ) -> [LandedLeg; 2] {
+    let plus_one = land_boundary_leg(
+      disk,
+      repo_id,
+      BoundaryLegSpec {
+        seq: 3,
+        prefix: "plus1",
+        seed: 45,
+        record: b"plus-one-piece-bytes-rec-3",
+        extra_bytes: 1,
+        assert_msg: "plus-one boundary leg must total exactly PIECE_BYTES + 1",
+        expect_msg: "PIECE_BYTES + 1 total sliced piecewise land",
+      },
+    )
+    .await;
+
+    assert_missing_text_not_held(disk, repo_id, 4).await;
+
+    let over_bodies = vec![landing_test_bytes(43, PIECE_BYTES + 1)];
+    let over_rec = b"over-piece-bytes-record-4".to_vec();
+    let over_texts =
+      crate::state::with_state(|s| stage_landed_texts(s, "over", &over_bodies)).unwrap();
+    land_changeset(disk, (repo_id, 4), vec![over_rec.clone()], &over_texts)
+      .await
+      .expect("over-piece-bytes sliced land");
+    let over = LandedLeg {
+      seq: 4,
+      record: over_rec,
+      texts: over_texts,
+      bodies: over_bodies,
+    };
+    [plus_one, over]
+  }
+
   /// Lands a small `< PIECE_BYTES` commit, an exact `== PIECE_BYTES` commit, a `== PIECE_BYTES + 1`
   /// total-bytes commit (`payload < PIECE_BYTES`), a missing-text refusal (`NotHeld`), and a
   /// `payload == PIECE_BYTES + 1` predigested commit on shard 0.
@@ -2078,64 +2230,8 @@ mod tests {
     let disk = crate::state::with_state(|s| s.vcs_disk.clone())
       .flatten()
       .expect("disk");
-    let small_bodies = vec![landing_test_bytes(41, 128), landing_test_bytes(42, 256)];
-    let small_rec = b"small-svn-commit-record-1".to_vec();
-    let small_texts =
-      crate::state::with_state(|s| stage_landed_texts(s, "small", &small_bodies)).unwrap();
-    land_changeset(&disk, (repo_id, 1), vec![small_rec.clone()], &small_texts)
-      .await
-      .expect("single-message small commit land");
-
-    let exact_rec = b"exact-piece-bytes-record-2".to_vec();
-    let exact_len = exact_piece_payload_len("exact", exact_rec.len());
-    let exact_bodies = vec![landing_test_bytes(44, exact_len)];
-    let exact_texts =
-      crate::state::with_state(|s| stage_landed_texts(s, "exact", &exact_bodies)).unwrap();
-    let (exact_p, exact_t, _) = measured(&exact_texts).await.unwrap();
-    assert_eq!(
-      exact_p + exact_t + u64::try_from(exact_rec.len()).unwrap(),
-      u64::try_from(PIECE_BYTES).unwrap(),
-      "exact boundary leg must total exactly PIECE_BYTES"
-    );
-    land_changeset(&disk, (repo_id, 2), vec![exact_rec.clone()], &exact_texts)
-      .await
-      .expect("exact PIECE_BYTES single-message commit land");
-
-    let plus_one_rec = b"plus-one-piece-bytes-rec-3".to_vec();
-    let plus_one_len = exact_piece_payload_len("plus1", plus_one_rec.len()) + 1;
-    let plus_one_bodies = vec![landing_test_bytes(45, plus_one_len)];
-    let plus_one_texts =
-      crate::state::with_state(|s| stage_landed_texts(s, "plus1", &plus_one_bodies)).unwrap();
-    let (plus_p, plus_t, _) = measured(&plus_one_texts).await.unwrap();
-    assert_eq!(
-      plus_p + plus_t + u64::try_from(plus_one_rec.len()).unwrap(),
-      u64::try_from(PIECE_BYTES + 1).unwrap(),
-      "plus-one boundary leg must total exactly PIECE_BYTES + 1"
-    );
-    land_changeset(
-      &disk,
-      (repo_id, 3),
-      vec![plus_one_rec.clone()],
-      &plus_one_texts,
-    )
-    .await
-    .expect("PIECE_BYTES + 1 total sliced piecewise land");
-
-    let missing = vec![LandedText {
-      path: b"/trunk/not_held.bin".to_vec(),
-      identity: *blake3::hash(b"never-staged").as_bytes(),
-      len: 32,
-    }];
-    let not_held = land_changeset(&disk, (repo_id, 4), vec![b"rec".to_vec()], &missing).await;
-    assert_eq!(not_held, Err(Uncommitted::NotHeld));
-
-    let over_bodies = vec![landing_test_bytes(43, PIECE_BYTES + 1)];
-    let over_rec = b"over-piece-bytes-record-4".to_vec();
-    let over_texts =
-      crate::state::with_state(|s| stage_landed_texts(s, "over", &over_bodies)).unwrap();
-    land_changeset(&disk, (repo_id, 4), vec![over_rec.clone()], &over_texts)
-      .await
-      .expect("over-piece-bytes sliced land");
+    let [small, exact] = land_single_message_fits_legs(&disk, repo_id).await;
+    let [plus_one, over] = land_piecewise_fallback_legs(&disk, repo_id).await;
 
     let counts = crate::state::with_state(|s| {
       (
@@ -2146,26 +2242,7 @@ mod tests {
     })
     .unwrap();
     assert_eq!(counts, (2, 4, u64::try_from(PIECE_BYTES + 1).unwrap()));
-    SingleMessageOutput {
-      records: vec![
-        (1, small_rec),
-        (2, exact_rec),
-        (3, plus_one_rec),
-        (4, over_rec),
-      ],
-      texts: small_texts
-        .into_iter()
-        .chain(exact_texts)
-        .chain(plus_one_texts)
-        .chain(over_texts)
-        .collect(),
-      bodies: small_bodies
-        .into_iter()
-        .chain(exact_bodies)
-        .chain(plus_one_bodies)
-        .chain(over_bodies)
-        .collect(),
-    }
+    collect_single_message_output([small, exact, plus_one, over])
   }
 
   /// Verifies cold-recovered `Record` and `Texts` bytes after restarting the `TestStore` owner.
