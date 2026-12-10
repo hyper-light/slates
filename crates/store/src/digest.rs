@@ -55,6 +55,10 @@ const CHUNK_LEN_U64: u64 = 1024;
 /// BLAKE3 paper §2.1).
 const MAX_CV_STACK_DEPTH: usize = 55;
 
+/// The refusal of a tree whose last subtree has none before it to merge with.
+const INCOMPLETE_CV_STACK: LogError =
+  LogError::OutOfOrder("incomplete BLAKE3 chaining-value stack");
+
 /// Shape: the slopes of an aligned tiling, its subtrees' sizes rising and then falling
 /// ([`most_aligned_subtrees`]).
 const SUBTREE_SLOPES: usize = 2;
@@ -814,9 +818,8 @@ impl FusedBlockState {
 
 /// The mode a BLAKE3 tree is hashed in: plain (`P` rows), or keyed by the store's seal (a record's
 /// identity).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TreeMode {
-  #[default]
   Plain,
   Keyed(Seal),
 }
@@ -977,6 +980,78 @@ fn next_aligned_subtree_take(pos: u64, available: usize) -> Result<usize, LogErr
   Ok(prev_power_of_two_usize(limit))
 }
 
+/// Complete subtrees' `(chaining value, level)` in stream order, held in place: every record a landing
+/// opens has one, so it takes nothing from the heap.
+#[derive(Debug)]
+struct CvStack {
+  entries: [(ChainingValue, u8); MAX_CV_STACK_DEPTH],
+  len: usize,
+}
+
+impl CvStack {
+  fn new() -> Self {
+    Self {
+      entries: [(ChainingValue::default(), 0); MAX_CV_STACK_DEPTH],
+      len: 0,
+    }
+  }
+
+  /// The subtrees held, the first of the stream first.
+  fn as_slice(&self) -> &[(ChainingValue, u8)] {
+    self.entries.get(..self.len).unwrap_or(&[])
+  }
+
+  /// Holds one more, refused past the deepest stack a stream under `2^64` bytes needs.
+  fn push(&mut self, entry: (ChainingValue, u8)) -> Result<(), LogError> {
+    let place = self.entries.get_mut(self.len).ok_or(LogError::TooLarge)?;
+    *place = entry;
+    self.len = self.len.saturating_add(1);
+    Ok(())
+  }
+
+  /// Puts `entry` in the place of the last two.
+  fn replace_last_pair(&mut self, entry: (ChainingValue, u8)) -> Result<(), LogError> {
+    self.len = self.len.checked_sub(2).ok_or(LogError::TooLarge)?;
+    self.push(entry)
+  }
+}
+
+/// The bytes of the chunk a stream stands in, held in place as [`CvStack`] is.
+#[derive(Debug)]
+struct PartialChunk {
+  bytes: [u8; blake3::CHUNK_LEN],
+  len: usize,
+}
+
+impl PartialChunk {
+  fn new() -> Self {
+    Self {
+      bytes: [0u8; blake3::CHUNK_LEN],
+      len: 0,
+    }
+  }
+
+  fn as_slice(&self) -> &[u8] {
+    self.bytes.get(..self.len).unwrap_or(&[])
+  }
+
+  fn is_full(&self) -> bool {
+    self.len == blake3::CHUNK_LEN
+  }
+
+  /// Takes the chunk's next `bytes`, refused where they do not fit it.
+  fn extend(&mut self, bytes: &[u8]) -> Result<(), LogError> {
+    let end = self
+      .len
+      .checked_add(bytes.len())
+      .ok_or(LogError::TooLarge)?;
+    let place = self.bytes.get_mut(self.len..end);
+    place.ok_or(LogError::TooLarge)?.copy_from_slice(bytes);
+    self.len = end;
+    Ok(())
+  }
+}
+
 /// A streaming BLAKE3 tree in one [`TreeMode`], taking raw bytes and whole subtrees' chaining values
 /// in stream order, bit-for-bit equivalent to `blake3::Hasher` with zero panics.
 ///
@@ -984,25 +1059,27 @@ fn next_aligned_subtree_take(pos: u64, available: usize) -> Result<usize, LogErr
 /// using lazy equal-pair collapsing: equal-level sibling pairs at the top of the stack are merged
 /// strictly *before* any subsequent subtree, byte, or partial tail arrives, so the top-most root
 /// parent merge is never prematurely folded as a non-root node.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug)]
 struct SubtreeStack {
   mode: TreeMode,
-  stack: Vec<(ChainingValue, u8)>,
+  stack: CvStack,
   total_bytes: u64,
-  partial_chunk: Vec<u8>,
+  partial_chunk: PartialChunk,
 }
 
 impl SubtreeStack {
   fn new(mode: TreeMode) -> Self {
     Self {
       mode,
-      ..Self::default()
+      stack: CvStack::new(),
+      total_bytes: 0,
+      partial_chunk: PartialChunk::new(),
     }
   }
 
   /// Whether a whole subtree may come next: the stream stands on a chunk boundary.
   fn at_chunk_boundary(&self) -> bool {
-    self.partial_chunk.is_empty() || self.partial_chunk.len() == blake3::CHUNK_LEN
+    self.partial_chunk.len == 0 || self.partial_chunk.is_full()
   }
 
   /// Counts `added` more bytes of the stream.
@@ -1021,7 +1098,7 @@ impl SubtreeStack {
     subtrees: &[(ChainingValue, u8)],
     len: usize,
   ) -> Result<(), LogError> {
-    if self.partial_chunk.len() == blake3::CHUNK_LEN {
+    if self.partial_chunk.is_full() {
       self.flush_partial_chunk()?;
     }
     for &(cv, level) in subtrees {
@@ -1038,10 +1115,10 @@ impl SubtreeStack {
     self.fill_partial_chunk(&mut bytes)?;
     self.push_full_subtrees(&mut bytes)?;
     if !bytes.is_empty() {
-      if self.partial_chunk.len() == blake3::CHUNK_LEN {
+      if self.partial_chunk.is_full() {
         self.flush_partial_chunk()?;
       }
-      self.partial_chunk.extend_from_slice(bytes);
+      self.partial_chunk.extend(bytes)?;
       self.advance(bytes.len())?;
     }
     Ok(())
@@ -1050,19 +1127,19 @@ impl SubtreeStack {
   /// Completes any buffered partial chunk from the front of `bytes`, flushing it as a complete
   /// chunk CV whenever bytes still remain after it.
   fn fill_partial_chunk(&mut self, bytes: &mut &[u8]) -> Result<(), LogError> {
-    if self.partial_chunk.is_empty() {
+    if self.partial_chunk.len == 0 {
       return Ok(());
     }
-    if self.partial_chunk.len() == blake3::CHUNK_LEN {
+    if self.partial_chunk.is_full() {
       return self.flush_partial_chunk();
     }
-    let room = blake3::CHUNK_LEN.saturating_sub(self.partial_chunk.len());
+    let room = blake3::CHUNK_LEN.saturating_sub(self.partial_chunk.len);
     let take = bytes.len().min(room);
     let (head, tail) = bytes.split_at_checked(take).ok_or(LogError::TooLarge)?;
-    self.partial_chunk.extend_from_slice(head);
+    self.partial_chunk.extend(head)?;
     self.advance(take)?;
     *bytes = tail;
-    if self.partial_chunk.len() == blake3::CHUNK_LEN && !bytes.is_empty() {
+    if self.partial_chunk.is_full() && !bytes.is_empty() {
       self.flush_partial_chunk()?;
     }
     Ok(())
@@ -1090,93 +1167,120 @@ impl SubtreeStack {
       .total_bytes
       .checked_sub(CHUNK_LEN_U64)
       .ok_or(LogError::TooLarge)?;
-    let cv = hash_aligned_subtree_cv(&self.mode, offset, &self.partial_chunk)?;
-    self.partial_chunk.clear();
+    let cv = hash_aligned_subtree_cv(&self.mode, offset, self.partial_chunk.as_slice())?;
+    self.partial_chunk.len = 0;
     self.push_complete_cv(cv, 0)
   }
 
   /// Collapses any equal-level sibling pairs at the top of `self.stack`, then pushes `(cv, level)`.
   fn push_complete_cv(&mut self, cv: ChainingValue, level: u8) -> Result<(), LogError> {
-    self.collapse_equal_pairs();
-    if let Some(&(_, top_level)) = self.stack.last()
+    self.collapse_equal_pairs()?;
+    if let Some(&(_, top_level)) = self.stack.as_slice().last()
       && level > top_level
     {
       return Err(LogError::OutOfOrder(
         "BLAKE3 subtree level exceeds stack alignment",
       ));
     }
-    if self.stack.len() >= MAX_CV_STACK_DEPTH {
-      return Err(LogError::TooLarge);
-    }
-    self.stack.push((cv, level));
-    Ok(())
+    self.stack.push((cv, level))
   }
 
   /// Merges equal-level sibling pairs at the top of `self.stack` into non-root parent CVs.
-  fn collapse_equal_pairs(&mut self) {
-    while let [.., (_, left_level), (_, right_level)] = self.stack.as_slice() {
-      if left_level != right_level {
-        break;
-      }
-      let Some((right_cv, _)) = self.stack.pop() else {
-        break;
-      };
-      let Some((left_cv, level)) = self.stack.pop() else {
-        break;
-      };
-      let parent = merge_subtrees_non_root(&left_cv, &right_cv, self.mode.merging());
-      self.stack.push((parent, level.saturating_add(1)));
+  fn collapse_equal_pairs(&mut self) -> Result<(), LogError> {
+    while let [.., left, right] = self.stack.as_slice()
+      && let Some(parent) = self.parent_of_pair(left, right)
+    {
+      self.stack.replace_last_pair(parent)?;
     }
+    Ok(())
   }
 
-  /// Finalizes the tree's root, its last bytes being `tail_cv`'s where a digested tail ended it.
-  fn finalize(mut self, tail_cv: Option<ChainingValue>) -> Result<Identity, LogError> {
-    if self.stack.is_empty() && tail_cv.is_none() {
-      let mut only_chunk = self.mode.hasher();
-      only_chunk.update(&self.partial_chunk);
-      return Ok(*only_chunk.finalize().as_bytes());
-    }
-    let mut right = self.take_rightmost_cv(tail_cv)?;
-    while self.stack.len() > 1 {
-      let Some((left, _)) = self.stack.pop() else {
-        break;
-      };
-      right = merge_subtrees_non_root(&left, &right, self.mode.merging());
-    }
-    let (left, _) = self.stack.pop().ok_or(LogError::OutOfOrder(
-      "incomplete BLAKE3 chaining-value stack",
-    ))?;
-    Ok(*merge_subtrees_root(&left, &right, self.mode.merging()).as_bytes())
+  /// The parent of two neighbouring subtrees of one level, which is never the root; `None` where their
+  /// levels differ.
+  fn parent_of_pair(
+    &self,
+    (left_cv, left_level): &(ChainingValue, u8),
+    (right_cv, right_level): &(ChainingValue, u8),
+  ) -> Option<(ChainingValue, u8)> {
+    (left_level == right_level).then(|| {
+      let parent = merge_subtrees_non_root(left_cv, right_cv, self.mode.merging());
+      (parent, left_level.saturating_add(1))
+    })
   }
 
-  /// Pops or computes the rightmost subtree chaining value for [`Self::finalize`].
-  fn take_rightmost_cv(
-    &mut self,
-    tail_cv: Option<ChainingValue>,
-  ) -> Result<ChainingValue, LogError> {
-    if let Some(tail) = tail_cv {
-      return Ok(tail);
+  /// The root of the tree so far, its last bytes being `tail_cv`'s where a digested tail ended it. The
+  /// stream may go on after it.
+  fn finalize(&self, tail_cv: Option<ChainingValue>) -> Result<Identity, LogError> {
+    let Some((top, below)) = self.stack.as_slice().split_last() else {
+      return self.finalize_only_chunk(tail_cv);
+    };
+    let tail = match tail_cv {
+      Some(cv) => Some(cv),
+      None => self.partial_cv()?,
+    };
+    let Some(tail) = tail else {
+      return self.merge_to_root(below, top.0);
+    };
+    let (mut top, mut below) = (*top, below);
+    while let Some((left, rest)) = below.split_last()
+      && let Some(parent) = self.parent_of_pair(left, &top)
+    {
+      (top, below) = (parent, rest);
     }
-    if !self.partial_chunk.is_empty() {
-      self.collapse_equal_pairs();
-      let partial = u64::try_from(self.partial_chunk.len()).map_err(|_| LogError::TooLarge)?;
-      let offset = self
-        .total_bytes
-        .checked_sub(partial)
-        .ok_or(LogError::TooLarge)?;
-      return hash_aligned_subtree_cv(&self.mode, offset, &self.partial_chunk);
+    if below.is_empty() {
+      return Ok(self.root_of(&top.0, &tail));
     }
-    self
-      .stack
-      .pop()
-      .map(|(cv, _)| cv)
-      .ok_or(LogError::OutOfOrder("empty BLAKE3 chaining-value stack"))
+    let right = merge_subtrees_non_root(&top.0, &tail, self.mode.merging());
+    self.merge_to_root(below, right)
+  }
+
+  /// The root of a stream of one chunk at most, which has no chaining value of its own.
+  fn finalize_only_chunk(&self, tail_cv: Option<ChainingValue>) -> Result<Identity, LogError> {
+    if tail_cv.is_some() {
+      return Err(INCOMPLETE_CV_STACK);
+    }
+    let mut only_chunk = self.mode.hasher();
+    only_chunk.update(self.partial_chunk.as_slice());
+    Ok(*only_chunk.finalize().as_bytes())
+  }
+
+  /// The chaining value of the chunk the stream stands in, if it holds any byte.
+  fn partial_cv(&self) -> Result<Option<ChainingValue>, LogError> {
+    let partial = self.partial_chunk.as_slice();
+    if partial.is_empty() {
+      return Ok(None);
+    }
+    let held = u64::try_from(partial.len()).map_err(|_| LogError::TooLarge)?;
+    let offset = self
+      .total_bytes
+      .checked_sub(held)
+      .ok_or(LogError::TooLarge)?;
+    hash_aligned_subtree_cv(&self.mode, offset, partial).map(Some)
+  }
+
+  /// Merges `right`, the stream's last subtree, with the subtrees before it from the last back to the
+  /// first, whose merge is the root.
+  fn merge_to_root(
+    &self,
+    before: &[(ChainingValue, u8)],
+    mut right: ChainingValue,
+  ) -> Result<Identity, LogError> {
+    let ((first, _), rest) = before.split_first().ok_or(INCOMPLETE_CV_STACK)?;
+    for (left, _) in rest.iter().rev() {
+      right = merge_subtrees_non_root(left, &right, self.mode.merging());
+    }
+    Ok(self.root_of(first, &right))
+  }
+
+  /// The root whose children are `left` and `right`.
+  fn root_of(&self, left: &ChainingValue, right: &ChainingValue) -> Identity {
+    *merge_subtrees_root(left, right, self.mode.merging()).as_bytes()
   }
 }
 
 /// One keyed section's plain BLAKE3 (its `P` row's identity), taking raw bytes ([`Self::update`]) and
 /// pre-digested [`PreDigestedSlab`] chaining values ([`Self::push_predigested`]).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct PlainBlake3CvStack {
   tree: SubtreeStack,
   whole_root: Option<Identity>,
@@ -1186,7 +1290,11 @@ pub(crate) struct PlainBlake3CvStack {
 impl PlainBlake3CvStack {
   /// Creates an empty plain BLAKE3 accumulator.
   pub(crate) fn new() -> Self {
-    Self::default()
+    Self {
+      tree: SubtreeStack::new(TreeMode::Plain),
+      whole_root: None,
+      final_tail_cv: None,
+    }
   }
 
   /// Validates that `plain`, a slab of `len` bytes at `slab_offset`, can be pushed onto this
@@ -1243,7 +1351,6 @@ impl PlainBlake3CvStack {
       PlainDigest::Subtrees { complete, tail_cv } => {
         self.tree.push_subtrees(complete, len)?;
         if tail_cv.is_some() {
-          self.tree.collapse_equal_pairs();
           self.final_tail_cv = *tail_cv;
         }
       }
@@ -1273,8 +1380,9 @@ impl PlainBlake3CvStack {
 
 /// An open record's keyed BLAKE3 identity (by the store's seal), taking the record's own bytes
 /// ([`Self::update`]) and the whole chunks a slab's [`IdentityForest`] covers
-/// ([`Self::push_forest`]), bit-for-bit what `blake3::Hasher::new_keyed` makes of the same stream.
-#[derive(Clone, Debug)]
+/// ([`Self::push_forest`]), bit-for-bit what `blake3::Hasher::new_keyed` makes of the same stream. It
+/// takes nothing from the heap, opened or finalized, as `blake3::Hasher` does not.
+#[derive(Debug)]
 pub(crate) struct KeyedBlake3CvStack {
   tree: SubtreeStack,
 }
@@ -1309,7 +1417,9 @@ impl KeyedBlake3CvStack {
         "a pre-digested slab's identity chunks past the record's place",
       ));
     }
-    Ok(())
+    let added = u64::try_from(bytes.len()).map_err(|_| LogError::TooLarge)?;
+    let past = self.position().checked_add(added);
+    past.map(|_| ()).ok_or(LogError::TooLarge)
   }
 
   /// Takes the stream's next `bytes` by the whole chunks `forest` covers of them: hashes only the
@@ -1334,7 +1444,7 @@ impl KeyedBlake3CvStack {
 
   /// The identity of the stream so far.
   pub(crate) fn finalize(&self) -> Result<Identity, LogError> {
-    self.tree.clone().finalize(None)
+    self.tree.finalize(None)
   }
 }
 
@@ -1380,7 +1490,9 @@ mod tests {
   /// Pushes `slab`'s plain digest, as its open section does.
   fn push(stack: &mut PlainBlake3CvStack, slab: &PreDigestedSlab) -> Result<(), StoreError> {
     let SectionDigests::Keyed { plain, .. } = slab.digests() else {
-      panic!("a keyed section's slab carries its digests");
+      return Err(StoreError::Log(LogError::OutOfOrder(
+        "a keyed section's slab without its digests",
+      )));
     };
     stack.push_predigested(plain, (slab.slab_offset(), slab.len()))
   }
@@ -1661,6 +1773,32 @@ mod tests {
       identity.finalize().unwrap(),
       keyed_oracle(seal, &[&[7u8; 105], &body])
     );
+  }
+
+  /// W13.2-C2 R1 P4 8: Do: check a forest at a stream's last chunk before `u64::MAX`, its bytes ending
+  /// past it, as the log does before it writes them. Expect: refused `TooLarge`, before a byte is taken.
+  #[test]
+  fn identity_forest_past_the_last_offset_is_refused_before_it_is_taken() {
+    let last_chunk = u64::MAX - (CHUNK_LEN_U64 - 1);
+    let mut identity = KeyedBlake3CvStack::new(Seal([0x2Du8; SEAL_BYTES]));
+    identity.tree.total_bytes = last_chunk;
+    let forest = IdentityForest {
+      stream_offset: last_chunk,
+      lead_len: 0,
+      covered_len: 0,
+      subtrees: Vec::new(),
+    };
+    let refused = identity.validate_forest(&[7u8; blake3::CHUNK_LEN], &forest);
+    assert!(matches!(refused, Err(LogError::TooLarge)));
+    let fits = identity.validate_forest(&[7u8; blake3::CHUNK_LEN - 1], &forest);
+    assert!(fits.is_ok());
+  }
+
+  /// W13.2-C2 R1 P3 6: Do: ask whether a record's identity stream owns anything to let go. Expect: no,
+  /// so opening, filling and finalizing one takes nothing from the heap.
+  #[test]
+  fn a_records_identity_stream_owns_no_heap() {
+    assert!(!core::mem::needs_drop::<KeyedBlake3CvStack>());
   }
 
   /// Do: format [`PreDigestContext`] and [`PreDigestedSlab`] with `{:?}` and `{:#?}`. Expect:

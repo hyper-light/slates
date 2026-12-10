@@ -68,11 +68,11 @@ use crate::digest::{
   PrecomputedBlocks, SectionDigests, SectionPlace, is_predigestable, record_predigested_slab_bytes,
 };
 use crate::log::{
-  AnchorFacts, Appending, BoundaryHint, ChangesetLog, GroupStart, HEADER_BYTES, Header, Located,
-  LogAnchor, LogError, MIN_RECORD_BYTES, PREV_ID_BYTES, SEAL_BYTES, SEAL_PREAMBLE_BYTES,
-  SECTION_HEAD_BYTES, Seal, SealPreamble, Section, SectionCrc, SectionKind, SyncPolicy,
-  TRAILER_BYTES, Tool, decode_seal_preamble, encode_seal_preamble, has_valid_record_at, id_prefix,
-  sections_in, verified_identity_of_section, verify_record_boundary_at, verify_seal_matches_log,
+  AnchorFacts, Appending, BoundaryHint, ChangesetLog, HEADER_BYTES, Header, Located, LogAnchor,
+  LogError, MIN_RECORD_BYTES, PREV_ID_BYTES, SEAL_BYTES, SEAL_PREAMBLE_BYTES, SECTION_HEAD_BYTES,
+  Seal, SealPreamble, Section, SectionCrc, SectionKind, SyncPolicy, TRAILER_BYTES, Tool,
+  decode_seal_preamble, encode_seal_preamble, has_valid_record_at, id_prefix, sections_in,
+  verified_identity_of_section, verify_record_boundary_at, verify_seal_matches_log,
 };
 use crate::staging::{Identity, Staging};
 use crate::texts::{Form, Place};
@@ -431,8 +431,12 @@ struct StoreIndexState {
   shared_payloads: std::collections::HashSet<Identity>,
   /// The changes the operation in flight made, each with what undoes it, so an operation whose
   /// rows are staged ([`StagedRows`]) and refused leaves memory as its rows: as it was. Cleared
-  /// when an operation settles ([`Self::settle`]), so it holds one operation's changes at most.
+  /// when an operation settles ([`Self::settle`]), so it holds one operation's changes at most, or
+  /// those of one commit group's landings.
   undo: Vec<IndexUndo>,
+  /// How many of `undo`'s first changes are an open commit group's landings', which its flush keeps or
+  /// undoes together ([`Self::end_group`]): a landing's own settling leaves them as they are.
+  grouped: usize,
   /// Sticky flag set whenever [`apply_prepared_record_rows`] retired a replaced changeset via
   /// [`forget_replaced_changeset`], drained by `Store::{commit_landing_with,sync,applied}` to
   /// invalidate `verified_block`.
@@ -457,21 +461,44 @@ impl StoreIndexState {
   /// first, when it was refused.
   fn settle<T>(&mut self, ran: Result<T, StoreError>) -> Result<T, StoreError> {
     if ran.is_err() {
-      while let Some(step) = self.undo.pop() {
-        match step {
-          IndexUndo::Anchor(anchor) => self.anchor = anchor,
-          IndexUndo::SharedInserted(id) => {
-            self.shared_payloads.remove(&id);
-          }
-          IndexUndo::SharedRemoved(id) => {
-            self.shared_payloads.insert(id);
-          }
-          IndexUndo::Watch(repository, reverse) => self.watches.apply_delta(repository, &reverse),
+      self.undo_to_group();
+    }
+    self.undo.truncate(self.grouped);
+    ran
+  }
+
+  /// Undoes, last first, every change but an open commit group's earlier landings'.
+  fn undo_to_group(&mut self) {
+    while self.undo.len() > self.grouped {
+      match self.undo.pop() {
+        Some(IndexUndo::Anchor(anchor)) => self.anchor = anchor,
+        Some(IndexUndo::SharedInserted(id)) => {
+          self.shared_payloads.remove(&id);
         }
+        Some(IndexUndo::SharedRemoved(id)) => {
+          self.shared_payloads.insert(id);
+        }
+        Some(IndexUndo::Watch(repository, reverse)) => {
+          self.watches.apply_delta(repository, &reverse);
+        }
+        None => return,
       }
     }
+  }
+
+  /// Ends a landing of the open commit group: its changes are the group's, for its flush to settle.
+  fn join_group(&mut self) {
+    self.grouped = self.undo.len();
+  }
+
+  /// Ends the open commit group: its landings' changes are kept where they were `flushed`, and undone
+  /// where not.
+  fn end_group(&mut self, flushed: bool) {
+    self.grouped = 0;
+    if !flushed {
+      self.undo_to_group();
+    }
     self.undo.clear();
-    ran
   }
 
   fn watches(&self) -> &crate::texts::UnhealthyWatches {
@@ -737,58 +764,33 @@ struct BufferedLanding {
   located: Located,
   data: PendingRowData,
   bytes: usize,
-  /// `true` for landings that entered via the buffered path (counted in
-  /// `buffered_landings_synced`); `false` for a trailing synchronous landing drained alongside a
-  /// buffered batch under one barrier.
-  was_buffered: bool,
 }
 
 impl BufferedLanding {
-  fn prepared(located: Located, prepared: PreparedRecordRows, was_buffered: bool) -> Self {
+  fn prepared(located: Located, prepared: PreparedRecordRows) -> Self {
     let bytes = Self::estimate_bytes(&prepared);
     Self {
       located,
       data: PendingRowData::Prepared(prepared),
       bytes,
-      was_buffered,
     }
   }
 
-  fn keyed_only(located: Located, keyed: Vec<KnownKeyedSection>, was_buffered: bool) -> Self {
+  fn keyed_only(located: Located, keyed: Vec<KnownKeyedSection>) -> Self {
     let bytes = Self::estimate_keyed_bytes(&keyed);
     Self {
       located,
       data: PendingRowData::Keyed(keyed),
       bytes,
-      was_buffered,
     }
   }
 
-  fn from_log(located: Located, was_buffered: bool) -> Self {
+  fn from_log(located: Located) -> Self {
     Self {
       located,
       data: PendingRowData::FromLog,
       bytes: size_of::<Self>(),
-      was_buffered,
     }
-  }
-
-  /// The fewest bytes a landing of `sections` (each its kind and length) can hold in the queue: its
-  /// [`PendingRowData::Keyed`] form, what [`Self::estimate_keyed_bytes`] counts once it is written.
-  fn least_bytes(sections: impl Iterator<Item = (SectionKind, usize)>) -> usize {
-    sections
-      .filter(|(kind, _)| kind.keyed())
-      .map(|(_, len)| {
-        let blocks = if len > PIECE_BYTES {
-          len.div_ceil(PIECE_BYTES)
-        } else {
-          0
-        };
-        blocks
-          .saturating_mul(size_of::<Identity>())
-          .saturating_add(size_of::<KnownKeyedSection>())
-      })
-      .fold(size_of::<Self>(), usize::saturating_add)
   }
 
   fn estimate_keyed_bytes(keyed: &[KnownKeyedSection]) -> usize {
@@ -822,17 +824,18 @@ impl BufferedLanding {
 /// so `Store::checkpoint`, `Store::record_grant`, `Store::scrub`, and un-synced checkpoints never
 /// persist `rows`, `A`, or `applied` past `durable_end` (S4 / A-904).
 ///
-/// A durable landing whose rows the engine refused stays queued, for the next flush to try again,
-/// while the landings after it are applied ([`drain_pending_entries`]). The fence stays before it,
-/// and no checkpoint runs while rows past the fence are in the engine
-/// ([`Self::applied_past_fence`]): a replay from that fence judges each record's rows at the
+/// A buffered landing was answered before its rows were judged, so one whose rows the engine refuses,
+/// durable by then, stays queued for the next flush to try again, and so do the later ones of its
+/// repository, which were judged over it; other repositories' are applied ([`drain_pending_entries`]).
+/// The fence stays before the first one left, and no checkpoint runs while rows past the fence are in
+/// the engine ([`Self::applied_past_fence`]): a replay from that fence judges each record's rows at the
 /// record's own end ([`replay_one_record`]), so a later record's rows would refuse the open.
 #[derive(Debug, Default)]
 struct PendingBuffered {
   entries: std::collections::VecDeque<BufferedLanding>,
   bytes: usize,
   fence: Option<(u64, Option<LogAnchor>)>,
-  /// The furthest end of a record applied from this queue.
+  /// The furthest end of a record applied from this queue, or past a landing left in it.
   applied_end: u64,
 }
 
@@ -878,6 +881,21 @@ impl PendingBuffered {
     Some(entry)
   }
 
+  /// Whether a landing of the queue is not durable yet: any other was left by a flush whose drain
+  /// refused its rows.
+  fn awaits_flush<F: BlockFile>(&self, log: &ChangesetLog<F>) -> bool {
+    let last = self.entries.back();
+    last.is_some_and(|entry| entry.located.end() > log.durable_end())
+  }
+
+  /// Notes the rows of synchronous landings up to log offset `end` applied, past any landing left in
+  /// the queue.
+  fn note_applied_to(&mut self, end: u64) {
+    if !self.entries.is_empty() {
+      self.applied_end = self.applied_end.max(end);
+    }
+  }
+
   /// Notes `located` applied; the fence moves past it only where no entry before it is `kept`.
   fn note_applied(&mut self, located: &Located, kept: &[BufferedLanding]) {
     self.applied_end = self.applied_end.max(located.end());
@@ -897,28 +915,15 @@ impl PendingBuffered {
     }
   }
 
-  /// Lets every entry at or past log offset `from` go: a commit group's, its flush refused.
-  fn let_go_from(&mut self, from: u64) {
-    while let Some(last) = self.entries.back()
-      && last.located.offset >= from
-    {
-      self.bytes = self.bytes.saturating_sub(last.bytes);
-      self.entries.pop_back();
-    }
-    if self.entries.is_empty() {
-      self.fence = None;
-    }
-  }
-
   /// Where log places may lie while `located`'s rows are applied: up to the record itself, or past
   /// it where a later record was applied first.
-  fn bounds_for(&self, located: &Located, preamble_len: u64) -> LogBounds {
+  fn bounds_for(&self, located: &Located) -> Result<LogBounds, StoreError> {
     let pre_end = located.offset.max(self.applied_end);
-    LogBounds {
-      preamble_len,
+    Ok(LogBounds {
+      preamble_len: u64::try_from(SEAL_PREAMBLE_BYTES).map_err(|_| LogError::TooLarge)?,
       pre_end,
       new_end: located.end().max(pre_end),
-    }
+    })
   }
 
   /// Whether the engine holds rows of a record past the checkpoint fence.
@@ -933,88 +938,178 @@ impl PendingBuffered {
   }
 }
 
-/// How a landing joins the queue the next flush drains.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Joining {
-  /// Answered before any flush ([`Store::land_buffered`]), so it must fit the queue's budget.
-  Buffered,
-  /// Behind another in its commit group, so it must fit too: refused, it can wait for the next.
-  GroupPeer,
-  /// The landing the flush is for: a group's first, or the one closing a buffered batch. Its rows
-  /// are the request's own, already held, and leave with that flush, so no budget refuses it.
-  Flushing,
+/// What the engine held under each key a commit group's landings wrote, as it was before the first of
+/// them wrote it. A group's rows reach the engine as each landing is written, so the next is judged
+/// over them as it would be alone, and reach no checkpoint before the group's flush: that flush
+/// refused, the rows are put back as they were ([`Self::take_back`]).
+#[derive(Debug, Default)]
+struct RowJournal {
+  before: std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+  /// The bytes of `before`'s keys and rows.
+  bytes: usize,
 }
 
-/// Synchronous landings made durable by one flush ([`Store::open_group`]): each is written as a
-/// buffered landing is ([`Store::land_in_group`], [`Store::commit_landing_in_group`]) and answered
-/// only after [`Store::flush_group`].
+impl RowJournal {
+  /// Notes what `rows` holds under `key`, where the group has not written it yet.
+  fn note(
+    &mut self,
+    rows: &mut dyn RowStore,
+    key: &[u8],
+  ) -> Result<(), mantle_engine::error::Error> {
+    if self.before.contains_key(key) {
+      return Ok(());
+    }
+    let mut held = Vec::new();
+    let held = rows.get(key, &mut held)?.then_some(held);
+    let added = key.len().saturating_add(held.as_ref().map_or(0, Vec::len));
+    self.bytes = self.bytes.saturating_add(added);
+    self.before.insert(key.to_vec(), held);
+    Ok(())
+  }
+
+  /// Puts every row back as it was, all or none, folding the memtable into the trunk once where the
+  /// engine wants extents for it.
+  fn take_back<F: BlockFile>(&self, rows: &mut ShardDb<F>) -> Result<(), StoreError> {
+    let prepared = match rows.prepare_batch(&self.before) {
+      Err(error) if error.wants_extents() => {
+        if !fold_memtable(rows)? {
+          return Err(error.into());
+        }
+        rows.prepare_batch(&self.before)?
+      }
+      prepared => prepared?,
+    };
+    Ok(rows.commit_batch(prepared, &self.before)?)
+  }
+}
+
+/// The staged rows of a commit group's landing, each key's row noted in the group's journal before the
+/// group first writes it.
+struct JournaledRows<'r, 'a, F: BlockFile> {
+  staged: &'r mut StagedRows<'a, F>,
+  journal: &'r mut RowJournal,
+}
+
+impl<F: BlockFile> RowStore for JournaledRows<'_, '_, F> {
+  fn get(&mut self, key: &[u8], value: &mut Vec<u8>) -> Result<bool, mantle_engine::error::Error> {
+    self.staged.get(key, value)
+  }
+
+  fn put(&mut self, key: &[u8], value: &[u8]) -> Result<(), mantle_engine::error::Error> {
+    self.journal.note(self.staged, key)?;
+    self.staged.put(key, value)
+  }
+
+  fn delete(&mut self, key: &[u8]) -> Result<(), mantle_engine::error::Error> {
+    self.journal.note(self.staged, key)?;
+    self.staged.delete(key)
+  }
+
+  fn scan(
+    &mut self,
+    from: &[u8],
+    end: Option<&[u8]>,
+    limit: usize,
+    out: &mut Rows,
+    next: &mut Vec<u8>,
+  ) -> Result<bool, mantle_engine::error::Error> {
+    self.staged.scan(from, end, limit, out, next)
+  }
+
+  fn payload_bounds_for(&self, key: &[u8]) -> Option<(u64, u64)> {
+    self.staged.payload_bounds_for(key)
+  }
+}
+
+/// Synchronous landings made durable by one flush ([`Store::open_group`]). Each is judged whole before
+/// its commit mark is written, as a landing alone is ([`commit_prepared_landing_in`]): one refused
+/// leaves nothing in the log or the engine, and the rest go on. They are answered only after
+/// [`Store::flush_group`].
 #[derive(Debug)]
 pub(crate) struct CommitGroup {
-  start: GroupStart,
   /// The group's first landing, once one joined.
   first: Option<Located>,
+  journal: RowJournal,
+  /// Each repository with a landing refused, in the group or buffered before it, and its first refusal:
+  /// owed to the repository's later landings, which were judged over the one refused.
+  refused: std::collections::HashMap<u128, StoreError>,
+  /// The first refusal of a landing buffered before the group: owed to its syncs.
+  unapplied: Option<StoreError>,
+  /// Why the group cannot be flushed: every request it is offered is refused so.
+  broken: Option<StoreError>,
+  /// The store's count of corrupt rows skipped, before the group's landings.
+  skipped_before: u64,
 }
 
 impl CommitGroup {
-  /// Lets the group's landings go, its flush refused: out of the queue, so no later drain applies
-  /// them, and out of the log, so nothing reads them back.
-  fn let_go<F: BlockFile>(&self, log: &mut ChangesetLog<F>, pending: &mut PendingBuffered) {
-    if let Some(first) = &self.first {
-      pending.let_go_from(first.offset);
-      log.abandon_group(self.start, first);
+  fn new(skipped_before: u64) -> Self {
+    Self {
+      first: None,
+      journal: RowJournal::default(),
+      refused: std::collections::HashMap::new(),
+      unapplied: None,
+      broken: None,
+      skipped_before,
     }
+  }
+
+  /// The memory the group holds for its landings until its flush.
+  pub(crate) fn held_bytes(&self) -> usize {
+    self.journal.bytes
+  }
+
+  /// Refuses a sync the group cannot answer: one that cannot be flushed.
+  pub(crate) fn admit_sync(&self) -> Result<(), StoreError> {
+    let broken = self.broken.as_ref();
+    broken.map_or(Ok(()), |error| Err(error.again()))
+  }
+
+  /// Refuses a landing of `repository` before a byte of it is written, where the group cannot be
+  /// flushed or a landing of the repository before it was refused.
+  fn admit(&self, repository: u128) -> Result<(), StoreError> {
+    self.admit_sync()?;
+    let refused = self.refused.get(&repository);
+    refused.map_or(Ok(()), |error| Err(error.again()))
+  }
+
+  /// Notes a landing of `repository` refused; its first refusal is the one owed.
+  fn refuse(&mut self, repository: u128, error: &StoreError) {
+    let owed = self.refused.entry(repository);
+    owed.or_insert_with(|| error.again());
   }
 }
 
-/// A durable landing whose rows the engine refused.
+/// A durable buffered landing whose rows are not applied: the engine refused them, or those of one its
+/// repository landed before it.
 #[derive(Debug)]
 struct Unapplied {
-  offset: u64,
   repository: u128,
-  was_buffered: bool,
   error: StoreError,
 }
 
-impl Unapplied {
-  /// Whether the lander of `located` is owed this refusal: the landing is its own, or one its
-  /// repository buffered before it, which was answered before any flush and which `located` promised
-  /// to make durable and indexed with itself.
-  fn owed_to(&self, located: &Located) -> bool {
-    self.offset == located.offset
-      || (self.was_buffered
-        && self.repository == located.header.repository
-        && self.offset < located.offset)
-  }
-}
-
-/// What one flush did: where it made the log durable to, how long it took, and the landings whose
-/// rows were refused after it.
+/// What one flush did: where it made the log durable to, how long it took, and the first refusal of a
+/// buffered landing it covered, if any.
 #[derive(Debug)]
 pub(crate) struct Flushed {
   end: u64,
   flush_ns: u64,
-  unapplied: Vec<Unapplied>,
+  unapplied: Option<StoreError>,
 }
 
 impl Flushed {
   /// What the lander of `located`, a landing of the flushed group, is answered.
-  pub(crate) fn landing(&self, mut located: Located) -> Result<Located, StoreError> {
-    if let Some(refused) = self
-      .unapplied
-      .iter()
-      .find(|refused| refused.owed_to(&located))
-    {
-      return Err(refused.error.again());
+  pub(crate) fn landing(&self, located: Located) -> Located {
+    Located {
+      flush_ns: self.flush_ns,
+      ..located
     }
-    located.flush_ns = self.flush_ns;
-    Ok(located)
   }
 
-  /// What a [`Store::sync`] asked in the group is answered: the durable end, or the refusal of a
-  /// buffered landing it covered. A synchronous landing's refusal is its own lander's.
+  /// What a [`Store::sync`] asked in the group is answered, as one alone is: the durable end, or the
+  /// refusal of a buffered landing it covered.
   pub(crate) fn barrier(&self) -> Result<u64, StoreError> {
-    let refused = self.unapplied.iter().find(|refused| refused.was_buffered);
-    refused.map_or(Ok(self.end), |refused| Err(refused.error.again()))
+    let refused = self.unapplied.as_ref();
+    refused.map_or(Ok(self.end), |error| Err(error.again()))
   }
 }
 
@@ -1131,6 +1226,9 @@ pub struct Store {
   /// Count of `sync_data` barriers executed on [`LOG_FILE`] during `Store::open` for `SLSE`
   /// preamble creation or repair (1 on fresh open or preamble repair, 0 on clean reopen).
   preamble_sync_barriers: u64,
+  /// The rows a commit group's refused landings left in the engine, where it refused to take them back
+  /// ([`Store::settle_rows`]): nothing is read, landed or checkpointed until it has.
+  rows_owed: Option<RowJournal>,
   /// Unhealthy-row watches and shared-payload tracking, persisted in step as the sparse `W` and
   /// `D` rows (both empty for healthy single-owner stores). `D` is a sound superset of the payloads
   /// shared now: a share is dropped when the payload's own `P` row is deleted, and re-derived by a
@@ -1290,7 +1388,7 @@ impl BlockDigestAccumulator {
 #[derive(Debug)]
 enum SectionPlainHasher {
   Native(Box<blake3::Hasher>),
-  PreDigest(PlainBlake3CvStack),
+  PreDigest(Box<PlainBlake3CvStack>),
 }
 
 impl SectionPlainHasher {
@@ -1350,7 +1448,7 @@ struct OpenKeyedSection {
   len: u64,
   predigest_token: Option<u64>,
   hasher: SectionPlainHasher,
-  blocks: Option<BlockDigestAccumulator>,
+  blocks: Option<Box<BlockDigestAccumulator>>,
 }
 
 /// An unkeyed section ([`SectionKind::Names`]) being streamed as pre-digested slabs: the context its
@@ -1385,6 +1483,88 @@ impl OpenUnkeyedSection {
 }
 
 impl OpenKeyedSection {
+  /// A section of `len` bytes of `kind` at `offset`, to be hashed natively as its bytes come, or, with
+  /// the `predigest_token` its context was minted with, from pre-digested slabs too.
+  fn new(
+    kind: SectionKind,
+    (offset, len): (u64, u64),
+    seal: [u8; SEAL_BYTES],
+    predigest_token: Option<u64>,
+  ) -> Self {
+    let piece_cap = u64::try_from(PIECE_BYTES).unwrap_or(u64::MAX);
+    let blocks =
+      (len > piece_cap).then(|| Box::new(BlockDigestAccumulator::new(seal, offset, len)));
+    let hasher = match predigest_token {
+      Some(_) => SectionPlainHasher::PreDigest(Box::new(PlainBlake3CvStack::new())),
+      None => SectionPlainHasher::Native(Box::new(blake3::Hasher::new())),
+    };
+    Self {
+      kind,
+      seal: Seal(seal),
+      offset,
+      len,
+      predigest_token,
+      hasher,
+      blocks,
+    }
+  }
+
+  /// Hashes the section's next `bytes`.
+  fn push_bytes(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
+    self.hasher.update(bytes)?;
+    if let Some(blocks) = self.blocks.as_mut() {
+      blocks.update(bytes);
+    }
+    Ok(())
+  }
+
+  /// `slab`'s digests, checked to be this section's and to come next in both its plain BLAKE3 CV stack
+  /// and its block digest accumulator, without mutating state.
+  fn validate<'s>(
+    &self,
+    slab: &'s PreDigestedSlab,
+  ) -> Result<(&'s PlainDigest, &'s PrecomputedBlocks), StoreError> {
+    self.validate_context(slab.context())?;
+    let SectionDigests::Keyed { plain, blocks } = slab.digests() else {
+      return Err(StoreError::Log(LogError::OutOfOrder(
+        "unkeyed pre-digested slab on a keyed section",
+      )));
+    };
+    let place = (slab.slab_offset(), slab.len());
+    self.hasher.validate_predigested(plain, place)?;
+    match (&self.blocks, blocks) {
+      (Some(accumulator), precomputed) => accumulator.validate_precomputed(precomputed)?,
+      (None, PrecomputedBlocks::None) => {}
+      (None, _) => {
+        return Err(StoreError::Log(LogError::OutOfOrder(
+          "multi-piece pre-digested slab on single-piece section",
+        )));
+      }
+    }
+    Ok((plain, blocks))
+  }
+
+  /// Takes `slab`'s digests for the bytes it holds.
+  fn push_predigested(&mut self, slab: &PreDigestedSlab) -> Result<(), StoreError> {
+    let (plain, blocks) = self.validate(slab)?;
+    let place = (slab.slab_offset(), slab.len());
+    self.hasher.push_predigested(plain, place)?;
+    if let Some(accumulator) = self.blocks.as_mut() {
+      accumulator.push_precomputed(blocks, slab.bytes())?;
+    }
+    Ok(())
+  }
+
+  /// Ends the section: its identity and block digests.
+  fn finish(self) -> Result<KnownKeyedSection, StoreError> {
+    Ok(KnownKeyedSection {
+      offset: self.offset,
+      len: self.len,
+      identity: self.hasher.finalize()?,
+      block_digests: self.blocks.map_or_else(Vec::new, |blocks| blocks.finish()),
+    })
+  }
+
   /// Validates that `context` is the one minted for this section.
   fn validate_context(&self, context: &PreDigestContext) -> Result<(), StoreError> {
     if self.predigest_token != Some(context.section_token()) {
@@ -1405,22 +1585,28 @@ impl OpenKeyedSection {
   }
 }
 
-/// The sections of the open landing, followed as their pieces are written: the keyed one under way,
-/// hashed incrementally, and every completed keyed section's identity and multi-piece block digests
-/// in order, or the unkeyed one under way as slabs. The log's open record buffers `Texts` sections
-/// for the pre-commit decode.
+/// The section of the open landing under way, where its bytes are followed as they are written.
+#[derive(Debug)]
+enum OpenSection {
+  /// A keyed section, hashed as it is written.
+  Keyed(OpenKeyedSection),
+  /// An unkeyed section written as pre-digested slabs.
+  Unkeyed(OpenUnkeyedSection),
+}
+
+/// The sections of the open landing, followed as their pieces are written: the one under way, and every
+/// completed keyed section's identity and multi-piece block digests in order. The log's open record
+/// buffers `Texts` sections for the pre-commit decode.
 #[derive(Debug, Default)]
 struct OpenPayloads {
-  /// The unkeyed section being written as pre-digested slabs.
-  unkeyed: Option<OpenUnkeyedSection>,
-  /// The keyed section being written.
-  active: Option<OpenKeyedSection>,
+  /// The section being written, none between sections and while an unkeyed one is written raw.
+  active: Option<OpenSection>,
   /// The completed keyed sections written, in order.
   finished: Vec<KnownKeyedSection>,
 }
 
 impl OpenPayloads {
-  /// Closes any prior keyed section and starts tracking a new serial section when `kind.keyed()`.
+  /// Closes any prior section and starts tracking a new serial section when `kind.keyed()`.
   fn begin_section(
     &mut self,
     kind: SectionKind,
@@ -1428,134 +1614,75 @@ impl OpenPayloads {
     len: u64,
     seal: [u8; SEAL_BYTES],
   ) -> Result<(), StoreError> {
-    self.begin_section_with(kind, offset, len, seal, None)
+    self.end_section()?;
+    if kind.keyed() {
+      let section = OpenKeyedSection::new(kind, (offset, len), seal, None);
+      self.active = Some(OpenSection::Keyed(section));
+    }
+    Ok(())
   }
 
   /// Closes any prior section and starts tracking the pre-digestable section `context` was minted
   /// for, stamped with its monotonic token.
   fn begin_predigest_section(&mut self, context: PreDigestContext) -> Result<(), StoreError> {
-    self.begin_section_with(
-      context.kind(),
-      context.section_offset(),
-      context.section_len(),
-      context.seal().0,
-      Some(context.section_token()),
-    )?;
-    if !context.kind().keyed() {
-      self.unkeyed = Some(OpenUnkeyedSection { context, done: 0 });
-    }
-    Ok(())
-  }
-
-  fn begin_section_with(
-    &mut self,
-    kind: SectionKind,
-    offset: u64,
-    len: u64,
-    seal: [u8; SEAL_BYTES],
-    predigest_token: Option<u64>,
-  ) -> Result<(), StoreError> {
     self.end_section()?;
-    if !kind.keyed() {
-      return Ok(());
-    }
-    let piece_cap = u64::try_from(PIECE_BYTES).unwrap_or(u64::MAX);
-    let blocks = (len > piece_cap).then(|| BlockDigestAccumulator::new(seal, offset, len));
-    let hasher = match predigest_token {
-      Some(_) => SectionPlainHasher::PreDigest(PlainBlake3CvStack::new()),
-      None => SectionPlainHasher::Native(Box::new(blake3::Hasher::new())),
-    };
-    self.active = Some(OpenKeyedSection {
-      kind,
-      seal: Seal(seal),
-      offset,
-      len,
-      predigest_token,
-      hasher,
-      blocks,
+    self.active = Some(if context.kind().keyed() {
+      OpenSection::Keyed(OpenKeyedSection::new(
+        context.kind(),
+        (context.section_offset(), context.section_len()),
+        context.seal().0,
+        Some(context.section_token()),
+      ))
+    } else {
+      OpenSection::Unkeyed(OpenUnkeyedSection { context, done: 0 })
     });
     Ok(())
   }
 
-  /// Feeds `bytes` into the active keyed section's whole-section hasher and multi-piece block
-  /// digest accumulator.
+  /// Feeds `bytes` into the open section: a keyed one's whole-section hasher and multi-piece block
+  /// digest accumulator, or an unkeyed one's cursor.
   fn push_bytes(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
-    if let Some(unkeyed) = self.unkeyed.as_mut() {
-      unkeyed.written(bytes.len());
-    }
-    if let Some(active) = self.active.as_mut() {
-      active.hasher.update(bytes)?;
-      if let Some(blocks) = active.blocks.as_mut() {
-        blocks.update(bytes);
+    match &mut self.active {
+      Some(OpenSection::Keyed(section)) => section.push_bytes(bytes),
+      Some(OpenSection::Unkeyed(section)) => {
+        section.written(bytes.len());
+        Ok(())
       }
+      None => Ok(()),
     }
-    Ok(())
   }
 
   /// Validates that `slab` belongs to the open predigestable section (including exact monotonic
   /// token match) and stands at its cursor, and that a keyed section's slab aligns with both its
   /// plain BLAKE3 CV stack and its block digest accumulator, without mutating state.
   fn validate_predigested(&self, slab: &PreDigestedSlab) -> Result<(), StoreError> {
-    if let Some(unkeyed) = &self.unkeyed {
-      return unkeyed.validate(slab);
-    }
-    let active = self
-      .active
-      .as_ref()
-      .ok_or(StoreError::Log(LogError::OutOfOrder(
-        "pre-digested slab with no active keyed section",
-      )))?;
-    active.validate_context(slab.context())?;
-    let SectionDigests::Keyed { plain, blocks } = slab.digests() else {
-      return Err(StoreError::Log(LogError::OutOfOrder(
-        "unkeyed pre-digested slab on a keyed section",
-      )));
-    };
-    active
-      .hasher
-      .validate_predigested(plain, (slab.slab_offset(), slab.len()))?;
-    match (&active.blocks, blocks) {
-      (Some(accumulator), precomputed) => accumulator.validate_precomputed(precomputed),
-      (None, PrecomputedBlocks::None) => Ok(()),
-      (None, _) => Err(StoreError::Log(LogError::OutOfOrder(
-        "multi-piece pre-digested slab on single-piece section",
+    match &self.active {
+      Some(OpenSection::Keyed(section)) => section.validate(slab).map(|_| ()),
+      Some(OpenSection::Unkeyed(section)) => section.validate(slab),
+      None => Err(StoreError::Log(LogError::OutOfOrder(
+        "pre-digested slab with no predigestable section open",
       ))),
     }
   }
 
-  /// Applies a validated [`PreDigestedSlab`] to the open section: an unkeyed section's cursor, or a
-  /// keyed one's plain BLAKE3 CV stack and block digest accumulator.
+  /// Applies a [`PreDigestedSlab`] to the open section, validated first: an unkeyed section's cursor,
+  /// or a keyed one's plain BLAKE3 CV stack and block digest accumulator.
   fn push_predigested(&mut self, slab: &PreDigestedSlab) -> Result<(), StoreError> {
-    self.validate_predigested(slab)?;
-    if let Some(unkeyed) = self.unkeyed.as_mut() {
-      unkeyed.written(slab.len());
+    match &mut self.active {
+      Some(OpenSection::Keyed(section)) => section.push_predigested(slab),
+      Some(OpenSection::Unkeyed(section)) => {
+        section.validate(slab)?;
+        section.written(slab.len());
+        Ok(())
+      }
+      None => self.validate_predigested(slab),
     }
-    let (Some(active), SectionDigests::Keyed { plain, blocks }) =
-      (self.active.as_mut(), slab.digests())
-    else {
-      return Ok(());
-    };
-    active
-      .hasher
-      .push_predigested(plain, (slab.slab_offset(), slab.len()))?;
-    if let Some(accumulator) = active.blocks.as_mut() {
-      accumulator.push_precomputed(blocks, slab.bytes())?;
-    }
-    Ok(())
   }
 
   /// Ends the section under way, if one is, preserving a keyed one's identity and block digests.
   fn end_section(&mut self) -> Result<(), StoreError> {
-    self.unkeyed = None;
-    if let Some(active) = self.active.take() {
-      self.finished.push(KnownKeyedSection {
-        offset: active.offset,
-        len: active.len,
-        identity: active.hasher.finalize()?,
-        block_digests: active
-          .blocks
-          .map_or_else(Vec::new, BlockDigestAccumulator::finish),
-      });
+    if let Some(OpenSection::Keyed(section)) = self.active.take() {
+      self.finished.push(section.finish()?);
     }
     Ok(())
   }
@@ -1813,6 +1940,7 @@ impl Store {
   /// rows applied ([`Store::applied`]). Any pending buffered landings are synced and indexed first so
   /// direct [`Appending`] commits can never split-brain `rows` or [`PendingBuffered`]'s checkpoint fence.
   pub fn begin(&mut self, header: Header) -> Result<Appending<'_, DeviceFile>, StoreError> {
+    self.settle_rows()?;
     if self.has_pending_buffered() {
       self.sync()?;
     }
@@ -1822,6 +1950,7 @@ impl Store {
   /// Opens a landing whose steps come over many requests (the owner's sliced landing): the record's header written
   /// where the log ends, nothing visible until [`Store::commit_landing`]. Refused while one is open.
   pub fn open_landing(&mut self, header: Header) -> Result<(), StoreError> {
+    self.settle_rows()?;
     if !self.log.is_open() && !self.log.is_sync_failed() {
       let tracked_end = self.pending_buffered.tracked_end(&self.log);
       let buffered_end = self.log.buffered_end();
@@ -1838,6 +1967,11 @@ impl Store {
         )?;
       }
     }
+    self.open_record(header)
+  }
+
+  /// Opens a record with `header` where the log ends, no byte of it kept yet.
+  fn open_record(&mut self, header: Header) -> Result<(), StoreError> {
     self.log.open_record(header)?;
     self.open_payloads = OpenPayloads::default();
     Ok(())
@@ -1911,7 +2045,8 @@ impl Store {
   /// Commits the open landing (one flush) and applies its rows ([`Store::applied`]), writing every
   /// keyed section's `P` row and multi-piece `B` rows from the digests accumulated during
   /// [`Store::landing_part`] with zero log read-back. If earlier buffered landings await
-  /// [`Store::sync`], they become durable and indexed together under the same single flush.
+  /// [`Store::sync`], they become durable and indexed together under the same single flush. Refused,
+  /// whether by its own rows or by those its repository buffered before it, it is never read back.
   pub fn commit_landing(&mut self) -> Result<Located, StoreError> {
     self.commit_landing_with(SyncPolicy::Sync)
   }
@@ -1958,8 +2093,9 @@ impl Store {
   /// [`Store::durable_end`] past all buffered landings, applies every queued buffered landing's
   /// rows into `rows` in exact log order with zero log read-back, and returns the new durable end
   /// offset (S4 / A-904). Refused while any durable landing's rows are refused, its own error the
-  /// answer, the rest applied.
+  /// answer: its repository's later landings wait for it, and other repositories' are applied.
   pub fn sync(&mut self) -> Result<u64, StoreError> {
+    self.settle_rows()?;
     let result = sync_pending_in(
       &mut self.log,
       &mut self.rows,
@@ -1976,6 +2112,31 @@ impl Store {
       self.verified_block.clear();
     }
     result
+  }
+
+  /// [`Store::sync`] for a commit group opening behind buffered landings: each repository with a
+  /// landing's rows refused is noted in `refused`.
+  fn flush_buffered(
+    &mut self,
+    refused: &mut std::collections::HashMap<u128, StoreError>,
+  ) -> Result<Flushed, StoreError> {
+    let flushed = flush_pending_in(
+      &mut self.log,
+      &mut self.rows,
+      (&mut self.pending_buffered, &mut self.applied_spans),
+      (self.page_size, self.memory_budget),
+      &mut self.value,
+      (
+        &mut self.corrupt_rows_skipped,
+        &mut self.index_state,
+        &mut self.buffered_landings_synced,
+      ),
+      refused,
+    );
+    if self.index_state.take_replaced_changeset() {
+      self.verified_block.clear();
+    }
+    flushed
   }
 
   /// Lets the open landing go: the log's end stays where it was, and the next record is written over its bytes.
@@ -2001,6 +2162,7 @@ impl Store {
         "a record is not yet durable",
       )));
     }
+    self.settle_rows()?;
     if self.has_pending_buffered() {
       self.sync()?;
     }
@@ -2066,86 +2228,150 @@ impl Store {
   }
 
   /// Opens a commit group: the synchronous landings joined to it become durable by the one flush of
-  /// [`Store::flush_group`]. Nothing else may land between the two.
-  pub(crate) fn open_group(&self) -> CommitGroup {
-    CommitGroup {
-      start: self.log.group_start(),
-      first: None,
+  /// [`Store::flush_group`]. Nothing else may be asked of the store between the two.
+  ///
+  /// Landings buffered before it are flushed and their rows applied first, so each of the group's is
+  /// judged over them: a refused one is owed to its repository's landings and to the group's syncs,
+  /// and a flush refused here is owed to every request the group is offered, none of them written.
+  pub(crate) fn open_group(&mut self) -> CommitGroup {
+    let mut group = CommitGroup::new(self.corrupt_rows_skipped);
+    if !self.has_pending_buffered() {
+      return group;
     }
+    match self.flush_buffered(&mut group.refused) {
+      Ok(flushed) => group.unapplied = flushed.unapplied,
+      Err(error) => group.broken = Some(error),
+    }
+    group.skipped_before = self.corrupt_rows_skipped;
+    group
   }
 
-  /// Writes a whole landing into `group`, to be answered after [`Store::flush_group`]. Refused by
-  /// the queue's budget ([`StoreError::is_buffered_queue_limit`]) before a byte is written, unless it
-  /// is the group's first, which the budget never refuses.
+  /// Writes a whole landing into `group`, to be answered after [`Store::flush_group`]; refused, nothing
+  /// of it is left, and its repository's later landings in the group are refused with it.
   pub(crate) fn land_in_group(
     &mut self,
     group: &mut CommitGroup,
-    header: Header,
+    mut header: Header,
     sections: &[(SectionKind, Contents<'_>)],
     staging: &Staging,
   ) -> Result<Located, StoreError> {
-    if group.first.is_some() {
-      let lengths = sections
-        .iter()
-        .map(|(kind, contents)| Ok((*kind, resolve_contents(contents, staging)?.len())))
-        .collect::<Result<Vec<_>, StoreError>>()?;
-      self.pending_buffered.check_room(
-        BufferedLanding::least_bytes(lengths.into_iter()),
-        self.pending_memory_budget,
-      )?;
+    group.admit(header.repository)?;
+    let landed = section_count(sections).and_then(|count| {
+      header.sections = count;
+      self.open_record(header)?;
+      self.land_open(sections, staging, |store| {
+        store.commit_landing_in_group(group)
+      })
+    });
+    if let Err(error) = &landed {
+      group.refuse(header.repository, error);
     }
-    self.land_with(header, sections, staging, |store| {
-      store.commit_landing_in_group(group)
-    })
+    landed
   }
 
-  /// Commits the open landing into `group`, to be answered after [`Store::flush_group`].
+  /// Commits the open landing into `group`, to be answered after [`Store::flush_group`]: its rows are
+  /// prepared in the engine over the group's earlier landings' before its commit mark is written, and
+  /// put there after it, so a refusal leaves nothing of it, and is owed to its repository's later
+  /// landings in the group.
   pub(crate) fn commit_landing_in_group(
     &mut self,
     group: &mut CommitGroup,
   ) -> Result<Located, StoreError> {
     self.index_state.settle(Ok(()))?;
-    let joining = match group.first {
-      None => Joining::Flushing,
-      Some(_) => Joining::GroupPeer,
+    let repository = self.log.open_repository();
+    let judged = commit_prepared_landing_in(
+      (&mut self.log, &mut self.rows, &mut self.open_payloads),
+      (self.page_size, self.memory_budget),
+      (
+        &mut self.value,
+        &mut self.corrupt_rows_skipped,
+        &mut self.index_state,
+      ),
+      Some(&mut group.journal),
+    );
+    let (located, prepared) = match judged {
+      Ok(committed) => committed,
+      Err(error) => {
+        if let Some(repository) = repository {
+          group.refuse(repository, &error);
+        }
+        return Err(error);
+      }
     };
-    let located = queue_open_landing_in(
-      &mut self.log,
-      &mut self.rows,
-      (&mut self.open_payloads, &mut self.pending_buffered),
-      (SyncPolicy::Buffered, joining),
-      self.pending_memory_budget,
-      (&mut self.value, &mut self.index_state),
-    )?;
+    let applied = prepared.commit();
+    self.index_state.join_group();
     group.first.get_or_insert(located);
+    if let Err(error) = applied {
+      group.broken = Some(StoreError::from(error));
+    }
     Ok(located)
   }
 
-  /// Flushes the log once for `group` and everything buffered before it, and applies their rows, each
-  /// landing's refusal its own ([`Flushed`]).
+  /// Flushes the log once for every landing of `group`.
   ///
   /// # Errors
-  /// The flush's refusal, owed to every landing and barrier of the group: its landings are let go
-  /// ([`CommitGroup::let_go`]), never to be read back, while landings buffered before it stay queued
-  /// for the next flush to retry, as [`Store::sync`] leaves them.
-  pub(crate) fn flush_group(&mut self, group: &CommitGroup) -> Result<Flushed, StoreError> {
-    let flushed = flush_pending_in(
-      &mut self.log,
-      &mut self.rows,
-      (&mut self.pending_buffered, &mut self.applied_spans),
-      Some(group),
-      (self.page_size, self.memory_budget),
-      &mut self.value,
-      (
-        &mut self.corrupt_rows_skipped,
-        &mut self.index_state,
-        &mut self.buffered_landings_synced,
-      ),
-    );
+  /// The flush's refusal, owed to every landing and sync of the group: its landings are let go from the
+  /// log and their rows from the engine, never to be read back, before it is returned.
+  pub(crate) fn flush_group(&mut self, group: CommitGroup) -> Result<Flushed, StoreError> {
+    let flushing = slates_machine::clock::monotonic_ns();
+    let synced = match &group.broken {
+      Some(error) => Err(error.again()),
+      None => self.log.sync().map_err(StoreError::from),
+    };
+    let flush_ns = slates_machine::clock::monotonic_ns().saturating_sub(flushing);
+    self.index_state.end_group(synced.is_ok());
     if self.index_state.take_replaced_changeset() {
       self.verified_block.clear();
     }
-    flushed
+    let end = match synced {
+      Ok(end) => end,
+      Err(error) => {
+        self.let_group_go(group);
+        return Err(error);
+      }
+    };
+    if let Some(first) = &group.first {
+      self.applied_spans.note_applied(first.offset, end);
+      self.pending_buffered.note_applied_to(end);
+    }
+    Ok(Flushed {
+      end,
+      flush_ns,
+      unapplied: group.unapplied,
+    })
+  }
+
+  /// Lets the landings of `group` go, its flush refused: out of the log, so nothing reads them back, and
+  /// out of the engine. Where the engine refuses to put its rows back, they are owed
+  /// ([`Store::settle_rows`]).
+  fn let_group_go(&mut self, group: CommitGroup) {
+    let Some(first) = &group.first else {
+      return;
+    };
+    self.log.abandon_group(first);
+    self.corrupt_rows_skipped = group.skipped_before;
+    self.rows_owed = Some(group.journal);
+    if let Err(error) = self.settle_rows() {
+      slates_machine::log_line!(
+        "slates-store: the rows of refused landings at offset {} are not yet taken back ({error}); the store serves nothing until they are",
+        first.offset
+      );
+    }
+  }
+
+  /// Takes back the rows a commit group's refused landings left in the engine, where that is still owed.
+  ///
+  /// # Errors
+  /// The engine's refusal: they are owed still, and no row may be read, written or checkpointed.
+  pub(crate) fn settle_rows(&mut self) -> Result<(), StoreError> {
+    let Some(journal) = self.rows_owed.take() else {
+      return Ok(());
+    };
+    let taken_back = journal.take_back(&mut self.rows);
+    if taken_back.is_err() {
+      self.rows_owed = Some(journal);
+    }
+    taken_back
   }
 
   /// Whether a refused flush awaits its retry by [`Store::sync`], until which the log takes no
@@ -2154,7 +2380,7 @@ impl Store {
     self.log.is_sync_failed()
   }
 
-  /// The memory the queue a flush drains may hold (`Sizing::memory`, S4 / A-904).
+  /// The memory landings awaiting a flush may hold (`Sizing::memory`, S4 / A-904).
   pub(crate) fn pending_memory_budget(&self) -> usize {
     self.pending_memory_budget
   }
@@ -2167,25 +2393,35 @@ impl Store {
     staging: &Staging,
     commit: impl FnOnce(&mut Self) -> Result<Located, StoreError>,
   ) -> Result<Located, StoreError> {
-    header.sections = u16::try_from(sections.len())
-      .map_err(|_| StoreError::Sizing("more sections than a record holds"))?;
+    header.sections = section_count(sections)?;
     self.open_landing(header)?;
-    let landed = self.land_open(sections, staging, commit);
-    if landed.is_err() {
-      self.abandon_landing();
-    }
-    landed
+    self.land_open(sections, staging, commit)
   }
 
   /// [`Store::land`]'s sections written into the open landing a piece at a time, then committed: the sliced landing's
   /// own steps, so a whole landing is a landing in pieces given every piece at once (CLAUDE.md §2 item 7: one landing
-  /// path), never a second way to the log.
+  /// path), never a second way to the log. Refused, the landing is let go.
   fn land_open(
     &mut self,
     sections: &[(SectionKind, Contents<'_>)],
     staging: &Staging,
     commit: impl FnOnce(&mut Self) -> Result<Located, StoreError>,
   ) -> Result<Located, StoreError> {
+    let landed = self
+      .write_sections(sections, staging)
+      .and_then(|()| commit(self));
+    if landed.is_err() {
+      self.abandon_landing();
+    }
+    landed
+  }
+
+  /// Writes `sections` into the open landing a piece at a time.
+  fn write_sections(
+    &mut self,
+    sections: &[(SectionKind, Contents<'_>)],
+    staging: &Staging,
+  ) -> Result<(), StoreError> {
     for (kind, contents) in sections {
       let bytes = resolve_contents(contents, staging)?;
       self.landing_section(
@@ -2196,7 +2432,7 @@ impl Store {
         self.landing_part(piece)?;
       }
     }
-    commit(self)
+    Ok(())
   }
 
   /// Returns up to [`PIECE_BYTES`] of the content `identity` (expected length `len`) starting at
@@ -2704,6 +2940,7 @@ impl Store {
   /// # Errors
   /// [`StoreError::BadRow`] for a row or section that does not decode; the log's and the engine's refusals.
   pub fn forget(&mut self, repository: u128, sequence: u64) -> Result<u64, StoreError> {
+    self.settle_rows()?;
     if self.has_pending_buffered() {
       self.sync()?;
     }
@@ -2736,9 +2973,11 @@ impl Store {
   ///
   /// Where a durable landing's rows were refused and later ones' applied, its rows are tried again
   /// first; refused again, so is the checkpoint, and the one before it stands for a restart to
-  /// replay from ([`PendingBuffered`]).
+  /// replay from ([`PendingBuffered`]). Refused too while a commit group's refused landings are not yet
+  /// let go from the log and the engine, since it would keep them.
   pub fn checkpoint(&mut self) -> Result<(), StoreError> {
-    if self.pending_buffered.applied_past_fence(&self.log) {
+    self.settle_rows()?;
+    if self.log.owes_tail() || self.pending_buffered.applied_past_fence(&self.log) {
       self.sync()?;
     }
     let fence = self.pending_buffered.checkpoint_fence(&self.log);
@@ -3695,6 +3934,7 @@ fn open_populated_checkpoint_state<F: BlockFile>(
     watches,
     shared_payloads,
     undo: Vec::new(),
+    grouped: 0,
     replaced_changeset: false,
   })
 }
@@ -4433,6 +4673,7 @@ fn finish_open(root: StoreRoot, replayed: ReplayedStore) -> Result<Store, StoreE
     applied_spans: AppliedSpans::new(applied_through),
     buffered_landings_synced: 0,
     preamble_sync_barriers: replayed.preamble_sync_barriers,
+    rows_owed: None,
     index_state: replayed.index_state,
     memory_budget: replayed.memory_budget,
     pending_memory_budget: replayed.pending_memory_budget,
@@ -7069,6 +7310,11 @@ fn apply_buffered_data<F: BlockFile>(
   }
 }
 
+/// How many sections a landing of `sections` has, as its record's header counts them.
+fn section_count(sections: &[(SectionKind, Contents<'_>)]) -> Result<u16, StoreError> {
+  u16::try_from(sections.len()).map_err(|_| StoreError::Sizing("more sections than a record holds"))
+}
+
 /// Validates existing `C` and `P` rows in `rows` against `pre.end` before writing `SLCC`.
 fn validate_existing_record_slots<F: BlockFile>(
   rows: &mut ShardDb<F>,
@@ -7081,33 +7327,51 @@ fn validate_existing_record_slots<F: BlockFile>(
   Ok(())
 }
 
-/// Prepares a single synchronous landing (when `pending_buffered` is empty) in `rows` before the
-/// `SLCC` trailer and `sync_data` run.
-fn prepare_direct_sync_landing<'a, F: BlockFile>(
+/// Prepares a synchronous landing's rows in the engine before its `SLCC` trailer is written, over every
+/// record before it, durable or of its own commit group, noting in `journal` (a group's) what they
+/// replace.
+fn prepare_landing_rows<'a, F: BlockFile>(
   rows: &'a mut ShardDb<F>,
   pre: &crate::log::PreCommit<'_, F>,
   prepared: PreparedRecordRows,
-  (preamble_len, page_size, memory_budget): (u64, usize, usize),
-  (value, corrupt_rows_skipped, index_state): (&mut Vec<u8>, &mut u64, &mut StoreIndexState),
+  (page_size, memory_budget): (usize, usize),
+  index_ctx: (&mut Vec<u8>, &mut u64, &mut StoreIndexState),
+  journal: Option<&mut RowJournal>,
 ) -> Result<staged::PreparedStaged<'a, F>, StoreError> {
   let new_end = pre.located.end();
-  let mut staged = StagedRows::new(
-    rows,
-    LogBounds {
-      preamble_len,
-      pre_end: pre.end,
-      new_end,
-    },
-    memory_budget,
-  );
-  apply_prevalidated_record(
-    &mut staged,
-    pre.file,
-    (new_end, pre.seal, page_size),
-    pre.located,
-    prepared,
-    (value, corrupt_rows_skipped, index_state),
-  )?;
+  let bounds = LogBounds {
+    preamble_len: u64::try_from(SEAL_PREAMBLE_BYTES).map_err(|_| LogError::TooLarge)?,
+    pre_end: pre.located.offset,
+    new_end,
+  };
+  let log_ctx = (new_end, pre.seal, page_size);
+  let mut staged = StagedRows::new(rows, bounds, memory_budget);
+  match journal {
+    None => {
+      apply_prevalidated_record(
+        &mut staged,
+        pre.file,
+        log_ctx,
+        pre.located,
+        prepared,
+        index_ctx,
+      )?;
+    }
+    Some(journal) => {
+      let mut rows = JournaledRows {
+        staged: &mut staged,
+        journal,
+      };
+      apply_prevalidated_record(
+        &mut rows,
+        pre.file,
+        log_ctx,
+        pre.located,
+        prepared,
+        index_ctx,
+      )?;
+    }
+  }
   Ok(staged.prepare()?)
 }
 
@@ -7123,7 +7387,7 @@ fn adopt_untracked_span<F: BlockFile>(
 ) -> Result<(), StoreError> {
   let records = crate::log::collect_committed_span(file, span, seal)?;
   for located in records {
-    let entry = BufferedLanding::from_log(located, true);
+    let entry = BufferedLanding::from_log(located);
     if let Some(limit) = budget {
       pending_buffered.check_room(entry.bytes, limit)?;
     }
@@ -7132,47 +7396,53 @@ fn adopt_untracked_span<F: BlockFile>(
   Ok(())
 }
 
-/// Synchronous commit with an empty `pending_buffered` queue: prepares the single record's
-/// [`StagedRows`] pre-`SLCC` (refusing before advancing the log on `wants_extents` or `BadRow`),
-/// writes `SLCC` + `sync_data`, and performs the infallible `PreparedStaged::commit()`.
-fn commit_direct_sync_landing_in<F: BlockFile>(
-  log: &mut ChangesetLog<F>,
-  rows: &mut ShardDb<F>,
+/// The entries of the open record `pre`, from its sections, its keyed digests and its decoded `Texts`.
+fn prepare_open_rows<F: BlockFile>(
+  pre: &crate::log::PreCommit<'_, F>,
   known_keyed: Vec<KnownKeyedSection>,
-  (preamble_len, page_size, memory_budget): (u64, usize, usize),
-  value: &mut Vec<u8>,
-  (corrupt_rows_skipped, index_state): (&mut u64, &mut StoreIndexState),
-) -> Result<Located, StoreError> {
+  texts: Vec<crate::texts::TextEntry>,
+) -> Result<PreparedRecordRows, StoreError> {
+  let texts_sections = pre
+    .sections
+    .iter()
+    .filter(|section| section.kind == SectionKind::Texts)
+    .count();
+  prepare_record_rows_known(pre.sections, known_keyed, (texts_sections, texts))
+}
+
+/// The one commit of a synchronous landing, alone or in a commit group: its rows are prepared whole in
+/// the engine ([`StagedRows::prepare`]) before its `SLCC` trailer is written, so whatever refuses them
+/// (a row that does not decode, an engine out of room) leaves no byte of the commit, and the prepared
+/// rows returned then go in without refusal.
+///
+/// Alone (`journal` none), the trailer's own flush is made before this returns. In a group the flush is
+/// the group's, made after the rows went in, and `journal` is what takes them back if it is refused.
+fn commit_prepared_landing_in<'r, F: BlockFile>(
+  (log, rows, open_payloads): (&mut ChangesetLog<F>, &'r mut ShardDb<F>, &mut OpenPayloads),
+  sizes: (usize, usize),
+  (value, corrupt_rows_skipped, index_state): (&mut Vec<u8>, &mut u64, &mut StoreIndexState),
+  journal: Option<&mut RowJournal>,
+) -> Result<(Located, staged::PreparedStaged<'r, F>), StoreError> {
+  let known_keyed = known_keyed_of(open_payloads, log)?;
   let skipped_before = *corrupt_rows_skipped;
+  let policy = match journal {
+    None => SyncPolicy::Sync,
+    Some(_) => SyncPolicy::Buffered,
+  };
   let checked = log.commit_open_checked_with(
-    SyncPolicy::Sync,
+    policy,
     |pre, texts| {
-      let texts_sections = pre
-        .sections
-        .iter()
-        .filter(|section| section.kind == SectionKind::Texts)
-        .count();
-      let prepared = prepare_record_rows_known(pre.sections, known_keyed, (texts_sections, texts))?;
-      prepare_direct_sync_landing(
-        rows,
-        &pre,
-        prepared,
-        (preamble_len, page_size, memory_budget),
-        (value, corrupt_rows_skipped, index_state),
-      )
+      let prepared = prepare_open_rows(&pre, known_keyed, texts)?;
+      let index_ctx = (value, &mut *corrupt_rows_skipped, &mut *index_state);
+      prepare_landing_rows(rows, &pre, prepared, sizes, index_ctx, journal)
     },
     |prepared| Ok(prepared.abort()?),
   );
-  match checked {
-    Ok((located, prepared)) => {
-      prepared.commit()?;
-      index_state.settle(Ok(located))
-    }
-    Err(error) => {
-      *corrupt_rows_skipped = skipped_before;
-      index_state.settle(Err(error))
-    }
+  if checked.is_err() {
+    *corrupt_rows_skipped = skipped_before;
+    return index_state.settle(checked);
   }
+  checked
 }
 
 /// Builds the queued [`BufferedLanding`] for `located` within `budget`: keeps `prepared` in RAM
@@ -7183,61 +7453,47 @@ fn commit_direct_sync_landing_in<F: BlockFile>(
 fn buffered_entry_for_budget(
   located: Located,
   prepared: PreparedRecordRows,
-  joining: Joining,
   pending: &PendingBuffered,
   budget: usize,
 ) -> Result<BufferedLanding, StoreError> {
-  let was_buffered = joining == Joining::Buffered;
   let prepared_bytes = BufferedLanding::estimate_bytes(&prepared);
-  if joining == Joining::Flushing || pending.check_room(prepared_bytes, budget).is_ok() {
-    return Ok(BufferedLanding::prepared(located, prepared, was_buffered));
+  if pending.check_room(prepared_bytes, budget).is_ok() {
+    return Ok(BufferedLanding::prepared(located, prepared));
   }
-  let keyed = BufferedLanding::keyed_only(located, prepared.keyed, was_buffered);
+  let keyed = BufferedLanding::keyed_only(located, prepared.keyed);
   pending.check_room(keyed.bytes, budget)?;
   Ok(keyed)
 }
 
-/// Commits the checked open record by `policy` and queues its rows for the flush that makes it
-/// durable (the commit's own, where `policy` is [`SyncPolicy::Sync`]): its `Texts` decoded, its keyed
-/// digests and the rows it would replace validated, and its place in the queue's budget found, all
-/// before the `SLCC` trailer is written.
-fn queue_open_landing_in<F: BlockFile>(
-  log: &mut ChangesetLog<F>,
-  rows: &mut ShardDb<F>,
-  (open_payloads, pending_buffered): (&mut OpenPayloads, &mut PendingBuffered),
-  (policy, joining): (SyncPolicy, Joining),
-  pending_memory_budget: usize,
+/// Commits the checked open record behind the landings of the queue and returns its rows, to be applied
+/// once the flush that makes it durable is made: its `Texts` decoded and its keyed digests and the rows
+/// it would replace validated, all before the `SLCC` trailer is written. A buffered landing
+/// (`queue_budget` the queue's) must fit the queue as well; a synchronous one's commit makes the flush.
+fn commit_behind_queue_in<F: BlockFile>(
+  (log, rows, open_payloads): (&mut ChangesetLog<F>, &mut ShardDb<F>, &mut OpenPayloads),
+  pending_buffered: &PendingBuffered,
+  queue_budget: Option<usize>,
   (value, index_state): (&mut Vec<u8>, &mut StoreIndexState),
-) -> Result<Located, StoreError> {
+) -> Result<BufferedLanding, StoreError> {
   let known_keyed = known_keyed_of(open_payloads, log)?;
-  let pending_ref: &PendingBuffered = pending_buffered;
+  let policy = match queue_budget {
+    Some(_) => SyncPolicy::Buffered,
+    None => SyncPolicy::Sync,
+  };
   let checked = log.commit_open_checked_with(
     policy,
     |pre, texts| {
-      let texts_sections = pre
-        .sections
-        .iter()
-        .filter(|section| section.kind == SectionKind::Texts)
-        .count();
-      let prepared = prepare_record_rows_known(pre.sections, known_keyed, (texts_sections, texts))?;
+      let prepared = prepare_open_rows(&pre, known_keyed, texts)?;
       validate_existing_record_slots(rows, &pre, &prepared, value)?;
-      buffered_entry_for_budget(
-        *pre.located,
-        prepared,
-        joining,
-        pending_ref,
-        pending_memory_budget,
-      )
+      match queue_budget {
+        Some(budget) => buffered_entry_for_budget(*pre.located, prepared, pending_buffered, budget),
+        None => Ok(BufferedLanding::prepared(*pre.located, prepared)),
+      }
     },
     |_| Ok(()),
   );
-  let (located, mut entry) = match checked {
-    Ok(committed) => committed,
-    Err(error) => return index_state.settle(Err(error)),
-  };
-  entry.located = located;
-  pending_buffered.push(entry, (log.durable_end(), log.last_anchor()));
-  index_state.settle(Ok(located))
+  let committed = checked.map(|(located, entry)| BufferedLanding { located, ..entry });
+  index_state.settle(committed)
 }
 
 /// The open landing's keyed sections' digests, the landing let go where they do not finish.
@@ -7251,13 +7507,12 @@ fn known_keyed_of<F: BlockFile>(
 /// Generic unified implementation of [`Store::commit_landing`] and
 /// [`Store::commit_landing_buffered`] over any [`BlockFile`]: checks open-record completeness,
 /// decodes every `SectionKind::Texts` section, validates keyed digests and pre-existing rows
-/// BEFORE writing the `SLCC` trailer, and either prepares + syncs + commits directly
-/// (`SyncPolicy::Sync` with empty queue), queues the validated [`BufferedLanding`]
+/// BEFORE writing the `SLCC` trailer, and either queues the validated [`BufferedLanding`]
 /// (`SyncPolicy::Buffered`, spilling decoded `Texts` to [`PendingRowData::Keyed`] when
 /// `PreparedRecordRows` exceeds `pending_memory_budget = Sizing::memory`, while strictly refusing
-/// `LimitExceeded` if even the compact `Keyed` entry exceeds `pending_memory_budget`), or flushes
-/// once and drains all pending entries plus the new landing record-by-record through
-/// [`drain_pending_entries`] (zero cloning, automatic memtable folding on tight stores).
+/// `LimitExceeded` if even the compact `Keyed` entry exceeds `pending_memory_budget`), shares its one
+/// flush with the buffered landings awaiting it ([`commit_after_buffered_in`]), or, none awaiting one,
+/// commits its prepared rows ([`commit_prepared_landing_in`]).
 fn commit_open_landing_in<F: BlockFile>(
   log: &mut ChangesetLog<F>,
   rows: &mut ShardDb<F>,
@@ -7269,53 +7524,117 @@ fn commit_open_landing_in<F: BlockFile>(
   policy: SyncPolicy,
   (page_size, memory_budget, pending_memory_budget): (usize, usize, usize),
   value: &mut Vec<u8>,
-  (corrupt_rows_skipped, index_state, buffered_landings_synced): (
-    &mut u64,
-    &mut StoreIndexState,
-    &mut u64,
-  ),
+  counted: (&mut u64, &mut StoreIndexState, &mut u64),
 ) -> Result<Located, StoreError> {
-  let preamble_len = u64::try_from(SEAL_PREAMBLE_BYTES).map_err(|_| LogError::TooLarge)?;
-  if policy == SyncPolicy::Sync && pending_buffered.is_empty() {
-    let known_keyed = known_keyed_of(open_payloads, log)?;
-    let located = commit_direct_sync_landing_in(
-      log,
-      rows,
-      known_keyed,
-      (preamble_len, page_size, memory_budget),
-      value,
-      (corrupt_rows_skipped, index_state),
+  if policy == SyncPolicy::Buffered {
+    let entry = commit_behind_queue_in(
+      (log, rows, open_payloads),
+      pending_buffered,
+      Some(pending_memory_budget),
+      (value, counted.1),
     )?;
-    applied_spans.note_applied(located.offset, located.end());
+    let located = entry.located;
+    pending_buffered.push(entry, (log.durable_end(), log.last_anchor()));
     return Ok(located);
   }
-  let joining = match policy {
-    SyncPolicy::Sync => Joining::Flushing,
-    SyncPolicy::Buffered => Joining::Buffered,
+  let files = (&mut *log, &mut *rows, open_payloads);
+  let queue = (&mut *pending_buffered, &mut *applied_spans);
+  let sizes = (page_size, memory_budget);
+  let located = if queue.0.awaits_flush(files.0) {
+    commit_after_buffered_in(files, queue, sizes, value, counted)?
+  } else {
+    commit_over_applied_in(files, queue, sizes, value, counted)?
   };
-  let located = queue_open_landing_in(
-    log,
-    rows,
-    (open_payloads, pending_buffered),
-    (policy, joining),
-    pending_memory_budget,
+  applied_spans.note_applied(located.offset, located.end());
+  pending_buffered.note_applied_to(located.end());
+  Ok(located)
+}
+
+/// Commits a synchronous landing no buffered one awaits a flush before: those left in the queue, durable
+/// with their rows refused, are tried again first, and one of the landing's repository refused again
+/// refuses it before its commit mark is written.
+fn commit_over_applied_in<F: BlockFile>(
+  (log, rows, open_payloads): (&mut ChangesetLog<F>, &mut ShardDb<F>, &mut OpenPayloads),
+  queue: (&mut PendingBuffered, &mut AppliedSpans),
+  sizes: (usize, usize),
+  value: &mut Vec<u8>,
+  (corrupt_rows_skipped, index_state, synced): (&mut u64, &mut StoreIndexState, &mut u64),
+) -> Result<Located, StoreError> {
+  let repository = log.open_repository();
+  let counted = (&mut *corrupt_rows_skipped, &mut *index_state, synced);
+  let unapplied = drain_pending_entries(log, rows, queue, sizes, value, counted);
+  if let Some(refused) = owed_to(unapplied, repository) {
+    log.abandon_open();
+    return Err(refused);
+  }
+  let (located, prepared) = commit_prepared_landing_in(
+    (log, rows, open_payloads),
+    sizes,
+    (value, corrupt_rows_skipped, &mut *index_state),
+    None,
+  )?;
+  prepared.commit()?;
+  index_state.settle(Ok(located))
+}
+
+/// Commits a synchronous landing behind buffered ones that await a flush, by the one flush they share:
+/// it is made, their rows are applied, then the landing's own. Where the engine refuses those, or
+/// refused its repository's before them, the landing is refused and taken back out of the log, being its
+/// last record ([`ChangesetLog::take_back_last`]): its lander is answered nothing but that.
+fn commit_after_buffered_in<F: BlockFile>(
+  (log, rows, open_payloads): (&mut ChangesetLog<F>, &mut ShardDb<F>, &mut OpenPayloads),
+  (pending_buffered, applied_spans): (&mut PendingBuffered, &mut AppliedSpans),
+  sizes: (usize, usize),
+  value: &mut Vec<u8>,
+  (corrupt_rows_skipped, index_state, synced): (&mut u64, &mut StoreIndexState, &mut u64),
+) -> Result<Located, StoreError> {
+  let before = pending_buffered
+    .entries
+    .back()
+    .map(|last| LogAnchor::from_located(&last.located));
+  let entry = commit_behind_queue_in(
+    (log, rows, open_payloads),
+    pending_buffered,
+    None,
     (value, index_state),
   )?;
-  if policy == SyncPolicy::Buffered {
-    return Ok(located);
-  }
+  let located = entry.located;
   let unapplied = drain_pending_entries(
     log,
     rows,
     (pending_buffered, applied_spans),
-    (preamble_len, page_size, memory_budget),
+    sizes,
     value,
-    (corrupt_rows_skipped, index_state, buffered_landings_synced),
+    (&mut *corrupt_rows_skipped, &mut *index_state, synced),
   );
-  let owed = unapplied
-    .into_iter()
-    .find(|refused| refused.owed_to(&located));
-  owed.map_or(Ok(located), |refused| Err(refused.error))
+  let applied = match owed_to(unapplied, Some(located.header.repository)) {
+    Some(refused) => Err(refused),
+    None => pending_buffered.bounds_for(&located).and_then(|bounds| {
+      let mut staged_buf = staged::StagedBuffer::default();
+      apply_one_pending_entry(
+        log.file(),
+        rows,
+        entry,
+        (bounds, &log.seal(), sizes),
+        (&mut staged_buf, value, corrupt_rows_skipped, index_state),
+      )
+    }),
+  };
+  if applied.is_err()
+    && let Some(before) = before
+  {
+    log.take_back_last(&located, before);
+  }
+  applied
+}
+
+/// The refusal among `unapplied` owed to `repository`'s next landing, which was judged over the landing
+/// refused.
+fn owed_to(unapplied: Vec<Unapplied>, repository: Option<u128>) -> Option<StoreError> {
+  let mut refused = unapplied.into_iter();
+  refused
+    .find(|refused| Some(refused.repository) == repository)
+    .map(|refused| refused.error)
 }
 
 /// Applies one already-durable buffered landing `entry` onto `rows` inside a [`StagedRows`]
@@ -7326,7 +7645,7 @@ fn apply_one_pending_entry<F: BlockFile>(
   file: &F,
   rows: &mut ShardDb<F>,
   entry: BufferedLanding,
-  (bounds, seal, page_size, memory_budget): (LogBounds, &[u8; SEAL_BYTES], usize, usize),
+  (bounds, seal, (page_size, memory_budget)): (LogBounds, &[u8; SEAL_BYTES], (usize, usize)),
   (staged_buf, value, corrupt_rows_skipped, index_state): (
     &mut staged::StagedBuffer,
     &mut Vec<u8>,
@@ -7368,14 +7687,15 @@ fn apply_one_pending_entry<F: BlockFile>(
 
 /// Drains every queued entry in `pending_buffered` onto `rows` in exact log order using
 /// [`apply_one_pending_entry`], reusing one [`staged::StagedBuffer`] across the whole drain,
-/// advancing the checkpoint fence and incrementing `buffered_landings_synced` for buffered entries
-/// as each commits. An entry whose rows are refused is kept for the next drain and answered by name,
-/// the rest going on; the fence stays before the first one kept ([`PendingBuffered`]).
+/// advancing the checkpoint fence and incrementing `buffered_landings_synced` as each commits. An
+/// entry whose rows are refused is kept for the next drain and answered by its repository, and so is
+/// every later one of that repository, never applied over the one missing; other repositories' go on.
+/// The fence stays before the first one kept ([`PendingBuffered`]).
 fn drain_pending_entries<F: BlockFile>(
   log: &ChangesetLog<F>,
   rows: &mut ShardDb<F>,
   (pending_buffered, applied_spans): (&mut PendingBuffered, &mut AppliedSpans),
-  (preamble_len, page_size, memory_budget): (u64, usize, usize),
+  sizes: (usize, usize),
   value: &mut Vec<u8>,
   (corrupt_rows_skipped, index_state, buffered_landings_synced): (
     &mut u64,
@@ -7386,44 +7706,38 @@ fn drain_pending_entries<F: BlockFile>(
   let seal = log.seal();
   let mut staged_buf = staged::StagedBuffer::default();
   let mut kept = Vec::new();
+  let mut refused = std::collections::HashSet::new();
   let mut unapplied = Vec::new();
   while let Some(entry) = pending_buffered.pop_front_for_apply() {
     let located = entry.located;
-    let was_buffered = entry.was_buffered;
-    let refused_before = matches!(entry.data, PendingRowData::FromLog);
-    match apply_one_pending_entry(
-      log.file(),
-      rows,
-      entry,
-      (
-        pending_buffered.bounds_for(&located, preamble_len),
-        &seal,
-        page_size,
-        memory_budget,
-      ),
-      (&mut staged_buf, value, corrupt_rows_skipped, index_state),
-    ) {
+    let repository = located.header.repository;
+    if refused.contains(&repository) {
+      kept.push(BufferedLanding::from_log(located));
+      continue;
+    }
+    let tried_before = matches!(entry.data, PendingRowData::FromLog);
+    let applied = pending_buffered.bounds_for(&located).and_then(|bounds| {
+      apply_one_pending_entry(
+        log.file(),
+        rows,
+        entry,
+        (bounds, &seal, sizes),
+        (&mut staged_buf, value, corrupt_rows_skipped, index_state),
+      )
+    });
+    match applied {
       Ok(applied) => {
         pending_buffered.note_applied(&applied, &kept);
         applied_spans.note_applied(applied.offset, applied.end());
-        if was_buffered {
-          *buffered_landings_synced = buffered_landings_synced.saturating_add(1);
-        }
+        *buffered_landings_synced = buffered_landings_synced.saturating_add(1);
       }
       Err(error) => {
-        if !refused_before {
-          slates_machine::log_line!(
-            "slates-store: the rows of the durable landing at offset {} were refused ({error}); they are tried again at every flush, and the engine is not checkpointed past them",
-            located.offset
-          );
+        if !tried_before {
+          log_refused_rows(&located, &error);
         }
-        kept.push(BufferedLanding::from_log(located, was_buffered));
-        unapplied.push(Unapplied {
-          offset: located.offset,
-          repository: located.header.repository,
-          was_buffered,
-          error,
-        });
+        kept.push(BufferedLanding::from_log(located));
+        refused.insert(repository);
+        unapplied.push(Unapplied { repository, error });
       }
     }
   }
@@ -7431,8 +7745,17 @@ fn drain_pending_entries<F: BlockFile>(
   unapplied
 }
 
+/// Says, once a landing, that a durable buffered landing's rows were refused.
+fn log_refused_rows(located: &Located, error: &StoreError) {
+  slates_machine::log_line!(
+    "slates-store: the rows of the durable landing at offset {} were refused ({error}); they are tried again at every flush, its repository's later ones wait for them, and the engine is not checkpointed past them",
+    located.offset
+  );
+}
+
 /// Generic implementation of [`Store::sync`] over any [`BlockFile`]: [`flush_pending_in`], refused
-/// where any durable landing's rows are still not applied.
+/// where any durable landing's rows are still not applied, as a sync in a commit group is
+/// ([`Flushed::barrier`]).
 fn sync_pending_in<F: BlockFile>(
   log: &mut ChangesetLog<F>,
   rows: &mut ShardDb<F>,
@@ -7441,38 +7764,28 @@ fn sync_pending_in<F: BlockFile>(
   value: &mut Vec<u8>,
   counted: (&mut u64, &mut StoreIndexState, &mut u64),
 ) -> Result<u64, StoreError> {
-  let flushed = flush_pending_in(log, rows, queue, None, sizes, value, counted)?;
-  let refused = flushed.unapplied.into_iter().next();
-  refused.map_or(Ok(flushed.end), |refused| Err(refused.error))
+  let mut refused = std::collections::HashMap::new();
+  flush_pending_in(log, rows, queue, sizes, value, counted, &mut refused)?.barrier()
 }
 
 /// Executes the single log `sync_data` barrier, adopts any untracked buffered records written via
 /// [`Appending::commit_buffered`], and drains every queued [`BufferedLanding`] into `rows` in
-/// exact log order with zero log read-back for tracked entries. A refused flush lets `group`'s
-/// landings go ([`CommitGroup::let_go`]) before it is answered.
+/// exact log order with zero log read-back for tracked entries, noting in `refused` each repository
+/// whose landings' rows were refused.
 fn flush_pending_in<F: BlockFile>(
   log: &mut ChangesetLog<F>,
   rows: &mut ShardDb<F>,
   (pending_buffered, applied_spans): (&mut PendingBuffered, &mut AppliedSpans),
-  group: Option<&CommitGroup>,
-  (page_size, memory_budget): (usize, usize),
+  sizes: (usize, usize),
   value: &mut Vec<u8>,
   counted: (&mut u64, &mut StoreIndexState, &mut u64),
+  refused: &mut std::collections::HashMap<u128, StoreError>,
 ) -> Result<Flushed, StoreError> {
   let fence_before = pending_buffered.checkpoint_fence(log);
   let tracked_end = pending_buffered.tracked_end(log);
   let flushing = slates_machine::clock::monotonic_ns();
-  let end = match log.sync() {
-    Ok(end) => end,
-    Err(error) => {
-      if let Some(group) = group {
-        group.let_go(log, pending_buffered);
-      }
-      return Err(error.into());
-    }
-  };
+  let end = log.sync()?;
   let flush_ns = slates_machine::clock::monotonic_ns().saturating_sub(flushing);
-  let preamble_len = u64::try_from(SEAL_PREAMBLE_BYTES).map_err(|_| LogError::TooLarge)?;
   if end > tracked_end {
     let seal = log.seal();
     adopt_untracked_span(
@@ -7484,18 +7797,16 @@ fn flush_pending_in<F: BlockFile>(
       None,
     )?;
   }
-  let unapplied = drain_pending_entries(
-    log,
-    rows,
-    (pending_buffered, applied_spans),
-    (preamble_len, page_size, memory_budget),
-    value,
-    counted,
-  );
+  let queue = (pending_buffered, applied_spans);
+  let unapplied = drain_pending_entries(log, rows, queue, sizes, value, counted);
+  let first = unapplied.first().map(|refused| refused.error.again());
+  for entry in unapplied {
+    refused.insert(entry.repository, entry.error);
+  }
   Ok(Flushed {
     end,
     flush_ns,
-    unapplied,
+    unapplied: first,
   })
 }
 
@@ -7745,18 +8056,39 @@ impl Store {
     self.log.fail_next_syncs(count);
   }
 
-  /// Holds the queue a flush drains to `landings` landings of `sections` (each its kind and length).
-  pub(crate) fn hold_queue_to(&mut self, landings: usize, sections: &[(SectionKind, usize)]) {
-    let one = BufferedLanding::least_bytes(sections.iter().copied());
-    self.pending_memory_budget = one * landings;
+  /// Lends landings awaiting a flush `bytes` of memory, and no more.
+  pub(crate) fn hold_pending_memory_to(&mut self, bytes: usize) {
+    self.pending_memory_budget = bytes;
   }
 
   /// Puts `value` under the engine row `key`, or takes the row away.
-  pub(crate) fn set_raw_row(&mut self, key: &[u8], value: Option<&[u8]>) {
+  pub(crate) fn set_raw_row(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<(), StoreError> {
     match value {
-      Some(value) => self.rows.put(key, value).unwrap(),
-      None => self.rows.delete(key).unwrap(),
+      Some(value) => Ok(self.rows.put(key, value)?),
+      None => Ok(self.rows.delete(key)?),
     }
+  }
+
+  /// Leaves the store owing `before` under the engine row `key`, as a commit group does whose rows the
+  /// engine would not take back.
+  pub(crate) fn owe_row(&mut self, key: &[u8], before: Option<&[u8]>) {
+    let mut owed = RowJournal::default();
+    owed.before.insert(key.to_vec(), before.map(<[u8]>::to_vec));
+    self.rows_owed = Some(owed);
+  }
+
+  /// Every row the engine holds, in key order.
+  pub(crate) fn raw_rows(&mut self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreError> {
+    let (mut page, mut next) = (Rows::new(), Vec::new());
+    let _ = self
+      .rows
+      .scan(&[], None, usize::MAX, &mut page, &mut next)?;
+    let rows = page.iter();
+    Ok(
+      rows
+        .map(|(key, value)| (key.to_vec(), value.to_vec()))
+        .collect(),
+    )
   }
 }
 
@@ -8055,14 +8387,12 @@ mod keyed_spill_tests {
   }
 
   /// One commit group of `sequences` on `harness`, each landing written and the group not flushed.
+  #[cfg(unix)]
   fn write_group(
     harness: &mut SpillHarness,
     sequences: core::ops::RangeInclusive<u64>,
   ) -> CommitGroup {
-    let mut group = CommitGroup {
-      start: harness.log.group_start(),
-      first: None,
-    };
+    let mut group = CommitGroup::new(harness.corrupt_rows_skipped);
     for sequence in sequences {
       let body = [u8::try_from(sequence).unwrap(); 700];
       let header = Header {
@@ -8084,44 +8414,26 @@ mod keyed_spill_tests {
         .unwrap();
       harness.log.open_piece(&body).unwrap();
       open.push_bytes(&body).unwrap();
-      let joining = match group.first {
-        None => Joining::Flushing,
-        Some(_) => Joining::GroupPeer,
-      };
-      let located = queue_open_landing_in(
-        &mut harness.log,
-        &mut harness.rows,
-        (&mut open, &mut harness.pending),
-        (SyncPolicy::Buffered, joining),
-        harness.pending_memory_budget,
-        (&mut harness.value, &mut harness.index_state),
+      let (located, prepared) = commit_prepared_landing_in(
+        (&mut harness.log, &mut harness.rows, &mut open),
+        (harness.page_size, harness.memory_budget),
+        (
+          &mut harness.value,
+          &mut harness.corrupt_rows_skipped,
+          &mut harness.index_state,
+        ),
+        Some(&mut group.journal),
       )
       .unwrap();
+      prepared.commit().unwrap();
+      harness.index_state.join_group();
       group.first.get_or_insert(located);
     }
     group
   }
 
-  fn flush_group_of(
-    harness: &mut SpillHarness,
-    group: &CommitGroup,
-  ) -> Result<Flushed, StoreError> {
-    flush_pending_in(
-      &mut harness.log,
-      &mut harness.rows,
-      (&mut harness.pending, &mut harness.applied_spans),
-      Some(group),
-      (harness.page_size, harness.memory_budget),
-      &mut harness.value,
-      (
-        &mut harness.corrupt_rows_skipped,
-        &mut harness.index_state,
-        &mut harness.buffered_landings_synced,
-      ),
-    )
-  }
-
   /// The sequences a cold open recovers from what `log`'s device kept.
+  #[cfg(unix)]
   fn recovered_sequences(image: &[u8], seal: [u8; SEAL_BYTES]) -> Vec<u64> {
     let file = sim_from_image(image, 303);
     let preamble_len = u64::try_from(SEAL_PREAMBLE_BYTES).unwrap();
@@ -8133,28 +8445,27 @@ mod keyed_spill_tests {
     sequences
   }
 
-  /// W13.2-C2 (Rebello et al., ATC 2020): Do: land one changeset, with and without a landing buffered
-  /// after it, then a commit group of three over a device that keeps every byte of the group and
+  /// W13.2-C2 (Rebello et al., ATC 2020): Do: land one changeset, with and without a buffered landing
+  /// synced after it, then a commit group of three over a device that keeps every byte of the group and
   /// fails its flush, then cut the power before anything else runs. Expect: a cold open recovers what
-  /// was landed and buffered before the group, and none of the group, whose landers were refused.
+  /// was landed before the group, and none of the group, whose landers were refused.
+  #[cfg(unix)]
   #[test]
   fn a_refused_groups_landings_stay_gone_through_a_power_cut() {
     for buffered in [false, true] {
       let mut harness = SpillHarness::new(1 << 20);
-      let first = write_group(&mut harness, 1..=1);
-      flush_group_of(&mut harness, &first).unwrap();
+      write_group(&mut harness, 1..=1);
+      harness.log.sync().unwrap();
       let mut before = vec![1];
       if buffered {
         harness.try_land_buffered(2, b"buffered", 1).unwrap();
+        harness.sync().unwrap();
         before.push(2);
       }
       let group = write_group(&mut harness, 3..=5);
       harness.log.fail_next_syncs(1);
-      assert!(matches!(
-        flush_group_of(&mut harness, &group),
-        Err(StoreError::Log(LogError::Disk(_)))
-      ));
-      assert_eq!(harness.pending.len(), usize::from(buffered));
+      assert!(matches!(harness.log.sync(), Err(LogError::Disk(_))));
+      harness.log.abandon_group(&group.first.unwrap());
       let image = harness.log.file().durable_image().unwrap();
       assert_eq!(
         recovered_sequences(&image, harness.seal),

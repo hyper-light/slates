@@ -641,11 +641,6 @@ impl AbandonedTail {
   }
 }
 
-/// Where the log stood before a commit group's first record ([`ChangesetLog::group_start`]): what a
-/// failed shared flush returns it to ([`ChangesetLog::abandon_group`]).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct GroupStart(SyncState);
-
 /// Authenticated boundary facts of the last durable record ending at `offset`, persisted by
 /// [`crate::store::Store`] in its `A` anchor row and handed to
 /// [`ChangesetLog::recover_sealed_from_anchor`] so recovery seeds its chain invariants directly
@@ -726,6 +721,14 @@ enum SyncState {
     /// `UnwrittenTail` before [`ChangesetLog::sync`] completes.
     abandoned_tail: Option<AbandonedTail>,
   },
+  /// Every committed record is durable up to `end`, but the device may also hold records past it
+  /// whose landers were refused, and the mark a recovery stops at before them (`tail`) is not durable
+  /// yet. Nothing is appended, flushed or answered until it is ([`ChangesetLog::settle_tail`]): a
+  /// record written first would take the place of the mark, and what follows it could be read back.
+  TailOwed {
+    /// The first of the refused records, reopened as the unwritten tail.
+    tail: AbandonedTail,
+  },
 }
 
 /// Explicit state of bytes past [`ChangesetLog::end`] observed when recovery finishes: any
@@ -773,9 +776,9 @@ pub struct ChangesetLog<F: BlockFile> {
   /// The record being appended, if one is: its state lives here, not in a borrow, so a record appended a slice at a
   /// time over many requests leaves the log readable between them (the owner's sliced landing).
   open: Option<OpenRecord>,
-  /// How many of the next [`ChangesetLog::sync`] barriers refuse as a failed flush does, once their
-  /// records have reached the device: the one fault a real file will not show a test.
-  #[cfg(test)]
+  /// How many of the next [`ChangesetLog::flush_buffered`] barriers refuse as a failed flush does, once
+  /// their records have reached the device: the one fault a real file will not show a test.
+  #[cfg(all(test, unix))]
   failing_syncs: u32,
   /// The nanoseconds its reads of committed records have taken, all told ([`ChangesetLog::read_ns`]): the disk's share
   /// of a store request's service (goal 93, main's order of 2026-11-25: a clone's store wait split by part).
@@ -922,23 +925,24 @@ impl<F: BlockFile> ChangesetLog<F> {
       skipped: progress.skipped,
       budget_exhausted: progress.budget_exhausted,
       open: None,
-      #[cfg(test)]
+      #[cfg(all(test, unix))]
       failing_syncs: 0,
       read_ns: core::cell::Cell::new(0),
     })
   }
 
-  /// Makes the next `count` barriers of [`Self::sync`] over buffered records refuse after the
-  /// device took them.
-  #[cfg(test)]
+  /// Makes the next `count` barriers over buffered records, or over the mark that lets refused ones go,
+  /// refuse after the device took them.
+  #[cfg(all(test, unix))]
   pub(crate) fn fail_next_syncs(&mut self, count: u32) {
     self.failing_syncs = count;
   }
 
-  /// [`BlockFile::sync_data`] for the records a [`Self::sync`] covers.
+  /// [`BlockFile::sync_data`] for the records a [`Self::sync`] covers, and for the mark that lets
+  /// refused ones go ([`Self::settle_tail`]).
   fn flush_buffered(&mut self) -> Result<(), DiskError> {
     self.file.sync_data()?;
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     if let Some(left) = self.failing_syncs.checked_sub(1) {
       self.failing_syncs = left;
       return Err(DiskError::Io {
@@ -969,7 +973,7 @@ impl<F: BlockFile> ChangesetLog<F> {
   /// or equal to [`ChangesetLog::durable_end`] when synced.
   pub fn buffered_end(&self) -> u64 {
     match self.sync_state {
-      SyncState::Synced => self.end,
+      SyncState::Synced | SyncState::TailOwed { .. } => self.end,
       SyncState::Buffered { end, .. } | SyncState::SyncFailed { end, .. } => end,
     }
   }
@@ -978,7 +982,7 @@ impl<F: BlockFile> ChangesetLog<F> {
   /// identity (including buffered records awaiting [`ChangesetLog::sync`]).
   fn buffered_identity_prefix(&self) -> [u8; PREV_ID_BYTES] {
     match self.sync_state {
-      SyncState::Synced => self.last_identity_prefix,
+      SyncState::Synced | SyncState::TailOwed { .. } => self.last_identity_prefix,
       SyncState::Buffered { last_anchor, .. } | SyncState::SyncFailed { last_anchor, .. } => {
         last_anchor.identity_prefix
       }
@@ -990,9 +994,15 @@ impl<F: BlockFile> ChangesetLog<F> {
     self.sync_barriers
   }
 
-  /// Whether a prior `sync_data` barrier over buffered records failed and awaits retry or reopen.
+  /// Whether a prior `sync_data` barrier failed and awaits retry or reopen: one over buffered records,
+  /// or the one that makes refused records' going durable ([`Self::owes_tail`]).
   pub(crate) fn is_sync_failed(&self) -> bool {
-    matches!(self.sync_state, SyncState::SyncFailed { .. })
+    matches!(self.sync_state, SyncState::SyncFailed { .. }) || self.owes_tail()
+  }
+
+  /// Whether refused records past the log's end are not yet durably let go ([`SyncState::TailOwed`]).
+  pub(crate) fn owes_tail(&self) -> bool {
+    matches!(self.sync_state, SyncState::TailOwed { .. })
   }
 
   /// Boundary anchor of the last durably committed record frame ending at [`ChangesetLog::end`],
@@ -1035,7 +1045,8 @@ impl<F: BlockFile> ChangesetLog<F> {
 
   /// Opens a record with `header` where the log's buffered cursor ends, its header written.
   /// Durably clears any stale bytes past `end` left by a prior recovery cut before writing the
-  /// first record header. Refused while another record is open or while a prior
+  /// first record header, and lets refused records go first where that is still owed
+  /// ([`SyncState::TailOwed`]). Refused while another record is open or while a prior
   /// [`ChangesetLog::sync`] failure awaits retry or reopen.
   pub fn open_record(&mut self, header: Header) -> Result<(), LogError> {
     if self.open.is_some() {
@@ -1044,6 +1055,7 @@ impl<F: BlockFile> ChangesetLog<F> {
     if matches!(self.sync_state, SyncState::SyncFailed { .. }) {
       return Err(LogError::OutOfOrder("a prior sync failed"));
     }
+    self.settle_tail()?;
     let start = self.buffered_end();
     let chain = RecordChain {
       durable_end_at_write: self.end,
@@ -1077,6 +1089,11 @@ impl<F: BlockFile> ChangesetLog<F> {
   /// Whether a record is open.
   pub fn is_open(&self) -> bool {
     self.open.is_some()
+  }
+
+  /// The repository the open record lands in, if one is open.
+  pub(crate) fn open_repository(&self) -> Option<u128> {
+    self.open.as_ref().map(|record| record.header.repository)
   }
 
   /// Validates that an open record is structurally ready to commit (a record is open, any active
@@ -1344,50 +1361,57 @@ impl<F: BlockFile> ChangesetLog<F> {
     }
   }
 
-  /// Where the log stands before the first record of a commit group is opened.
-  pub(crate) fn group_start(&self) -> GroupStart {
-    GroupStart(self.sync_state)
+  /// Lets every record committed since the log was last flushed go, `first` the first of them: the
+  /// flush they shared was refused, or is never made. Their landers are refused, so none may ever be
+  /// read back: not by a later [`Self::sync`], not by the store's closing one, and not by a recovery of
+  /// whatever part of them a failed flush did write (Rebello et al., ATC 2020).
+  pub(crate) fn abandon_group(&mut self, first: &Located) {
+    self.owe_tail(first, self.buffered_end());
   }
 
-  /// Lets every record committed since `start` go, the flush they shared having failed. Their
-  /// landers are refused, so none may ever be read back: not by a later [`Self::sync`], not by the
-  /// store's closing one, and not by a recovery of whatever part of them the flush did write.
+  /// Lets the last record, `refused`, go though its flush was made: its rows were refused after it, and
+  /// its lander with them. The log ends again where the record before it, `before`, does.
+  pub(crate) fn take_back_last(&mut self, refused: &Located, before: LogAnchor) {
+    // The sync-proof fence after the record goes with it.
+    let fence_bytes = u64::try_from(SYNC_FENCE_BYTES).unwrap_or(u64::MAX);
+    let tail_end = self.end.saturating_add(fence_bytes);
+    self.end = refused.offset;
+    self.last_anchor = Some(before);
+    self.last_identity_prefix = before.identity_prefix;
+    self.owe_tail(refused, tail_end);
+  }
+
+  /// Ends the log before `first`, whose bytes and those after it up to `tail_end` are let go: `first`
+  /// is reopened as the unwritten tail, at which a recovery stops, and that mark is flushed alone at
+  /// once. The bytes are then stale ([`TailState::Stale`]), zeroed durably before the next append.
   ///
-  /// The log ends where it did at `start`, and records buffered before the group await a retry as
-  /// the failed flush left them ([`SyncState::SyncFailed`]). `first`, the group's first record, is
-  /// reopened as the unwritten tail, at which a recovery stops, and that marker is flushed alone at
-  /// once: a failed flush may have carried the records to the device (Rebello et al., ATC 2020), so
-  /// a power cut before the marker is durable would bring them back. The group's whole range is
-  /// then stale ([`TailState::Stale`]), zeroed durably before the next append.
-  ///
-  /// A refusal here is logged, not returned: the landers are owed the flush's own, and the next
-  /// append or sync writes the marker or the zeros again before anything else.
-  pub(crate) fn abandon_group(&mut self, start: GroupStart, first: &Located) {
-    let tail = AbandonedTail::of_committed(first);
-    self.tail_state = TailState::Stale {
-      tail_end: self.buffered_end(),
+  /// A refusal here is logged, not returned, since the landers are owed the one that brought them here:
+  /// the log then stays in [`SyncState::TailOwed`], and whatever comes next settles it first or is
+  /// refused.
+  fn owe_tail(&mut self, first: &Located, tail_end: u64) {
+    self.tail_state = TailState::Stale { tail_end };
+    self.sync_state = SyncState::TailOwed {
+      tail: AbandonedTail::of_committed(first),
     };
-    self.sync_state = match start.0 {
-      SyncState::Synced => SyncState::Synced,
-      SyncState::Buffered { end, last_anchor }
-      | SyncState::SyncFailed {
-        end, last_anchor, ..
-      } => SyncState::SyncFailed {
-        end,
-        last_anchor,
-        abandoned_tail: Some(tail),
-      },
-    };
-    let marked = self
-      .write_abandoned_tail(tail)
-      .and_then(|()| Ok(self.file.sync_data()?));
-    match marked {
-      Ok(()) => self.sync_barriers = self.sync_barriers.saturating_add(1),
-      Err(error) => slates_machine::log_line!(
-        "slates-store: a refused commit group at offset {} is not yet neutralized on the device ({error})",
-        tail.start
-      ),
+    if let Err(error) = self.settle_tail() {
+      slates_machine::log_line!(
+        "slates-store: refused landings at offset {} are not yet neutralized on the device ({error}); the log takes nothing until they are",
+        first.offset
+      );
     }
+  }
+
+  /// Makes the mark at which a recovery stops before refused records durable, where that is still owed
+  /// ([`SyncState::TailOwed`]); refused, it is owed still.
+  fn settle_tail(&mut self) -> Result<(), LogError> {
+    let SyncState::TailOwed { tail } = self.sync_state else {
+      return Ok(());
+    };
+    self.write_abandoned_tail(tail)?;
+    self.flush_buffered()?;
+    self.sync_barriers = self.sync_barriers.saturating_add(1);
+    self.sync_state = SyncState::Synced;
+    Ok(())
   }
 
   /// Executes one durable flush barrier (`sync_data`: `F_FULLFSYNC` on macOS, `fdatasync` on
@@ -1405,7 +1429,8 @@ impl<F: BlockFile> ChangesetLog<F> {
   /// Idempotent when already synced with a clean tail — at EOF, with an optional bound `SLSF`
   /// fence at `end` followed by zero bytes to EOF, or with an already-zeroed `[end, len)` —
   /// executing zero flush syscalls; if recovery stopped below EOF leaving stale non-zero trailing
-  /// bytes, clears `[end, tail_end)` durably once. Refused while
+  /// bytes, clears `[end, tail_end)` durably once, and where refused records' going is still owed
+  /// ([`SyncState::TailOwed`]), makes it durable before that. Refused while
   /// a record is open. After a failed flush (Rebello et al., ATC 2020), a retry re-verifies every
   /// buffered record in `[durable_end, buffered_end)` against `(offset, seal)` and re-writes those
   /// pages dirty in bounded chunks before calling `sync_data`, failing closed if any page was lost.
@@ -1414,7 +1439,8 @@ impl<F: BlockFile> ChangesetLog<F> {
       return Err(LogError::OutOfOrder("a sync with a record open"));
     }
     let (target_end, target_anchor, abandoned_tail) = match self.sync_state {
-      SyncState::Synced => {
+      SyncState::Synced | SyncState::TailOwed { .. } => {
+        self.settle_tail()?;
         self.clear_stale_tail()?;
         return Ok(self.end);
       }
