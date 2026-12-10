@@ -1,5 +1,5 @@
-//! Off-owner parallel pre-digesting for `FORMAT = 4` keyed log sections (Wave 13.2 `W13.2-C1`,
-//! §4.17.1).
+//! Off-owner parallel pre-digesting for `FORMAT = 4` log sections (keyed `Payload`/`Record` and
+//! unkeyed `Names`), Wave 13.2 `W13.2-C1` and `W13.2-C2`, §4.17.1.
 //!
 //! **Why this exists.** On large Git pushes, Mercurial unbundles, and Subversion loads, streaming
 //! every payload through the single `StoreOwner` OS thread serialized four independent passes over

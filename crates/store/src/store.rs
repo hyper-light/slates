@@ -950,7 +950,7 @@ struct RowJournal {
 }
 
 impl RowJournal {
-  /// Notes what `rows` holds under `key`, where the group has not written it yet.
+  /// Notes what `rows` holds under `key`, where it is not noted yet.
   fn note(
     &mut self,
     rows: &mut dyn RowStore,
@@ -971,6 +971,12 @@ impl RowJournal {
     Ok(())
   }
 
+  /// Takes in what a landing replaced, under keys no landing of the group before it wrote.
+  fn take_in(&mut self, landing: Self) {
+    self.bytes = self.bytes.saturating_add(landing.bytes);
+    self.before.extend(landing.before);
+  }
+
   /// Puts every row back as it was, all or none, folding the memtable into the trunk once where the
   /// engine wants extents for it.
   fn take_back<F: BlockFile>(&self, rows: &mut ShardDb<F>) -> Result<(), StoreError> {
@@ -987,11 +993,26 @@ impl RowJournal {
   }
 }
 
-/// The staged rows of a commit group's landing, each key's row noted in the group's journal before the
-/// group first writes it.
+/// The staged rows of a commit group's landing, each key's row noted in `landing` before the group first
+/// writes it. The notes join the group's journal only once the landing is committed
+/// ([`Store::commit_landing_in_group`]). A refused landing's must not: a key past what the engine takes
+/// would refuse the taking back of the whole group, at every retry, and their memory would count
+/// against the group's other landings.
 struct JournaledRows<'r, 'a, F: BlockFile> {
   staged: &'r mut StagedRows<'a, F>,
-  journal: &'r mut RowJournal,
+  /// What the group's landings before this one replaced.
+  group: &'r RowJournal,
+  landing: RowJournal,
+}
+
+impl<F: BlockFile> JournaledRows<'_, '_, F> {
+  /// Notes what the engine holds under `key`, where the group has not written it yet.
+  fn note(&mut self, key: &[u8]) -> Result<(), mantle_engine::error::Error> {
+    if self.group.before.contains_key(key) {
+      return Ok(());
+    }
+    self.landing.note(self.staged, key)
+  }
 }
 
 impl<F: BlockFile> RowStore for JournaledRows<'_, '_, F> {
@@ -1000,12 +1021,12 @@ impl<F: BlockFile> RowStore for JournaledRows<'_, '_, F> {
   }
 
   fn put(&mut self, key: &[u8], value: &[u8]) -> Result<(), mantle_engine::error::Error> {
-    self.journal.note(self.staged, key)?;
+    self.note(key)?;
     self.staged.put(key, value)
   }
 
   fn delete(&mut self, key: &[u8]) -> Result<(), mantle_engine::error::Error> {
-    self.journal.note(self.staged, key)?;
+    self.note(key)?;
     self.staged.delete(key)
   }
 
@@ -1023,6 +1044,14 @@ impl<F: BlockFile> RowStore for JournaledRows<'_, '_, F> {
   fn payload_bounds_for(&self, key: &[u8]) -> Option<(u64, u64)> {
     self.staged.payload_bounds_for(key)
   }
+}
+
+/// A synchronous landing's rows, prepared in the engine ([`StagedRows::prepare`]) so that they go in
+/// without refusal, and what they replace there: the commit group's to put back, once the landing is of
+/// it, and nothing for a landing alone.
+struct PreparedLanding<'r, F: BlockFile> {
+  rows: staged::PreparedStaged<'r, F>,
+  replaced: RowJournal,
 }
 
 /// Synchronous landings made durable by one flush ([`Store::open_group`]). Each is judged whole before
@@ -2291,7 +2320,7 @@ impl Store {
         &mut self.corrupt_rows_skipped,
         &mut self.index_state,
       ),
-      Some(&mut group.journal),
+      Some(&group.journal),
     );
     let (located, prepared) = match judged {
       Ok(committed) => committed,
@@ -2302,7 +2331,8 @@ impl Store {
         return Err(error);
       }
     };
-    let applied = prepared.commit();
+    group.journal.take_in(prepared.replaced);
+    let applied = prepared.rows.commit();
     self.index_state.join_group();
     group.first.get_or_insert(located);
     if let Err(error) = applied {
@@ -2941,11 +2971,15 @@ impl Store {
   /// The checkpoint at the log's end makes these changes durable. The cleaner can reclaim the abandoned
   /// record's log space. Returns the number of rows changed, or zero if the changeset was already absent.
   ///
+  /// A refused flush the checkpoint would have to retry is retried before any row goes. Were it refused
+  /// again only after they went, the next call would find the changeset gone and answer zero, with no
+  /// checkpoint made.
+  ///
   /// # Errors
   /// [`StoreError::BadRow`] for a row or section that does not decode; the log's and the engine's refusals.
   pub fn forget(&mut self, repository: u128, sequence: u64) -> Result<u64, StoreError> {
     self.settle_rows()?;
-    if self.has_pending_buffered() {
+    if self.has_pending_buffered() || self.log.is_sync_failed() {
       self.sync()?;
     }
     let mut buffer = Vec::new();
@@ -3019,9 +3053,11 @@ impl Store {
   /// each an intact trailer, header, and section heads ending where the next starts, with no
   /// damaged-record fallback), and so is a boundary no `C` row names (a checkpointed record whose
   /// rows were never applied). A healthy store scrubs clean whether or not a checkpoint ran, and a
-  /// damaged record anywhere in the unapplied tail refuses (A-946 R18).
+  /// damaged record anywhere in the unapplied tail refuses (A-946 R18). Refused too while rows a commit
+  /// group's refused landings left are not yet taken back.
   /// Never called by [`Store::open`].
   pub fn scrub(&mut self) -> Result<(), StoreError> {
+    self.settle_rows()?;
     let seal = self.log.seal();
     let preamble_len = u64::try_from(SEAL_PREAMBLE_BYTES).map_err(|_| LogError::TooLarge)?;
     let rows_end = match self.index_state.anchor {
@@ -7332,16 +7368,16 @@ fn validate_existing_record_slots<F: BlockFile>(
 }
 
 /// Prepares a synchronous landing's rows in the engine before its `SLCC` trailer is written, over every
-/// record before it, durable or of its own commit group, noting in `journal` (a group's) what they
-/// replace.
+/// record before it, durable or of its own commit group. In a group, whose journal `group` is, what they
+/// replace under keys the journal has not noted is returned with them.
 fn prepare_landing_rows<'a, F: BlockFile>(
   rows: &'a mut ShardDb<F>,
   pre: &crate::log::PreCommit<'_, F>,
   prepared: PreparedRecordRows,
   (page_size, memory_budget): (usize, usize),
   index_ctx: (&mut Vec<u8>, &mut u64, &mut StoreIndexState),
-  journal: Option<&mut RowJournal>,
-) -> Result<staged::PreparedStaged<'a, F>, StoreError> {
+  group: Option<&RowJournal>,
+) -> Result<PreparedLanding<'a, F>, StoreError> {
   let new_end = pre.located.end();
   let bounds = LogBounds {
     preamble_len: u64::try_from(SEAL_PREAMBLE_BYTES).map_err(|_| LogError::TooLarge)?,
@@ -7350,7 +7386,7 @@ fn prepare_landing_rows<'a, F: BlockFile>(
   };
   let log_ctx = (new_end, pre.seal, page_size);
   let mut staged = StagedRows::new(rows, bounds, memory_budget);
-  match journal {
+  let replaced = match group {
     None => {
       apply_prevalidated_record(
         &mut staged,
@@ -7360,11 +7396,13 @@ fn prepare_landing_rows<'a, F: BlockFile>(
         prepared,
         index_ctx,
       )?;
+      RowJournal::default()
     }
-    Some(journal) => {
+    Some(group) => {
       let mut rows = JournaledRows {
         staged: &mut staged,
-        journal,
+        group,
+        landing: RowJournal::default(),
       };
       apply_prevalidated_record(
         &mut rows,
@@ -7374,9 +7412,11 @@ fn prepare_landing_rows<'a, F: BlockFile>(
         prepared,
         index_ctx,
       )?;
+      rows.landing
     }
-  }
-  Ok(staged.prepare()?)
+  };
+  let rows = staged.prepare()?;
+  Ok(PreparedLanding { rows, replaced })
 }
 
 /// Verifies and queues every contiguous committed record in `[from, end)` (written directly to
@@ -7419,17 +7459,18 @@ fn prepare_open_rows<F: BlockFile>(
 /// (a row that does not decode, an engine out of room) leaves no byte of the commit, and the prepared
 /// rows returned then go in without refusal.
 ///
-/// Alone (`journal` none), the trailer's own flush is made before this returns. In a group the flush is
-/// the group's, made after the rows went in, and `journal` is what takes them back if it is refused.
+/// Alone (`group` none), the trailer's own flush is made before this returns. In a group, whose journal
+/// `group` is, the flush is the group's, made after the rows went in: what they replace is returned with
+/// them, and the journal, which takes them back if that flush is refused, takes it in before they go in.
 fn commit_prepared_landing_in<'r, F: BlockFile>(
   (log, rows, open_payloads): (&mut ChangesetLog<F>, &'r mut ShardDb<F>, &mut OpenPayloads),
   sizes: (usize, usize),
   (value, corrupt_rows_skipped, index_state): (&mut Vec<u8>, &mut u64, &mut StoreIndexState),
-  journal: Option<&mut RowJournal>,
-) -> Result<(Located, staged::PreparedStaged<'r, F>), StoreError> {
+  group: Option<&RowJournal>,
+) -> Result<(Located, PreparedLanding<'r, F>), StoreError> {
   let known_keyed = known_keyed_of(open_payloads, log)?;
   let skipped_before = *corrupt_rows_skipped;
-  let policy = match journal {
+  let policy = match group {
     None => SyncPolicy::Sync,
     Some(_) => SyncPolicy::Buffered,
   };
@@ -7438,9 +7479,9 @@ fn commit_prepared_landing_in<'r, F: BlockFile>(
     |pre, texts| {
       let prepared = prepare_open_rows(&pre, known_keyed, texts)?;
       let index_ctx = (value, &mut *corrupt_rows_skipped, &mut *index_state);
-      prepare_landing_rows(rows, &pre, prepared, sizes, index_ctx, journal)
+      prepare_landing_rows(rows, &pre, prepared, sizes, index_ctx, group)
     },
-    |prepared| Ok(prepared.abort()?),
+    |prepared| Ok(prepared.rows.abort()?),
   );
   if checked.is_err() {
     *corrupt_rows_skipped = skipped_before;
@@ -7577,7 +7618,7 @@ fn commit_over_applied_in<F: BlockFile>(
     (value, corrupt_rows_skipped, &mut *index_state),
     None,
   )?;
-  prepared.commit()?;
+  prepared.rows.commit()?;
   index_state.settle(Ok(located))
 }
 
@@ -8052,6 +8093,10 @@ fn decode_changeset(key: &[u8], value: &[u8]) -> Result<Changeset, StoreError> {
   })
 }
 
+/// A row as the engine holds it: its key and its value.
+#[cfg(all(test, unix))]
+pub(crate) type EngineRow = (Vec<u8>, Vec<u8>);
+
 /// What a test does to a store that its callers cannot: the faults a commit group must bear.
 #[cfg(all(test, unix))]
 impl Store {
@@ -8082,7 +8127,7 @@ impl Store {
   }
 
   /// Every row the engine holds, in key order.
-  pub(crate) fn raw_rows(&mut self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreError> {
+  pub(crate) fn raw_rows(&mut self) -> Result<Vec<EngineRow>, StoreError> {
     let (mut page, mut next) = (Rows::new(), Vec::new());
     let _ = self
       .rows
@@ -8104,6 +8149,8 @@ mod keyed_spill_tests {
   use super::*;
   use crate::texts::{Form, Place, TextEntry};
   use hyper_block::sim::SimFile;
+  #[cfg(unix)]
+  use hyper_block::sim::{Crash, Fault};
 
   struct SpillHarness {
     seal: [u8; SEAL_BYTES],
@@ -8426,27 +8473,29 @@ mod keyed_spill_tests {
           &mut harness.corrupt_rows_skipped,
           &mut harness.index_state,
         ),
-        Some(&mut group.journal),
+        Some(&group.journal),
       )
       .unwrap();
-      prepared.commit().unwrap();
+      group.journal.take_in(prepared.replaced);
+      prepared.rows.commit().unwrap();
       harness.index_state.join_group();
       group.first.get_or_insert(located);
     }
     group
   }
 
-  /// The sequences a cold open recovers from what `log`'s device kept.
+  /// The sequences a cold open recovers from what the log's device kept, and how many durable records it
+  /// reports lost.
   #[cfg(unix)]
-  fn recovered_sequences(image: &[u8], seal: [u8; SEAL_BYTES]) -> Vec<u64> {
+  fn recovered(image: &[u8], seal: [u8; SEAL_BYTES]) -> (Vec<u64>, u64) {
     let file = sim_from_image(image, 303);
     let preamble_len = u64::try_from(SEAL_PREAMBLE_BYTES).unwrap();
     let mut sequences = Vec::new();
-    ChangesetLog::recover_sealed(file, preamble_len, seal, |_, located| {
+    let log = ChangesetLog::recover_sealed(file, preamble_len, seal, |_, located| {
       sequences.push(located.header.sequence);
     })
     .unwrap();
-    sequences
+    (sequences, log.skipped())
   }
 
   /// W13.2-C2 (Rebello et al., ATC 2020): Do: land one changeset, with and without a buffered landing
@@ -8472,10 +8521,58 @@ mod keyed_spill_tests {
       harness.log.abandon_group(&group.first.unwrap());
       let image = harness.log.file().durable_image().unwrap();
       assert_eq!(
-        recovered_sequences(&image, harness.seal),
-        before,
+        recovered(&image, harness.seal),
+        (before, 0),
         "buffered {buffered}"
       );
+    }
+  }
+
+  /// A log holding landings 1 and 2 and the bytes of a landing of 100 KiB taken back: it was made durable
+  /// behind landing 2, buffered, whose rows the engine then refused.
+  #[cfg(unix)]
+  fn after_a_landing_taken_back() -> SpillHarness {
+    let mut harness = SpillHarness::new(1 << 20);
+    harness
+      .try_land_with_policy(1, b"one", 0, SyncPolicy::Sync)
+      .unwrap();
+    harness.try_land_buffered(2, b"two", 0).unwrap();
+    let damaged = content_key(blake3::hash(b"two").as_bytes());
+    harness.rows.put(&damaged, b"damaged").unwrap();
+    let payload = vec![0xC3; 100 << 10];
+    let refused = harness.try_land_with_policy(3, &payload, 0, SyncPolicy::Sync);
+    assert!(matches!(refused, Err(StoreError::BadRow)));
+    harness
+  }
+
+  /// Cuts the power after `ops` of the writes and flushes that clear a taken-back landing's bytes, the
+  /// device keeping what `crash` says of those not flushed, and opens the log cold: landings 1 and 2 are
+  /// there and nothing is reported lost. Returns whether the cut came before the clearing was done.
+  #[cfg(unix)]
+  fn cut_a_clearing_short(crash: Crash, ops: u64) -> bool {
+    let mut harness = after_a_landing_taken_back();
+    harness.log.file().inject(Fault::PowerCut { ops }).unwrap();
+    let cut = harness.log.sync().is_err();
+    harness.log.file().crash(crash).unwrap();
+    let image = harness.log.file().durable_image().unwrap();
+    assert_eq!(
+      recovered(&image, harness.seal),
+      (vec![1, 2], 0),
+      "{crash:?} after {ops} writes and flushes"
+    );
+    cut
+  }
+
+  /// W13.2-C2 R2 P2: Do: take back a landing of 100 KiB whose flush was made, and cut the power after each
+  /// write and flush of the sync that clears its bytes, the device keeping all, some or none of what was
+  /// not flushed. Expect: no cold open takes the landing for a durable one lost, since the mark that stops
+  /// it before the landing's bytes, and the fence that proves their flush, is the last of them to go.
+  #[cfg(unix)]
+  #[test]
+  fn a_taken_back_landings_clearing_reports_no_loss_wherever_the_power_is_cut() {
+    for crash in [Crash::KeepAll, Crash::Random, Crash::LoseAll] {
+      let cuts = (0u64..16).take_while(|ops| cut_a_clearing_short(crash, *ops));
+      assert!(cuts.count() > 2, "cut after each write and flush");
     }
   }
 

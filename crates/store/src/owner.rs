@@ -1278,10 +1278,10 @@ fn serve_one(
 }
 
 /// Serves `lead`, which ends in a flush: with the requests waiting behind it that can share the flush ([`serve_group`]),
-/// or, where the next cannot or none waits, by itself on the path it has always taken; so too while a refused flush
-/// awaits its retry, which only a sync served before the landings behind it gives them, and where `lead` is the open
-/// landing's commit behind buffered landings, which no flush can be made for before it. Returns the request taken and not
-/// served, to be served next.
+/// or, where the next cannot, none waits or the owner lets no more than one wait, by itself on the path it has always
+/// taken; so too while a refused flush awaits its retry, which only a sync served before the landings behind it gives
+/// them, and where `lead` is the open landing's commit behind buffered landings, which no flush can be made for before
+/// it. Returns the request taken and not served, to be served next.
 fn serve_flushing(
   (store, staging, texts): (&mut Store, &Staging, &mut TextCache),
   (landings, incoming): (&mut Landings, &mut ChannelReceiver<Asked>),
@@ -1293,7 +1293,7 @@ fn serve_flushing(
     matches!(lead.0.request, Request::Commit { .. }) && store.has_pending_buffered();
   let alone = store.awaits_flush_retry() || open_behind_buffered;
   match next {
-    Some(peer) if peer.request.shares_flush() && !alone => serve_group(
+    Some(peer) if peer.request.shares_flush() && !alone && landings.waiting > 1 => serve_group(
       (store, staging, texts),
       (landings, incoming),
       (lead, peer),

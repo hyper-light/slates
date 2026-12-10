@@ -198,6 +198,9 @@ const SECTION_OPEN_FLAG: u8 = 0x80;
 /// start, so [`open_record_exceeds_file`] finds such a record past every file's end, and the
 /// next open passes it as the unwritten tail in one step whatever the file's length.
 const UNWRITTEN_TAIL_LEN: u64 = u64::MAX;
+/// Format: the mark a recovery stops at before a let-go record: its header and its first section's head,
+/// open ([`ChangesetLog::write_abandoned_tail`]).
+const UNWRITTEN_MARK_BYTES: usize = HEADER_BYTES + SECTION_HEAD_BYTES;
 /// Format: a closed section head's 16-bit keyed section-head tag (`S_TAG`), after its flags byte
 /// (replacing the prior two reserved zero bytes in `FORMAT = 3`; open-section heads keep zero here
 /// because their 32-bit keyed CRC in `S_CRC` authenticates the entire open head; `S_LEN` remains
@@ -938,8 +941,8 @@ impl<F: BlockFile> ChangesetLog<F> {
     self.failing_syncs = count;
   }
 
-  /// [`BlockFile::sync_data`] for the records a [`Self::sync`] covers, and for the mark that lets
-  /// refused ones go ([`Self::settle_tail`]).
+  /// [`BlockFile::sync_data`] for the records a [`Self::sync`] covers, for the mark that lets refused
+  /// ones go ([`Self::settle_tail`]), and for the clearing of their bytes ([`Self::clear_stale_tail`]).
   fn flush_buffered(&mut self) -> Result<(), DiskError> {
     self.file.sync_data()?;
     #[cfg(all(test, unix))]
@@ -1364,9 +1367,12 @@ impl<F: BlockFile> ChangesetLog<F> {
   /// Lets every record committed since the log was last flushed go, `first` the first of them: the
   /// flush they shared was refused, or is never made. Their landers are refused, so none may ever be
   /// read back: not by a later [`Self::sync`], not by the store's closing one, and not by a recovery of
-  /// whatever part of them a failed flush did write (Rebello et al., ATC 2020).
+  /// whatever part of them a failed flush did write (Rebello et al., ATC 2020). What a landing refused
+  /// after the last of them left past it goes with them.
   pub(crate) fn abandon_group(&mut self, first: &Located) {
-    self.owe_tail(first, self.buffered_end());
+    let buffered = self.buffered_end();
+    let tail_end = self.file.len().unwrap_or(buffered).max(buffered);
+    self.owe_tail(first, tail_end);
   }
 
   /// Lets the last record, `refused`, go though its flush was made: its rows were refused after it, and
@@ -1488,19 +1494,34 @@ impl<F: BlockFile> ChangesetLog<F> {
     }
   }
 
-  /// Durably zeroes any stale bytes in `[self.end, tail_end)` left past a recovery cut before the
-  /// first append or sync of this session, preserving [`TailState::Stale`] on any write or flush
+  /// Durably zeroes any stale bytes in `[self.end, tail_end)` left past a recovery cut or by refused
+  /// records before the next append or sync, preserving [`TailState::Stale`] on any write or flush
   /// error so retries re-zero and re-sync before any new record can land over stale bytes.
+  ///
+  /// Where the bytes begin with the mark a recovery stops at, the mark goes last, after a flush of the
+  /// rest: were it gone first, a power cut would leave a taken-back record's sync-proof fence
+  /// ([`Self::take_back_last`]) for the next recovery to read as the loss of a durable record.
   fn clear_stale_tail(&mut self) -> Result<(), LogError> {
     let TailState::Stale { tail_end } = self.tail_state else {
       return Ok(());
     };
     if tail_end > self.end {
-      zero_span(&self.file, (self.end, tail_end))?;
-      self.file.sync_data()?;
-      self.sync_barriers = self.sync_barriers.saturating_add(1);
+      let mark_end = unwritten_mark_end(&self.file, (self.end, tail_end), &self.seal.0)?;
+      self.zero_durably((mark_end, tail_end))?;
+      self.zero_durably((self.end, mark_end))?;
     }
     self.tail_state = TailState::Clean;
+    Ok(())
+  }
+
+  /// Zeroes `span` and flushes it; an empty one needs neither.
+  fn zero_durably(&mut self, span: (u64, u64)) -> Result<(), LogError> {
+    if span.0 >= span.1 {
+      return Ok(());
+    }
+    zero_span(&self.file, span)?;
+    self.flush_buffered()?;
+    self.sync_barriers = self.sync_barriers.saturating_add(1);
     Ok(())
   }
 
@@ -1642,7 +1663,7 @@ impl<F: BlockFile> ChangesetLog<F> {
       &self.seal.0,
       &mut open_head,
     );
-    let mut marker = [0u8; HEADER_BYTES + SECTION_HEAD_BYTES];
+    let mut marker = [0u8; UNWRITTEN_MARK_BYTES];
     put_bytes(&mut marker, 0, &header_bytes);
     put_bytes(&mut marker, HEADER_BYTES, &open_head);
     self.file.write_all_at(&marker, tail.start)?;
@@ -1912,6 +1933,26 @@ fn verify_buffered_span<F: BlockFile>(
     "a failed sync lost buffered pages",
     |_| {},
   )
+}
+
+/// Where the mark a recovery stops at ends, when `[offset, end)` begins with one
+/// ([`UNWRITTEN_MARK_BYTES`]), or `offset` when it does not.
+fn unwritten_mark_end<F: BlockFile>(
+  file: &F,
+  (offset, end): (u64, u64),
+  seal: &[u8; SEAL_BYTES],
+) -> Result<u64, LogError> {
+  let Some(mark_end) = fits_after(offset, UNWRITTEN_MARK_BYTES, end)? else {
+    return Ok(offset);
+  };
+  let head_at = offset_after(offset, HEADER_BYTES)?;
+  let mut header = [0u8; HEADER_BYTES];
+  file.read_exact_at(&mut header, offset)?;
+  let mut open_head = [0u8; SECTION_HEAD_BYTES];
+  file.read_exact_at(&mut open_head, head_at)?;
+  let marked = decode_header_with_chain(&header, offset, seal).is_some()
+    && decode_open_section_head(&open_head, head_at, seal).is_some();
+  Ok(if marked { mark_end } else { offset })
 }
 
 /// Zeroes `[from, end)` in `file` in bounded [`VERIFY_PIECE`] chunks without heap allocation.
