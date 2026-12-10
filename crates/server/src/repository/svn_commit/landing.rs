@@ -21,13 +21,17 @@
 //! a piece at a time past one piece, before its replay; the replay is then the live path's own (`commit_record`, a
 //! revision's `RevisionReplay`).
 //!
-//! **A commit's texts** (C2 stage B): a client's commit lands the texts it brings in its changeset, so the store holds
-//! every text its history names ([`land_changeset`]): a `Payload` section of the texts' bytes, each whole, streamed from
-//! the content store a piece at a time (never one copy of them all); a `Texts` section naming each by its path, identity
-//! and length and its place in that payload (`slates_store::texts`, the format every tool shares), which the store
-//! indexes so it makes any of them again (`StoreHandle::text`); then the `Record`. One flush commits the three. Every
-//! reader reads a stored text a piece at a time back from there (C2 stage B part 2), and nothing keeps it in RAM once
-//! its revision stands.
+//! **A commit's texts** (C2 stage B; `W13.2-D2`): a client's commit lands the texts it brings in its changeset, so the
+//! store holds every text its history names ([`land_changeset`]): a `Payload` section of the texts' bytes, each whole;
+//! a `Texts` section naming each by its path, identity and length and its place in that payload (`slates_store::texts`,
+//! the format every tool shares), which the store indexes so it makes any of them again (`StoreHandle::text`); then the
+//! `Record`. Small changesets (`payload_len + texts_len + records_len <= PIECE_BYTES`) assemble all three sections in
+//! memory for one `StoreHandle::land` IPC message. Larger changesets stream through a sliced landing: off-owner
+//! [`PreDigestedSlab`] waves bounded by `ShardBudget` (holding at most one multi-MiB slab per active helper, filled in
+//! `min(copy_slice_bytes, PIECE_BYTES)` paced slices) when `payload_len > PIECE_BYTES`, or one `PIECE_BYTES` buffer at
+//! a time under tight budget or `<= PIECE_BYTES` payloads. One flush commits the three. Every reader reads a stored
+//! text back from there (C2 stage B part 2; `W13.2-D2` `plan_texts`), and nothing keeps it in RAM once its revision
+//! stands.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
@@ -249,8 +253,24 @@ const CHUNK_LEN_U64: u64 = 1024;
 /// BLAKE3 paper §2.1).
 const MAX_CV_STACK_DEPTH: usize = 55;
 
+/// Derived per-slice byte cap inside [`PayloadCursor::fill_slab_paced`] (R3):
+/// `min(state.config.copy_slice_bytes(), PIECE_BYTES).max(1)`, bounding both large-file memcpy
+/// bursts (half the shard's live quantum at the measured memcpy rate) and small-file
+/// `ContentStore::run_at` lookup runs to at most one store piece per state borrow.
+fn derived_fill_piece_bytes(state: &ShardState) -> Derived<usize> {
+  let copy_slice = usize::try_from(state.config.copy_slice_bytes()).unwrap_or(usize::MAX);
+  derived!(
+    copy_slice.min(PIECE_BYTES).max(1),
+    "min(DaemonConfig::copy_slice_bytes, slates_store::store::PIECE_BYTES).max(1)",
+    [
+      "DaemonConfig::copy_slice_bytes",
+      "slates_store::store::PIECE_BYTES",
+    ]
+  )
+}
+
 /// Streaming cursor reading contiguous bytes across `texts` from the shard's content store in
-/// multi-MiB slabs (one `with_state` borrow per slab instead of one per 64 KiB piece).
+/// `min(copy_slice_bytes, PIECE_BYTES)` paced slices per slab.
 struct PayloadCursor<'a> {
   texts: &'a [LandedText],
   text_idx: usize,
@@ -268,9 +288,27 @@ impl<'a> PayloadCursor<'a> {
     }
   }
 
+  /// Advances past any exhausted (`text_offset >= len`) entries and returns the active text.
+  fn current_text(&mut self) -> Option<&'a LandedText> {
+    while let Some(text) = self.texts.get(self.text_idx) {
+      if self.text_offset < text.len {
+        return Some(text);
+      }
+      self.text_idx = self.text_idx.saturating_add(1);
+      self.text_offset = 0;
+    }
+    None
+  }
+
   /// Fills `buffer` with exact `take` bytes starting at `self.payload_offset` from the shard's
-  /// content store in one `with_state` borrow.
-  fn fill_slab(&mut self, take: usize, buffer: &mut Vec<u8>) -> Result<(), Uncommitted> {
+  /// content store in `min(copy_slice_bytes, PIECE_BYTES)` slices, calling [`pace_payload_step`]
+  /// between slices so Shard 0 stays under its step quantum even across thousands of tiny texts.
+  async fn fill_slab_paced(
+    &mut self,
+    take: usize,
+    buffer: &mut Vec<u8>,
+    (step_start, idle_skips): (&mut u64, &mut u64),
+  ) -> Result<(), Uncommitted> {
     buffer.clear();
     if take == 0 {
       return Ok(());
@@ -280,39 +318,45 @@ impl<'a> PayloadCursor<'a> {
         .try_reserve_exact(take)
         .map_err(|_| Uncommitted::Unstored)?;
     }
-    let filled = crate::state::with_state(|state| {
-      crate::vcs_store::within_budget(state, 0, |stores| {
-        let content = stores.content()?;
-        self.copy_from_content(content, take, buffer)
+    while buffer.len() < take {
+      let deadline = (*step_start).saturating_add(crate::config::STEP_QUANTUM_CEILING_NS);
+      let progressed = crate::state::with_state(|state| {
+        let slice_cap = derived_fill_piece_bytes(state).get();
+        let slice_target = buffer.len().saturating_add(slice_cap).min(take);
+        crate::vcs_store::within_budget(state, 0, |stores| {
+          let content = stores.content()?;
+          self.copy_slice_from_content(content, slice_target, deadline, buffer)
+        })
       })
-    })
-    .flatten();
-    if filled != Some(()) || buffer.len() != take {
-      return Err(Uncommitted::NotHeld);
+      .flatten();
+      if progressed != Some(true) {
+        return Err(Uncommitted::NotHeld);
+      }
+      if buffer.len() < take {
+        pace_payload_step(step_start, idle_skips).await;
+      }
     }
     Ok(())
   }
 
-  /// Copies exact `take` bytes from `content` across sequential `self.texts` entries into `buffer`.
-  fn copy_from_content(
+  /// Copies up to `slice_target` total bytes in `buffer` from `content`, stopping early once at
+  /// least one run has been copied and `deadline` elapses (bounding lookup-heavy tiny texts).
+  fn copy_slice_from_content(
     &mut self,
     content: &slates_vcs::ContentStore,
-    take: usize,
+    slice_target: usize,
+    deadline: u64,
     buffer: &mut Vec<u8>,
-  ) -> Option<()> {
-    while buffer.len() < take {
-      let text = self.texts.get(self.text_idx)?;
-      if self.text_offset >= text.len {
-        self.text_idx = self.text_idx.saturating_add(1);
-        self.text_offset = 0;
-        continue;
-      }
+  ) -> Option<bool> {
+    let start_len = buffer.len();
+    while buffer.len() < slice_target {
+      let text = self.current_text()?;
       let run = content.run_at(
         &slates_vcs::ContentId(text.identity),
         text.len,
         self.text_offset,
       )?;
-      let want = take.saturating_sub(buffer.len());
+      let want = slice_target.saturating_sub(buffer.len());
       let step = run.len().min(want);
       if step == 0 {
         return None;
@@ -321,8 +365,11 @@ impl<'a> PayloadCursor<'a> {
       let step_u64 = u64::try_from(step).ok()?;
       self.text_offset = self.text_offset.saturating_add(step_u64);
       self.payload_offset = self.payload_offset.saturating_add(step_u64);
+      if buffer.len() < slice_target && slates_rt::futures::now_ns() >= deadline {
+        break;
+      }
     }
-    Some(())
+    Some(buffer.len() > start_len)
   }
 }
 
@@ -339,7 +386,15 @@ async fn land_single_message(
   let payload_cap = usize::try_from(payload_len).map_err(|_| Uncommitted::Unstored)?;
   let texts_cap = usize::try_from(texts_len).map_err(|_| Uncommitted::Unstored)?;
   let mut payload_bytes = Vec::new();
-  PayloadCursor::new(texts).fill_slab(payload_cap, &mut payload_bytes)?;
+  let mut step_start = slates_rt::futures::now_ns();
+  let mut idle_skips = 0u64;
+  PayloadCursor::new(texts)
+    .fill_slab_paced(
+      payload_cap,
+      &mut payload_bytes,
+      (&mut step_start, &mut idle_skips),
+    )
+    .await?;
   let payload_id = *blake3::hash(&payload_bytes).as_bytes();
   let mut texts_bytes = Vec::new();
   texts_bytes
@@ -654,12 +709,21 @@ struct SvnSlabTask {
   cancel: HelperCancelGuard,
 }
 
+/// One unfilled slab slice paired with its byte offset inside `SectionKind::Payload`.
+type RawSlab = (u64, Vec<u8>);
+
+/// One completed off-owner slab digest pair: plain whole-payload contribution plus sealed store slab.
+type DigestedSlab = (PlainSlabDigest, PreDigestedSlab);
+
+/// Completed `PreDigestedSlab` wave paired with the recovered shard budget guard.
+type CollectedPredigestedWave = (Vec<DigestedSlab>, Option<ShardBudgetGuard>);
+
 /// Output of one [`SvnSlabTask`] returned to the coordinator shard.
 ///
 /// Field declaration order is load-bearing for `Drop`: `result` (holding `PreDigestedSlab` and its
 /// `Vec<u8>`) frees its heap memory strictly before `_cancel` decrements `in_flight`.
 struct SvnSlabOutput {
-  result: Result<Option<(PlainSlabDigest, PreDigestedSlab)>, StoreError>,
+  result: Result<Option<DigestedSlab>, StoreError>,
   _cancel: HelperCancelGuard,
 }
 
@@ -884,7 +948,9 @@ async fn stream_predigested_inline(
     let slab_offset = cursor.payload_offset;
     let take =
       usize::try_from(payload_len.saturating_sub(slab_offset).min(piece_u64)).map_err(unstored)?;
-    cursor.fill_slab(take, &mut buffer)?;
+    cursor
+      .fill_slab_paced(take, &mut buffer, (&mut step_start, &mut idle_skips))
+      .await?;
     hasher.update(&buffer);
     let owned = core::mem::take(&mut buffer);
     let slab = ctx.digest_slab(slab_offset, owned).map_err(unstored)?;
@@ -901,14 +967,14 @@ async fn stream_predigested_inline(
 }
 
 /// Fills up to `wave_depth` multi-MiB slabs from `cursor` (reusing `recycled` buffers), enforcing
-/// A-783 adaptive pacing between fills on Shard 0.
+/// A-783 adaptive pacing both between slices inside each slab and between slabs on Shard 0.
 async fn fill_payload_wave(
   cursor: &mut PayloadCursor<'_>,
   payload_len: u64,
   (slab_u64, wave_depth): (u64, usize),
   recycled: &mut Vec<Vec<u8>>,
   (step_start, idle_skips): (&mut u64, &mut u64),
-) -> Result<Vec<(u64, Vec<u8>)>, Uncommitted> {
+) -> Result<Vec<RawSlab>, Uncommitted> {
   let mut raw = Vec::with_capacity(wave_depth);
   while cursor.payload_offset < payload_len && raw.len() < wave_depth {
     if !raw.is_empty() {
@@ -918,7 +984,9 @@ async fn fill_payload_wave(
     let take = usize::try_from(payload_len.saturating_sub(slab_offset).min(slab_u64))
       .map_err(|_| Uncommitted::Unstored)?;
     let mut buffer = recycled.pop().unwrap_or_default();
-    cursor.fill_slab(take, &mut buffer)?;
+    cursor
+      .fill_slab_paced(take, &mut buffer, (step_start, idle_skips))
+      .await?;
     raw.push((slab_offset, buffer));
   }
   Ok(raw)
@@ -929,13 +997,7 @@ async fn fill_payload_wave(
 fn collect_predigested_wave(
   outputs: Vec<SvnSlabOutput>,
   in_flight: InFlightBatchGuard,
-) -> Result<
-  (
-    Vec<(PlainSlabDigest, PreDigestedSlab)>,
-    Option<ShardBudgetGuard>,
-  ),
-  Uncommitted,
-> {
+) -> Result<CollectedPredigestedWave, Uncommitted> {
   let mut ready = Vec::with_capacity(outputs.len());
   let mut failed = false;
   for output in outputs {
@@ -958,7 +1020,7 @@ fn collect_predigested_wave(
 /// `cv_stack`, recycling returned buffers, and running A-783 pacing between unyielded sends.
 async fn send_predigested_wave(
   landing: &mut SlicedLanding,
-  ready: Vec<(PlainSlabDigest, PreDigestedSlab)>,
+  ready: Vec<DigestedSlab>,
   cv_stack: &mut PayloadCvStack,
   (recycled, wave_depth): (&mut Vec<Vec<u8>>, usize),
   (step_start, predigested_bytes, idle_skips): (&mut u64, &mut u64, &mut u64),
@@ -1993,16 +2055,25 @@ mod tests {
   /// Bundled outputs for [`svn_commit_small_single_message_land_and_replay`].
   #[derive(Clone)]
   struct SingleMessageOutput {
-    small_texts: Vec<LandedText>,
-    small_bodies: Vec<Vec<u8>>,
-    small_rec: Vec<u8>,
-    over_texts: Vec<LandedText>,
-    over_bodies: Vec<Vec<u8>>,
-    over_rec: Vec<u8>,
+    records: Vec<(u64, Vec<u8>)>,
+    texts: Vec<LandedText>,
+    bodies: Vec<Vec<u8>>,
   }
 
-  /// Lands a small `<= PIECE_BYTES` commit (1 message), a missing-text refusal (`NotHeld`), and a
-  /// `> PIECE_BYTES` boundary commit on shard 0.
+  /// Computes the exact single-text payload length such that `payload + texts + record ==
+  /// PIECE_BYTES` for `stage_landed_texts(..., prefix, &[body])`.
+  fn exact_piece_payload_len(prefix: &str, record_len: usize) -> usize {
+    let path_len = format!("/trunk/{prefix}_0.bin").len();
+    let texts_len = slates_store::texts::COUNT_BYTES
+      .saturating_add(slates_store::texts::entry_bytes(path_len, 0, false));
+    PIECE_BYTES
+      .checked_sub(texts_len.saturating_add(record_len))
+      .expect("exact boundary record + Texts entry must fit within PIECE_BYTES")
+  }
+
+  /// Lands a small `< PIECE_BYTES` commit, an exact `== PIECE_BYTES` commit, a `== PIECE_BYTES + 1`
+  /// total-bytes commit (`payload < PIECE_BYTES`), a missing-text refusal (`NotHeld`), and a
+  /// `payload == PIECE_BYTES + 1` predigested commit on shard 0.
   async fn run_single_message_land_legs(repo_id: RepositoryId) -> SingleMessageOutput {
     let disk = crate::state::with_state(|s| s.vcs_disk.clone())
       .flatten()
@@ -2015,19 +2086,54 @@ mod tests {
       .await
       .expect("single-message small commit land");
 
+    let exact_rec = b"exact-piece-bytes-record-2".to_vec();
+    let exact_len = exact_piece_payload_len("exact", exact_rec.len());
+    let exact_bodies = vec![landing_test_bytes(44, exact_len)];
+    let exact_texts =
+      crate::state::with_state(|s| stage_landed_texts(s, "exact", &exact_bodies)).unwrap();
+    let (exact_p, exact_t, _) = measured(&exact_texts).await.unwrap();
+    assert_eq!(
+      exact_p + exact_t + u64::try_from(exact_rec.len()).unwrap(),
+      u64::try_from(PIECE_BYTES).unwrap(),
+      "exact boundary leg must total exactly PIECE_BYTES"
+    );
+    land_changeset(&disk, (repo_id, 2), vec![exact_rec.clone()], &exact_texts)
+      .await
+      .expect("exact PIECE_BYTES single-message commit land");
+
+    let plus_one_rec = b"plus-one-piece-bytes-rec-3".to_vec();
+    let plus_one_len = exact_piece_payload_len("plus1", plus_one_rec.len()) + 1;
+    let plus_one_bodies = vec![landing_test_bytes(45, plus_one_len)];
+    let plus_one_texts =
+      crate::state::with_state(|s| stage_landed_texts(s, "plus1", &plus_one_bodies)).unwrap();
+    let (plus_p, plus_t, _) = measured(&plus_one_texts).await.unwrap();
+    assert_eq!(
+      plus_p + plus_t + u64::try_from(plus_one_rec.len()).unwrap(),
+      u64::try_from(PIECE_BYTES + 1).unwrap(),
+      "plus-one boundary leg must total exactly PIECE_BYTES + 1"
+    );
+    land_changeset(
+      &disk,
+      (repo_id, 3),
+      vec![plus_one_rec.clone()],
+      &plus_one_texts,
+    )
+    .await
+    .expect("PIECE_BYTES + 1 total sliced piecewise land");
+
     let missing = vec![LandedText {
       path: b"/trunk/not_held.bin".to_vec(),
       identity: *blake3::hash(b"never-staged").as_bytes(),
       len: 32,
     }];
-    let not_held = land_changeset(&disk, (repo_id, 2), vec![b"rec".to_vec()], &missing).await;
+    let not_held = land_changeset(&disk, (repo_id, 4), vec![b"rec".to_vec()], &missing).await;
     assert_eq!(not_held, Err(Uncommitted::NotHeld));
 
     let over_bodies = vec![landing_test_bytes(43, PIECE_BYTES + 1)];
-    let over_rec = b"over-piece-bytes-record-2".to_vec();
+    let over_rec = b"over-piece-bytes-record-4".to_vec();
     let over_texts =
       crate::state::with_state(|s| stage_landed_texts(s, "over", &over_bodies)).unwrap();
-    land_changeset(&disk, (repo_id, 2), vec![over_rec.clone()], &over_texts)
+    land_changeset(&disk, (repo_id, 4), vec![over_rec.clone()], &over_texts)
       .await
       .expect("over-piece-bytes sliced land");
 
@@ -2039,14 +2145,26 @@ mod tests {
       )
     })
     .unwrap();
-    assert_eq!(counts, (1, 2, u64::try_from(PIECE_BYTES + 1).unwrap()));
+    assert_eq!(counts, (2, 4, u64::try_from(PIECE_BYTES + 1).unwrap()));
     SingleMessageOutput {
-      small_texts,
-      small_bodies,
-      small_rec,
-      over_texts,
-      over_bodies,
-      over_rec,
+      records: vec![
+        (1, small_rec),
+        (2, exact_rec),
+        (3, plus_one_rec),
+        (4, over_rec),
+      ],
+      texts: small_texts
+        .into_iter()
+        .chain(exact_texts)
+        .chain(plus_one_texts)
+        .chain(over_texts)
+        .collect(),
+      bodies: small_bodies
+        .into_iter()
+        .chain(exact_bodies)
+        .chain(plus_one_bodies)
+        .chain(over_bodies)
+        .collect(),
     }
   }
 
@@ -2056,45 +2174,32 @@ mod tests {
       .flatten()
       .expect("disk");
     let repo_u128 = u128::from_be_bytes(repo_id.bytes);
-    assert_eq!(
-      changeset_records(&disk, repo_id, 1).await.unwrap(),
-      vec![out.small_rec]
-    );
-    assert_eq!(
-      changeset_records(&disk, repo_id, 2).await.unwrap(),
-      vec![out.over_rec]
-    );
-    let ids = vec![
-      out.small_texts[0].identity,
-      out.small_texts[1].identity,
-      out.over_texts[0].identity,
-    ];
-    let planned = crate::vcs_store::svn_texts::read_planned_texts(
-      &disk,
-      repo_u128,
-      &ids,
-      u64::try_from(PIECE_BYTES + 4096).unwrap(),
-      true,
-    )
-    .await
-    .expect("replayed texts");
-    assert_eq!(
-      planned.texts,
-      vec![
-        out.small_bodies[0].clone(),
-        out.small_bodies[1].clone(),
-        out.over_bodies[0].clone()
-      ]
-    );
+    for (seq, expected_rec) in out.records {
+      assert_eq!(
+        changeset_records(&disk, repo_id, seq).await.unwrap(),
+        vec![expected_rec]
+      );
+    }
+    let ids: Vec<[u8; 32]> = out.texts.iter().map(|t| t.identity).collect();
+    let total: u64 = out
+      .bodies
+      .iter()
+      .map(|b| u64::try_from(b.len()).unwrap())
+      .sum();
+    let planned =
+      crate::vcs_store::svn_texts::read_planned_texts(&disk, repo_u128, &ids, total + 4096, true)
+        .await
+        .expect("replayed texts");
+    assert_eq!(planned.texts, out.bodies);
   }
 
-  /// W13.2-D2 (1-message small `svn_commit` `disk.land` + replay & boundary oracle):
-  /// Do: (1) land a small text-carrying commit (`payload + texts + records <= PIECE_BYTES`),
-  /// verifying `vcs.svn.commit.single_message_lands == 1` and `predigested_payload_bytes == 0`;
-  /// (2) verify a missing content-store text returns `Err(Uncommitted::NotHeld)` without
-  /// incrementing `single_message_lands`; (3) land a changeset just over `PIECE_BYTES` and verify
-  /// `single_message_lands` stays `1`; (4) restart the `TestStore` owner and verify cold recovery
-  /// reads exact `Record` and `Texts` bytes.
+  /// W13.2-D2 (1-message small `svn_commit` `disk.land` + replay & exact boundary oracle):
+  /// Do: (1) land a small commit (`< PIECE_BYTES`) and an exact-limit commit
+  /// (`payload + texts + records == PIECE_BYTES`), verifying `single_message_lands == 2` and
+  /// `predigested_payload_bytes == 0`; (2) land a `payload + texts + records == PIECE_BYTES + 1`
+  /// commit (`payload < PIECE_BYTES`) and a `payload == PIECE_BYTES + 1` commit, plus a missing
+  /// text (`NotHeld`), verifying `single_message_lands` stays `2`; (3) restart the `TestStore`
+  /// owner and verify cold recovery reads exact `Record` and `Texts` bytes for every changeset.
   #[test]
   fn svn_commit_small_single_message_land_and_replay() {
     let mut store = crate::test_store::TestStore::start("svn-single-msg-land");
@@ -2126,5 +2231,143 @@ mod tests {
       patience,
     );
     daemon2.stop();
+  }
+
+  /// Helper for F3 regression test: stages `1_024` distinct 256-byte texts (`4 * PIECE_BYTES`,
+  /// one single multi-piece slab), measures mid-slab sibling preemption during `fill_payload_wave`
+  /// with `others_waiting() == true`, measures idle `pace_payload_step` skips when `!others_waiting()`,
+  /// and lands all 1,024 texts via `land_changeset`.
+  async fn run_f3_tiny_texts_slab_pacing(
+    repo_id: RepositoryId,
+    slab_cap: usize,
+  ) -> (Vec<LandedText>, Vec<Vec<u8>>, u64, u64) {
+    thread_local! {
+      static F3_SIBLING_TURNS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+      static F3_STOP_SIBLING: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    }
+    let count = (PIECE_BYTES * 4) / 256;
+    let bodies: Vec<Vec<u8>> = (0..count)
+      .map(|idx| {
+        let mut buf = landing_test_bytes(u8::try_from((idx % 250) + 1).unwrap(), 256);
+        let tag = u32::try_from(idx).unwrap().to_le_bytes();
+        buf[..4].copy_from_slice(&tag);
+        buf
+      })
+      .collect();
+    let payload_len = u64::try_from(PIECE_BYTES * 4).unwrap();
+    let slab_u64 = u64::try_from(slab_cap.max(PIECE_BYTES * 4)).unwrap();
+    let texts = crate::state::with_state(|s| stage_landed_texts(s, "tiny", &bodies)).unwrap();
+
+    // Leg A: waiting sibling must be scheduled mid-slab across PIECE_BYTES slices.
+    F3_SIBLING_TURNS.with(|c| c.set(0));
+    F3_STOP_SIBLING.with(|c| c.set(false));
+    let sibling = slates_rt::futures::spawn(async move {
+      while !F3_STOP_SIBLING.with(core::cell::Cell::get) {
+        F3_SIBLING_TURNS.with(|c| c.set(c.get().saturating_add(1)));
+        slates_rt::futures::yield_now().await;
+      }
+    })
+    .expect("spawn sibling");
+    slates_rt::futures::yield_now().await;
+    let turns_before = F3_SIBLING_TURNS.with(core::cell::Cell::get);
+    let mut cursor = PayloadCursor::new(&texts);
+    let mut recycled = Vec::new();
+    let mut step_start = slates_rt::futures::now_ns();
+    let mut preempted_skips = 0u64;
+    let raw = fill_payload_wave(
+      &mut cursor,
+      payload_len,
+      (slab_u64, 1),
+      &mut recycled,
+      (&mut step_start, &mut preempted_skips),
+    )
+    .await
+    .expect("fill single 256 KiB slab with sibling waiting");
+    let turns_during = F3_SIBLING_TURNS
+      .with(core::cell::Cell::get)
+      .saturating_sub(turns_before);
+    F3_STOP_SIBLING.with(|c| c.set(true));
+    let _ = slates_rt::futures::join(sibling).await;
+    assert_eq!(raw.len(), 1);
+    assert_eq!(raw[0].1.len(), PIECE_BYTES * 4);
+    assert_eq!(
+      preempted_skips, 0,
+      "active sibling must prevent idle yield skips during mid-slab fill"
+    );
+
+    // Leg B: idle shard fills the same single 256 KiB slab via paced pieces and records skips.
+    let mut idle_cursor = PayloadCursor::new(&texts);
+    let mut idle_start = slates_rt::futures::now_ns();
+    let mut idle_skips = 0u64;
+    let idle_raw = fill_payload_wave(
+      &mut idle_cursor,
+      payload_len,
+      (slab_u64, 1),
+      &mut recycled,
+      (&mut idle_start, &mut idle_skips),
+    )
+    .await
+    .expect("fill single 256 KiB slab on idle shard");
+    assert_eq!(idle_raw, raw);
+
+    let disk = crate::state::with_state(|s| s.vcs_disk.clone())
+      .flatten()
+      .expect("disk");
+    land_changeset(&disk, (repo_id, 1), vec![b"f3-tiny-rec".to_vec()], &texts)
+      .await
+      .expect("land 1024 tiny texts");
+    (texts, bodies, turns_during, idle_skips)
+  }
+
+  /// W13.2-D2 R1 P3 F3 regression test: Do stage 1,024 distinct 256-byte texts (`4 * PIECE_BYTES`,
+  /// fitting in one single multi-piece `PreDigestedSlab`), fill that single slab with a sibling
+  /// task waiting (`others_waiting() == true`) and on an idle shard, then land and read back every
+  /// text via `read_planned_texts`. Expect: mid-slab pacing yields at least 3 times across the 4
+  /// `PIECE_BYTES` slices so the sibling task runs `>= 3` turns during a single-slab fill, idle
+  /// fills skip yields cleanly (`idle_skips > 0`), and all 1,024 texts round-trip byte-for-byte.
+  #[test]
+  fn f3_fill_slab_paces_tiny_texts_within_single_slab_and_preserves_round_trip() {
+    let store = crate::test_store::TestStore::start("svn-f3-slab-pacing");
+    let handle = store.handle();
+    let daemon = crate::daemon::audit_daemon_configured(move |config| {
+      config.vcs_disk = Some(handle);
+    });
+    let repo_id = RepositoryId { bytes: [0x8D; 16] };
+    let repo_u128 = u128::from_be_bytes(repo_id.bytes);
+    let slab_cap = predigest_slab_cap().get();
+    let patience = std::time::Duration::from_secs(20);
+
+    let (texts, bodies, turns_during, idle_skips) = crate::test_store::run_at(
+      &daemon,
+      0,
+      move || run_f3_tiny_texts_slab_pacing(repo_id, slab_cap),
+      patience,
+    );
+    assert!(
+      turns_during >= 3,
+      "single 4*PIECE_BYTES slab fill must yield mid-slab so waiting sibling runs >= 3 turns (got {turns_during})"
+    );
+    assert!(
+      idle_skips > 0,
+      "idle single 4*PIECE_BYTES slab fill must execute mid-slab pace checks (got idle_skips={idle_skips})"
+    );
+    crate::test_store::run_at(
+      &daemon,
+      0,
+      move || async move {
+        let disk = crate::state::with_state(|s| s.vcs_disk.clone())
+          .flatten()
+          .expect("disk");
+        let ids: Vec<[u8; 32]> = texts.iter().map(|t| t.identity).collect();
+        let total = u64::try_from(PIECE_BYTES * 4).unwrap();
+        let planned =
+          crate::vcs_store::svn_texts::read_planned_texts(&disk, repo_u128, &ids, total, true)
+            .await
+            .expect("round-trip read of 1024 tiny texts");
+        assert_eq!(planned.texts, bodies);
+      },
+      patience,
+    );
+    daemon.stop();
   }
 }

@@ -481,10 +481,13 @@ struct VerifyBucketTask {
   cancel: HelperCancelGuard,
 }
 
+/// One verified fast-path text paired with its caller input-slice index.
+type IndexedText = (usize, Vec<u8>);
+
 /// Outcome of verifying one [`VerifyBucketTask`] on a `BulkPool` helper.
 enum VerifyBucketOutcome {
   /// All entries matched their expected plain 256-bit BLAKE3 identities.
-  Ok(Vec<(usize, Vec<u8>)>),
+  Ok(Vec<IndexedText>),
   /// First entry whose extracted bytes disagreed with its requested BLAKE3 identity.
   Corrupt(ContentIdentity),
   /// Coordinator cancelled this batch before verification finished.
@@ -556,13 +559,140 @@ fn planned_read_budget(max_bytes: u64) -> ParallelReadBudget {
   }
 }
 
-/// Maps non-`OverBudget` [`ParallelReadError`] variants into typed [`PlannedTextsError`].
+/// Whether `error` is an OS-level `DiskError::Io` (for example `EMFILE` / `ENFILE` descriptor
+/// exhaustion on `dup` or a transient OS read refusal) rather than on-disk corruption
+/// (`LogError::Corrupt`, `DiskError::Corrupt`, `DiskError::ShortRead`, or structural log errors).
+fn is_transient_disk_io(error: &slates_store::log::LogError) -> bool {
+  let slates_store::log::LogError::Disk(disk_error) = error else {
+    return false;
+  };
+  std::error::Error::source(disk_error)
+    .and_then(|source| source.downcast_ref::<std::io::Error>())
+    .is_some()
+}
+
+/// Whether a [`StoreError`] from `plan_texts`, `execute_verified_plan`, or verified-batch scatter
+/// reflects transient resource pressure (exhausted descriptors on `dup`, exhausted cancel slots,
+/// or slab/plan memory sizing) rather than missing or corrupt data. Falling back to
+/// [`StoreHandle::texts`] is sound because the store owner reuses its already open log descriptor
+/// and cryptographically verifies every returned text.
+fn is_transient_parallel_store_error(error: &StoreError) -> bool {
+  match error {
+    StoreError::Sizing(_) => true,
+    StoreError::Log(log_error) => is_transient_disk_io(log_error),
+    _ => false,
+  }
+}
+
+/// Whether a [`ParallelReadError`] from [`execute_verified_plan`] should fall back cleanly to
+/// [`StoreHandle::texts`] instead of failing the batch (never true for corruption, `BadRow`,
+/// `OwnerError::Gone`, or missing texts).
+fn is_transient_parallel_read_error(error: &ParallelReadError) -> bool {
+  match error {
+    ParallelReadError::OverBudget { .. } => true,
+    ParallelReadError::Store(store_error)
+    | ParallelReadError::Owner(OwnerError::Store(store_error)) => {
+      is_transient_parallel_store_error(store_error)
+    }
+    ParallelReadError::Owner(_) => false,
+  }
+}
+
+/// Maps non-fallback [`ParallelReadError`] variants into typed [`PlannedTextsError`].
 fn map_parallel_read_error(error: ParallelReadError) -> PlannedTextsError {
   match error {
     ParallelReadError::Owner(owner) => PlannedTextsError::Owner(owner),
     ParallelReadError::Store(store) => PlannedTextsError::Store(store),
     ParallelReadError::OverBudget { .. } => PlannedTextsError::PastCap,
   }
+}
+
+/// One-shot test faults for [`read_planned_texts`] transient-resource vs corruption boundaries.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TestPlannedFault {
+  /// Inject `Owner(Store(Log(Disk(Io { op: "duplicate", EMFILE }))))` on `plan_texts_on_owner`.
+  PlanDuplicateEmfile,
+  /// Inject `Store(Log(Disk(Io { op: "duplicate", EMFILE })))` on `execute_verified_plan`.
+  ExecuteDuplicateEmfile,
+  /// Inject `Store(Sizing("parallel read cancel slots exhausted"))` on `execute_verified_plan`.
+  ExecuteCancelSlotsExhausted,
+  /// Inject `Store(Log(Disk(Corrupt)))` on `execute_verified_plan` (must NOT fall back).
+  ExecuteDiskCorrupt,
+  /// Inject `Store(Log(Disk(ShortRead)))` on `execute_verified_plan` (must NOT fall back).
+  ExecuteDiskShortRead,
+}
+
+#[cfg(test)]
+thread_local! {
+  /// Thread-local one-shot fault injector for F1 regression tests (cleared immediately on take).
+  static TEST_PLANNED_FAULT: core::cell::Cell<Option<TestPlannedFault>> =
+    const { core::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn make_emfile_io_error() -> std::io::Error {
+  #[cfg(unix)]
+  {
+    std::io::Error::from_raw_os_error(libc::EMFILE)
+  }
+  #[cfg(not(unix))]
+  {
+    std::io::Error::other("too many open files")
+  }
+}
+
+#[cfg(test)]
+fn take_test_plan_fault() -> Option<PlannedTextsError> {
+  TEST_PLANNED_FAULT.with(|cell| {
+    if cell.get() != Some(TestPlannedFault::PlanDuplicateEmfile) {
+      return None;
+    }
+    cell.set(None);
+    Some(PlannedTextsError::Owner(OwnerError::Store(
+      StoreError::Log(slates_store::log::LogError::Disk(
+        hyper_block::DiskError::Io {
+          op: "duplicate",
+          path: std::path::PathBuf::from(slates_store::store::LOG_FILE),
+          source: make_emfile_io_error(),
+        },
+      )),
+    )))
+  })
+}
+
+#[cfg(test)]
+fn take_test_execute_fault() -> Option<ParallelReadError> {
+  TEST_PLANNED_FAULT.with(|cell| {
+    let fault = match cell.get()? {
+      TestPlannedFault::PlanDuplicateEmfile => return None,
+      TestPlannedFault::ExecuteDuplicateEmfile => ParallelReadError::Store(StoreError::Log(
+        slates_store::log::LogError::Disk(hyper_block::DiskError::Io {
+          op: "duplicate",
+          path: std::path::PathBuf::from(slates_store::store::LOG_FILE),
+          source: make_emfile_io_error(),
+        }),
+      )),
+      TestPlannedFault::ExecuteCancelSlotsExhausted => {
+        ParallelReadError::Store(StoreError::Sizing("parallel read cancel slots exhausted"))
+      }
+      TestPlannedFault::ExecuteDiskCorrupt => ParallelReadError::Store(StoreError::Log(
+        slates_store::log::LogError::Disk(hyper_block::DiskError::Corrupt {
+          path: std::path::PathBuf::from(slates_store::store::LOG_FILE),
+          what: "injected disk corrupt",
+        }),
+      )),
+      TestPlannedFault::ExecuteDiskShortRead => ParallelReadError::Store(StoreError::Log(
+        slates_store::log::LogError::Disk(hyper_block::DiskError::ShortRead {
+          path: std::path::PathBuf::from(slates_store::store::LOG_FILE),
+          offset: 0,
+          missing: PIECE_BYTES,
+        }),
+      )),
+    };
+    cell.set(None);
+    Some(fault)
+  })
 }
 
 /// Plans `identities` on `disk` (`StoreHandle::plan_texts`), retrying on `OwnerError::Busy` iff
@@ -573,6 +703,10 @@ async fn plan_texts_on_owner(
   identities: &[ContentIdentity],
   retry_busy: bool,
 ) -> Result<TextReadPlan, PlannedTextsError> {
+  #[cfg(test)]
+  if let Some(error) = take_test_plan_fault() {
+    return Err(error);
+  }
   loop {
     match disk.plan_texts(from, identities.to_vec()).await {
       Ok(plan) => return Ok(plan),
@@ -582,9 +716,9 @@ async fn plan_texts_on_owner(
   }
 }
 
-/// Executes a serial `StoreHandle::texts` fallback batch (used strictly for
-/// [`TextReadPlan::fallback`] or [`ParallelReadError::OverBudget`]), retrying `OwnerError::Busy`
-/// iff `retry_busy` is true.
+/// Executes a serial `StoreHandle::texts` fallback batch (used for [`TextReadPlan::fallback`] or
+/// transient non-corruption resource shortages in the parallel read path — never for missing or
+/// corrupt data), retrying `OwnerError::Busy` iff `retry_busy` is true.
 async fn fetch_serial_texts(
   disk: &StoreHandle,
   from: u128,
@@ -872,7 +1006,7 @@ fn partition_verify_buckets(
 /// shard task when `others_waiting()` or `STEP_QUANTUM_CEILING_NS` is reached (R8, R9).
 async fn verify_fast_texts_inline(
   entries: Vec<UnverifiedFastText>,
-) -> Result<Vec<(usize, Vec<u8>)>, PlannedTextsError> {
+) -> Result<Vec<IndexedText>, PlannedTextsError> {
   let on_task = slates_rt::futures::current_task().is_some();
   let mut step_start = slates_rt::futures::now_ns();
   let mut verified = Vec::with_capacity(entries.len());
@@ -930,7 +1064,7 @@ async fn verify_fast_texts(
   entries: Vec<UnverifiedFastText>,
   fast_total: u64,
   budget: ParallelReadBudget,
-) -> Result<Vec<(usize, Vec<u8>)>, PlannedTextsError> {
+) -> Result<Vec<IndexedText>, PlannedTextsError> {
   if entries.is_empty() {
     return Ok(Vec::new());
   }
@@ -970,7 +1104,7 @@ fn collect_verified_buckets(
   results: Vec<VerifyBucketOutput>,
   entry_count: usize,
   in_flight: InFlightBatchGuard,
-) -> Result<Vec<(usize, Vec<u8>)>, PlannedTextsError> {
+) -> Result<Vec<IndexedText>, PlannedTextsError> {
   let mut verified = Vec::with_capacity(entry_count);
   let mut first_error: Option<PlannedTextsError> = None;
   for output in results {
@@ -996,23 +1130,35 @@ fn collect_verified_buckets(
 }
 
 /// Executes [`TextReadPlan::fast`] via [`execute_verified_plan`] and verifies every extracted text
-/// against its requested plain BLAKE3 identity. Returns `Ok(None)` strictly on
-/// [`ParallelReadError::OverBudget`] so the caller falls back cleanly to `disk.texts`.
+/// against its requested plain BLAKE3 identity. Returns `Ok(None)` strictly on transient
+/// non-corruption resource shortages ([`ParallelReadError::OverBudget`], `StoreError::Sizing`, or
+/// OS `DiskError::Io` such as `EMFILE` on `dup`) so the caller falls back cleanly to `disk.texts`
+/// without hiding missing or corrupt data.
 async fn execute_fast_entries(
   plan: slates_store::verify::VerifiedReadPlan,
   fast_entries: Vec<PlannedText>,
   fast_total: u64,
   budget: ParallelReadBudget,
-) -> Result<Option<Vec<(usize, Vec<u8>)>>, PlannedTextsError> {
+) -> Result<Option<Vec<IndexedText>>, PlannedTextsError> {
   let extra_flat = plan.total_bytes;
-  let batch =
-    match execute_verified_plan(plan, ParallelReadOptions::default(), budget, extra_flat).await {
-      Ok(batch) => batch,
-      Err(ParallelReadError::OverBudget { .. }) => return Ok(None),
-      Err(error) => return Err(map_parallel_read_error(error)),
-    };
-  let unverified =
-    scatter_verified_batch(batch, &fast_entries).map_err(PlannedTextsError::Store)?;
+  #[cfg(test)]
+  let exec_result = match take_test_execute_fault() {
+    Some(error) => Err(error),
+    None => execute_verified_plan(plan, ParallelReadOptions::default(), budget, extra_flat).await,
+  };
+  #[cfg(not(test))]
+  let exec_result =
+    execute_verified_plan(plan, ParallelReadOptions::default(), budget, extra_flat).await;
+  let batch = match exec_result {
+    Ok(batch) => batch,
+    Err(error) if is_transient_parallel_read_error(&error) => return Ok(None),
+    Err(error) => return Err(map_parallel_read_error(error)),
+  };
+  let unverified = match scatter_verified_batch(batch, &fast_entries) {
+    Ok(entries) => entries,
+    Err(error) if is_transient_parallel_store_error(&error) => return Ok(None),
+    Err(error) => return Err(PlannedTextsError::Store(error)),
+  };
   verify_fast_texts(unverified, fast_total, budget)
     .await
     .map(Some)
@@ -1021,7 +1167,7 @@ async fn execute_fast_entries(
 /// Inserts verified `fast_verified` texts and serial `fallback` texts into exact input-index order.
 fn assemble_ordered_texts(
   total_len: usize,
-  fast_verified: Vec<(usize, Vec<u8>)>,
+  fast_verified: Vec<IndexedText>,
   fallback: &[FallbackText],
   fallback_texts: Vec<Vec<u8>>,
 ) -> Result<Vec<Vec<u8>>, PlannedTextsError> {
@@ -1052,6 +1198,56 @@ fn assemble_ordered_texts(
   Ok(ordered)
 }
 
+/// Serial `StoreHandle::texts` fallback returning `parallel_bytes == 0` under test builds.
+async fn read_serial_fallback(
+  disk: &StoreHandle,
+  from: u128,
+  identities: &[ContentIdentity],
+  max_bytes: u64,
+  retry_busy: bool,
+) -> Result<PlannedTexts, PlannedTextsError> {
+  let texts = fetch_serial_texts(disk, from, identities, max_bytes, retry_busy).await?;
+  Ok(PlannedTexts {
+    texts,
+    #[cfg(test)]
+    parallel_bytes: 0,
+  })
+}
+
+/// Executes the fast-path portion of a [`TextReadPlan`] when non-empty.
+async fn run_fast_plan(
+  fast: slates_store::verify::VerifiedReadPlan,
+  fast_entries: Vec<PlannedText>,
+  fast_total: u64,
+  max_bytes: u64,
+) -> Result<Option<Vec<IndexedText>>, PlannedTextsError> {
+  if fast_entries.is_empty() {
+    return Ok(Some(Vec::new()));
+  }
+  execute_fast_entries(
+    fast,
+    fast_entries,
+    fast_total,
+    planned_read_budget(max_bytes),
+  )
+  .await
+}
+
+/// Reads any deltified / non-`Raw` entries listed in [`TextReadPlan::fallback`] via `disk.texts`.
+async fn fetch_plan_fallback(
+  disk: &StoreHandle,
+  from: u128,
+  fallback: &[FallbackText],
+  fallback_cap: u64,
+  retry_busy: bool,
+) -> Result<Vec<Vec<u8>>, PlannedTextsError> {
+  if fallback.is_empty() {
+    return Ok(Vec::new());
+  }
+  let fallback_ids: Vec<ContentIdentity> = fallback.iter().map(|entry| entry.identity).collect();
+  fetch_serial_texts(disk, from, &fallback_ids, fallback_cap, retry_busy).await
+}
+
 /// Unified `A-987` parallel Subversion batch text reader (`W13.2-D2`):
 /// 1. Calls [`StoreHandle::plan_texts`] once on `StoreOwner` (`< 0.25 ms`, zero payload I/O).
 /// 2. Refuses any non-empty [`TextReadPlan::missing`] with [`PlannedTextsError::Missing`] (never
@@ -1060,9 +1256,12 @@ fn assemble_ordered_texts(
 ///    `ShardBudgetGuard` + `BatchCancelHandle` cancel safety and authenticates EVERY extracted text
 ///    against its requested 256-bit plain BLAKE3 identity (offloaded across `BulkPool` above
 ///    [`derived_blake3_offload_threshold`], paced inline below; corrupt -> typed refusal).
-/// 4. Falls back cleanly to [`StoreHandle::texts`] ONLY for [`TextReadPlan::fallback`] (deltified /
-///    non-`Raw`) or [`ParallelReadError::OverBudget`], never swallowing corrupt extents or missing
-///    entries. Records [`PLAN_TEXTS_PARALLEL_BYTES`] on parallel completion.
+/// 4. Falls back cleanly to [`StoreHandle::texts`] (which reuses the store owner's open descriptor
+///    and still cryptographically verifies every text) ONLY for [`TextReadPlan::fallback`]
+///    (deltified / non-`Raw`) or transient non-corruption resource shortages (`OverBudget`,
+///    `StoreError::Sizing`, or OS `DiskError::Io` such as `EMFILE` on `dup`), never swallowing
+///    corrupt extents, bad rows, or missing entries. Records [`PLAN_TEXTS_PARALLEL_BYTES`] on
+///    parallel completion.
 pub(crate) async fn read_planned_texts(
   disk: &StoreHandle,
   from: u128,
@@ -1077,7 +1276,15 @@ pub(crate) async fn read_planned_texts(
       parallel_bytes: 0,
     });
   }
-  let plan = plan_texts_on_owner(disk, from, identities, retry_busy).await?;
+  let plan = match plan_texts_on_owner(disk, from, identities, retry_busy).await {
+    Ok(plan) => plan,
+    Err(PlannedTextsError::Owner(OwnerError::Store(ref error)))
+      if is_transient_parallel_store_error(error) =>
+    {
+      return read_serial_fallback(disk, from, identities, max_bytes, retry_busy).await;
+    }
+    Err(error) => return Err(error),
+  };
   if !plan.missing.is_empty() {
     return Err(PlannedTextsError::Missing {
       count: plan.missing.len(),
@@ -1087,29 +1294,19 @@ pub(crate) async fn read_planned_texts(
   if fast_total > max_bytes {
     return Err(PlannedTextsError::PastCap);
   }
-  let budget = planned_read_budget(max_bytes);
-  let fast_verified = if plan.fast_entries.is_empty() {
-    Vec::new()
-  } else {
-    match execute_fast_entries(plan.fast, plan.fast_entries, fast_total, budget).await? {
+  let fast_verified =
+    match run_fast_plan(plan.fast, plan.fast_entries, fast_total, max_bytes).await? {
       Some(verified) => verified,
-      None => {
-        let texts = fetch_serial_texts(disk, from, identities, max_bytes, retry_busy).await?;
-        return Ok(PlannedTexts {
-          texts,
-          #[cfg(test)]
-          parallel_bytes: 0,
-        });
-      }
-    }
-  };
-  let fallback_texts = if plan.fallback.is_empty() {
-    Vec::new()
-  } else {
-    let fallback_ids: Vec<ContentIdentity> = plan.fallback.iter().map(|e| e.identity).collect();
-    let fallback_cap = max_bytes.saturating_sub(fast_total);
-    fetch_serial_texts(disk, from, &fallback_ids, fallback_cap, retry_busy).await?
-  };
+      None => return read_serial_fallback(disk, from, identities, max_bytes, retry_busy).await,
+    };
+  let fallback_texts = fetch_plan_fallback(
+    disk,
+    from,
+    &plan.fallback,
+    max_bytes.saturating_sub(fast_total),
+    retry_busy,
+  )
+  .await?;
   let texts = assemble_ordered_texts(
     identities.len(),
     fast_verified,
@@ -1260,13 +1457,14 @@ impl Drop for PrefetchLease {
   }
 }
 
-/// Lifecycle state of one 1-deep double-buffered async `StoreHandle::texts` prefetch.
+/// Lifecycle state of one 1-deep double-buffered async [`read_planned_texts`] prefetch.
 enum PrefetchState {
-  /// Request is currently executing on `StoreOwner` concurrently with current-batch streaming.
+  /// Request is currently executing via [`read_planned_texts`] concurrently with current-batch
+  /// streaming.
   InFlight {
     /// Text identities requested in exact DFS traversal order.
     identities: Vec<ContentIdentity>,
-    /// In-flight `StoreHandle::texts` future polled during TCP writes and on cache miss.
+    /// In-flight [`read_planned_texts`] future polled during TCP writes and on cache miss.
     future: PrefetchFuture,
   },
   /// Request completed during current-batch streaming; ready for zero-wait installation.
@@ -1293,10 +1491,10 @@ pub(crate) struct SvnPrefetch {
 }
 
 impl SvnPrefetch {
-  /// Plans, reserves budget for, and launches a 1-deep async `StoreHandle::texts` prefetch for
-  /// `upcoming`, polling the future once on the shard task context so the request is immediately
-  /// enqueued to `StoreOwner`. Returns `None` if nothing non-resident fits within the half-ceiling
-  /// budget or the request fails immediately.
+  /// Plans, reserves budget for, and launches a 1-deep async [`read_planned_texts`] prefetch for
+  /// `upcoming`, polling the future once on the shard task context so the plan request is
+  /// immediately enqueued to `StoreOwner`. Returns `None` if nothing non-resident fits within the
+  /// half-ceiling budget or the request fails immediately.
   pub(crate) async fn launch(
     repository: RepositoryId,
     upcoming: Vec<ContentIdentity>,
@@ -1529,7 +1727,7 @@ impl SvnPrefetch {
   }
 }
 
-/// Pairs `identities` with non-empty payload buffers returned by `StoreHandle::texts`.
+/// Pairs `identities` with non-empty payload buffers returned by [`read_planned_texts`].
 fn collect_non_empty(
   identities: Vec<ContentIdentity>,
   texts: Vec<Vec<u8>>,
@@ -1630,11 +1828,11 @@ pub(crate) enum LoadBatchError {
   StoreMissing,
 }
 
-/// Batch-prefetches `wanted` together with upcoming sibling non-HEAD texts in one `StoreHandle::texts`
-/// round-trip when `wanted` is at offset 0 and not already resident, reading record lengths through
-/// `held` (when present) or `lend_in` (enforcing `served` + `!importing`) and populating
-/// [`Pieces::cached`] within one half of the derived cache ceiling. Because prefetching is
-/// speculative, returns immediately on `OwnerError::Busy` or any store refusal without retrying.
+/// Batch-prefetches `wanted` together with upcoming sibling non-HEAD texts via
+/// [`read_planned_texts`] when `wanted` is at offset 0 and not already resident, reading record
+/// lengths through `held` (when present) or `lend_in` (enforcing `served` + `!importing`) and
+/// populating [`Pieces::cached`] within one half of the derived cache ceiling. Because prefetching
+/// is speculative, returns immediately on `OwnerError::Busy` or any store refusal without retrying.
 pub(crate) async fn prefetch_batch(
   repository: slates_db::catalog::RepositoryId,
   held: Option<&crate::vcs_store::svn_view::SvnHold>,
@@ -1891,10 +2089,7 @@ async fn fetch_missing_batch_texts(
   .ok_or(LoadBatchError::StoreMissing)??;
   let from = u128::from_be_bytes(repository.bytes);
   for (chunk, total) in partition_fetch_chunks(missing, batch_cap) {
-    if !fetch_one_chunk(&disk, from, &chunk, (total, batch_cap), loaded).await {
-      let _ = crate::state::with_state(|state| state.count(PIECE_UNFETCHED, 1));
-      return Err(LoadBatchError::StoreMissing);
-    }
+    fetch_one_chunk(&disk, from, &chunk, (total, batch_cap), loaded).await?;
   }
   Ok(())
 }
@@ -1926,39 +2121,90 @@ fn partition_fetch_chunks(
   chunks
 }
 
+/// Classifies a terminal [`PlannedTextsError`] (after [`read_planned_texts`] already attempted
+/// serial `disk.texts` fallback for transient parallel-read shortages) into [`LoadBatchError`]:
+/// residual sizing/memory exhaustion degrades cleanly to piecewise streaming (`Budget`) rather
+/// than claiming repository corruption (`StoreMissing` / `E160004`).
+fn classify_planned_chunk_error(error: &PlannedTextsError) -> LoadBatchError {
+  match error {
+    PlannedTextsError::Store(StoreError::Sizing(_))
+    | PlannedTextsError::Owner(OwnerError::Store(StoreError::Sizing(_))) => LoadBatchError::Budget,
+    PlannedTextsError::Missing { .. }
+    | PlannedTextsError::CorruptText { .. }
+    | PlannedTextsError::PastCap
+    | PlannedTextsError::Owner(_)
+    | PlannedTextsError::Store(_) => LoadBatchError::StoreMissing,
+  }
+}
+
 /// Executes one bounded [`read_planned_texts`] parallel batch chunk (or single-file piece read
 /// when individually larger than `batch_cap`) and guarantees every item in `chunk` is verified and
-/// present in `loaded`.
+/// present in `loaded`. Counts [`PIECE_UNFETCHED`] only on non-budget store refusals.
 async fn fetch_one_chunk(
   disk: &slates_store::owner::StoreHandle,
   from: u128,
   chunk: &[(ContentIdentity, u64)],
   (total, batch_cap): (u64, u64),
   loaded: &mut BTreeMap<ContentIdentity, Vec<u8>>,
-) -> bool {
-  if total <= batch_cap {
-    let ids: Vec<ContentIdentity> = chunk.iter().map(|(id, _)| *id).collect();
-    let planned = match read_planned_texts(disk, from, &ids, total, true).await {
-      Ok(planned) => planned,
-      Err(error) => {
+) -> Result<(), LoadBatchError> {
+  let result = if total <= batch_cap {
+    fetch_batch_chunk(disk, from, chunk, total, loaded).await
+  } else {
+    fetch_oversized_chunk(disk, from, chunk, loaded).await
+  };
+  if result == Err(LoadBatchError::StoreMissing) {
+    let _ = crate::state::with_state(|state| state.count(PIECE_UNFETCHED, 1));
+  }
+  result
+}
+
+/// Executes a bounded [`read_planned_texts`] chunk (`total <= batch_cap`) and records verified
+/// texts into `loaded`.
+async fn fetch_batch_chunk(
+  disk: &slates_store::owner::StoreHandle,
+  from: u128,
+  chunk: &[(ContentIdentity, u64)],
+  total: u64,
+  loaded: &mut BTreeMap<ContentIdentity, Vec<u8>>,
+) -> Result<(), LoadBatchError> {
+  let ids: Vec<ContentIdentity> = chunk.iter().map(|(id, _)| *id).collect();
+  let planned = match read_planned_texts(disk, from, &ids, total, true).await {
+    Ok(planned) => planned,
+    Err(error) => {
+      let mapped = classify_planned_chunk_error(&error);
+      if mapped == LoadBatchError::StoreMissing {
         slates_machine::log_line!(
           "slates-server: svn_texts planned batch read refused repository={from:032x}: {error}"
         );
-        return false;
       }
-    };
-    return record_batch_texts(chunk, planned.texts, loaded);
+      return Err(mapped);
+    }
+  };
+  if record_batch_texts(chunk, planned.texts, loaded) {
+    Ok(())
+  } else {
+    Err(LoadBatchError::StoreMissing)
   }
+}
+
+/// Reads an individually oversized (`total > batch_cap`) chunk entry-by-entry via
+/// [`fetch_single_whole`].
+async fn fetch_oversized_chunk(
+  disk: &slates_store::owner::StoreHandle,
+  from: u128,
+  chunk: &[(ContentIdentity, u64)],
+  loaded: &mut BTreeMap<ContentIdentity, Vec<u8>>,
+) -> Result<(), LoadBatchError> {
   for &(identity, size) in chunk {
     if loaded.contains_key(&identity) {
       continue;
     }
     let Some(bytes) = fetch_single_whole(disk, from, identity, size).await else {
-      return false;
+      return Err(LoadBatchError::StoreMissing);
     };
     loaded.insert(identity, bytes);
   }
-  true
+  Ok(())
 }
 
 /// Inserts exact-length verified texts returned by [`read_planned_texts`] into `loaded`, updates
@@ -4195,6 +4441,200 @@ mod tests {
         )))
       ),
       "corrupt on-disk block must return typed Store(Log(Corrupt)), got {disk_corrupt:?}"
+    );
+  }
+
+  /// Verifies one transient non-corruption fault falls back cleanly to `disk.texts` across both
+  /// `read_planned_texts` (`parallel_bytes == 0`) and `fetch_one_chunk` (`Ok(())`).
+  async fn assert_one_transient_fault_falls_back(
+    disk: &StoreHandle,
+    repo_u128: u128,
+    (ids, expected, chunk): (&[ContentIdentity], &[Vec<u8>], &[(ContentIdentity, u64)]),
+    (total, cap): (u64, u64),
+    fault: TestPlannedFault,
+  ) {
+    TEST_PLANNED_FAULT.with(|cell| cell.set(Some(fault)));
+    let res = read_planned_texts(disk, repo_u128, ids, cap, true)
+      .await
+      .unwrap_or_else(|err| panic!("transient fault {fault:?} must fall back, got {err:?}"));
+    assert_eq!(res.texts, expected);
+    assert_eq!(res.parallel_bytes, 0);
+
+    TEST_PLANNED_FAULT.with(|cell| cell.set(Some(fault)));
+    let mut loaded = BTreeMap::new();
+    assert_eq!(
+      fetch_one_chunk(disk, repo_u128, chunk, (total, cap), &mut loaded).await,
+      Ok(()),
+      "fetch_one_chunk must recover from transient fault {fault:?} without false E160004"
+    );
+    assert_eq!(loaded.get(&ids[0]), Some(&expected[0]));
+    assert_eq!(loaded.get(&ids[1]), Some(&expected[1]));
+  }
+
+  /// Verifies one non-IO disk fault (`DiskError::Corrupt` / `DiskError::ShortRead`) refuses
+  /// strictly without falling back to `disk.texts`.
+  async fn assert_one_strict_disk_fault_refuses(
+    disk: &StoreHandle,
+    repo_u128: u128,
+    ids: &[ContentIdentity],
+    cap: u64,
+    strict_fault: TestPlannedFault,
+  ) {
+    TEST_PLANNED_FAULT.with(|cell| cell.set(Some(strict_fault)));
+    let err = read_planned_texts(disk, repo_u128, ids, cap, true)
+      .await
+      .err();
+    assert!(
+      matches!(
+        err,
+        Some(PlannedTextsError::Store(StoreError::Log(
+          slates_store::log::LogError::Disk(_)
+        )))
+      ),
+      "non-IO disk fault {strict_fault:?} must refuse strictly without fallback, got {err:?}"
+    );
+  }
+
+  /// Helper for F1 regression test: verifies each transient non-corruption fault falls back
+  /// cleanly to `disk.texts`, while non-IO disk faults and forged BLAKE3 refuse strictly.
+  async fn assert_f1_transient_fallbacks_and_strict_refusals(
+    disk: &StoreHandle,
+    repo_u128: u128,
+    fx: &PlannedTextsFixture,
+    cap: u64,
+  ) {
+    let ids = [fx.raw_ids[0], fx.raw_ids[3]];
+    let expected = vec![fx.raw_bodies[0].clone(), fx.raw_bodies[3].clone()];
+    let chunk: Vec<(ContentIdentity, u64)> = ids
+      .iter()
+      .zip(expected.iter())
+      .map(|(&id, body)| (id, u64::try_from(body.len()).unwrap()))
+      .collect();
+    let total: u64 = chunk.iter().map(|&(_, size)| size).sum();
+
+    for fault in [
+      TestPlannedFault::PlanDuplicateEmfile,
+      TestPlannedFault::ExecuteDuplicateEmfile,
+      TestPlannedFault::ExecuteCancelSlotsExhausted,
+    ] {
+      assert_one_transient_fault_falls_back(
+        disk,
+        repo_u128,
+        (&ids, &expected, &chunk),
+        (total, cap),
+        fault,
+      )
+      .await;
+    }
+    for strict_fault in [
+      TestPlannedFault::ExecuteDiskCorrupt,
+      TestPlannedFault::ExecuteDiskShortRead,
+    ] {
+      assert_one_strict_disk_fault_refuses(disk, repo_u128, &ids, cap, strict_fault).await;
+    }
+
+    let forged_chunk = [(
+      fx.forged_large_id,
+      u64::try_from(PIECE_BYTES + 4_096).unwrap(),
+    )];
+    let mut forged_loaded = BTreeMap::new();
+    assert_eq!(
+      fetch_one_chunk(
+        disk,
+        repo_u128,
+        &forged_chunk,
+        (forged_chunk[0].1, cap),
+        &mut forged_loaded
+      )
+      .await,
+      Err(LoadBatchError::StoreMissing),
+      "forged plain BLAKE3 must still be refused by fetch_one_chunk"
+    );
+  }
+
+  /// W13.2-D2 R1 P2 F1 regression test: Do inject transient descriptor (`EMFILE` on `duplicate` in
+  /// `plan_texts` and `execute_verified_plan`) and cancel-slot (`StoreError::Sizing`) shortages on
+  /// a healthy `TestStore`, plus non-IO disk faults (`DiskError::Corrupt`, `DiskError::ShortRead`),
+  /// forged BLAKE3, and a real 1-bit `LOG_FILE` corruption after owner restart. Expect: transient
+  /// shortages fall back cleanly to `disk.texts` (`parallel_bytes == 0`, exact bytes, zero false
+  /// `E160004`), while `DiskError::Corrupt`, `DiskError::ShortRead`, forged BLAKE3, and 1-bit
+  /// `LOG_FILE` corruption still refuse strictly with typed errors.
+  #[test]
+  fn f1_transient_descriptor_and_sizing_shortages_fallback_without_hiding_corruption() {
+    let mut store = crate::test_store::TestStore::start("svn-f1-transient-fallback");
+    let handle = store.handle();
+    let daemon = crate::daemon::audit_daemon_configured(move |config| {
+      config.vcs_disk = Some(handle);
+    });
+    let repo_id = RepositoryId { bytes: [0x5B; 16] };
+    let repo_u128 = u128::from_be_bytes(repo_id.bytes);
+    let patience = std::time::Duration::from_secs(15);
+
+    let (corrupt_offset, corrupt_id, corrupt_len) = crate::test_store::run_at(
+      &daemon,
+      0,
+      move || async move {
+        let disk = crate::state::with_state(|s| s.vcs_disk.clone())
+          .flatten()
+          .expect("disk");
+        let fx = land_planned_texts_fixture(&disk, repo_id).await;
+        let cap = fx.raw_total + u64::try_from(fx.delta_body.len()).unwrap() + 65_536;
+        assert_f1_transient_fallbacks_and_strict_refusals(&disk, repo_u128, &fx, cap).await;
+        (
+          fx.corrupt_target_offset,
+          fx.raw_ids[2],
+          u64::try_from(fx.raw_bodies[2].len()).unwrap(),
+        )
+      },
+      patience,
+    );
+    daemon.stop();
+
+    store.stop_owner();
+    flip_log_bit(store.dir(), corrupt_offset);
+    store.restart_owner();
+    let restarted = store.handle();
+    let daemon2 = crate::daemon::audit_daemon_configured(move |config| {
+      config.vcs_disk = Some(restarted);
+    });
+    let (planned_err, chunk_res) = crate::test_store::run_at(
+      &daemon2,
+      0,
+      move || async move {
+        let disk = crate::state::with_state(|s| s.vcs_disk.clone())
+          .flatten()
+          .expect("disk");
+        let planned_err =
+          read_planned_texts(&disk, repo_u128, &[corrupt_id], corrupt_len + 4096, true)
+            .await
+            .err();
+        let mut loaded = BTreeMap::new();
+        let chunk_res = fetch_one_chunk(
+          &disk,
+          repo_u128,
+          &[(corrupt_id, corrupt_len)],
+          (corrupt_len, corrupt_len + 4096),
+          &mut loaded,
+        )
+        .await;
+        (planned_err, chunk_res)
+      },
+      patience,
+    );
+    daemon2.stop();
+    assert!(
+      matches!(
+        planned_err,
+        Some(PlannedTextsError::Store(StoreError::Log(
+          slates_store::log::LogError::Corrupt(_)
+        )))
+      ),
+      "1-bit LOG_FILE corruption must still refuse typed Store(Log(Corrupt)), got {planned_err:?}"
+    );
+    assert_eq!(
+      chunk_res,
+      Err(LoadBatchError::StoreMissing),
+      "1-bit LOG_FILE corruption must still refuse in fetch_one_chunk"
     );
   }
 }
