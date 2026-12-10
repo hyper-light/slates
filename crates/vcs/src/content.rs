@@ -1019,6 +1019,15 @@ impl ParallelWindowHasher {
   }
 }
 
+/// A window waiting for its hash ([`JoinedHash`]).
+#[derive(Debug)]
+struct Waiting {
+  /// Its bytes, read here until the store keeps them.
+  bytes: Vec<u8>,
+  /// What it charges the store meanwhile: its bytes, and the copy of them handed out where one was.
+  charged: u64,
+}
+
 /// What a content's bytes are, which decides how its identity is hashed and what freeing it gives back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Form {
@@ -1390,8 +1399,8 @@ struct JoinedHash {
   stamp: HasherStamp,
   /// Each kept window's chaining value at its place in the object, in order.
   subtree_cvs: Vec<blake3::hazmat::ChainingValue>,
-  /// The windows handed out and not yet kept, in order, their bytes charged to the store and read here meanwhile.
-  waiting: VecDeque<Vec<u8>>,
+  /// The windows handed out and not yet kept, in order.
+  waiting: VecDeque<Waiting>,
   /// Buffers of windows since kept, for the windows to come: at most as many as waited at once.
   spare: Vec<Vec<u8>>,
   /// Whether the object's last window, shorter than the others, was handed out: no byte may follow it.
@@ -1435,7 +1444,10 @@ impl Writing {
       return Some(&self.pending);
     }
     let joined = self.joined.as_ref()?;
-    joined.waiting.get(after).map(Vec::as_slice)
+    joined
+      .waiting
+      .get(after)
+      .map(|waiting| waiting.bytes.as_slice())
   }
 
   /// The buffer the object's windows were filled in, taken out, emptied: what a writer that puts object after object
@@ -2241,9 +2253,11 @@ impl ContentStore {
   /// Takes `bytes`, the object's next piece of any length, as [`ContentStore::put_window`] does, hashing none of them:
   /// each window they fill is handed out in the answer, in order, to be hashed anywhere ([`WindowWork::hash`]) and its
   /// hash handed to [`ContentStore::keep_prehashed`] in that order. Until then its bytes are read as any of the
-  /// object's are ([`ContentStore::writing_piece`]) and charged to the store, so a budget that could not keep them
-  /// refuses them as they come. A window whose hash never comes back is hashed by whatever ends the object
-  /// ([`ContentStore::finish_object`]). Refused, the object is given back with [`ContentStore::abandon_object`].
+  /// object's are ([`ContentStore::writing_piece`]), and they and the copy handed out are charged to the store. A
+  /// budget with no room for the copies is no refusal: the windows waiting are hashed and kept here, as
+  /// [`ContentStore::put_window`] keeps them, so whatever it takes this takes. A window whose hash never comes back is
+  /// hashed by whatever ends the object ([`ContentStore::finish_object`]). Refused, the object is given back with
+  /// [`ContentStore::abandon_object`].
   ///
   /// # Errors
   /// [`ContentStore::put`]'s; [`ContentRefused::PastWindow`] for bytes after the object's last window was handed out
@@ -2275,7 +2289,7 @@ impl ContentStore {
       writing.pending.extend_from_slice(taken);
       rest = left;
       if writing.pending.len() == window {
-        works.push(self.hand_out(writing)?);
+        works.extend(self.hand_out(writing)?);
       }
     }
     Ok(works)
@@ -2296,12 +2310,20 @@ impl ContentStore {
       return Ok(None);
     };
     joined.ended = true;
-    self.hand_out(writing).map(Some)
+    self.hand_out(writing)
   }
 
-  /// Moves the window `writing` filled to those waiting for their hash, its bytes charged to the store meanwhile, and
-  /// makes the work that hashes it over a copy of them.
-  fn hand_out(&mut self, writing: &mut Writing) -> Result<WindowWork, ContentRefused> {
+  /// Moves the window `writing` filled to those waiting for their hash, and makes the work that hashes it over a copy of
+  /// its bytes; none where the store has no room for the copy, the window then hashed and kept here, behind those
+  /// waiting before it.
+  fn hand_out(&mut self, writing: &mut Writing) -> Result<Option<WindowWork>, ContentRefused> {
+    let len = width(writing.pending.len())?;
+    if self.charge(len).is_err() {
+      // What waits charges copies the store need not hold: kept, it charges its own bytes alone.
+      self.keep_waiting_here(writing)?;
+      self.charge(len)?;
+    }
+    let has_room = self.charge(len).is_ok();
     let window = self.window.get();
     let window_index = writing
       .windows
@@ -2310,23 +2332,27 @@ impl ContentStore {
     let start_offset = width(window_index)?
       .checked_mul(width(window)?)
       .ok_or(ContentRefused::CountExhausted)?;
-    self.charge(width(writing.pending.len())?)?;
     let joined = writing.joined.as_mut().ok_or(ContentRefused::NotHeld)?;
     let next = joined.spare.pop().unwrap_or_default();
-    let filled = std::mem::replace(&mut writing.pending, next);
-    let work = WindowWork {
+    let bytes = std::mem::replace(&mut writing.pending, next);
+    let work = has_room.then(|| WindowWork {
       stamp: joined.stamp,
       window_index,
       start_offset,
       window,
-      bytes: filled.clone(),
-    };
-    joined.waiting.push_back(filled);
+      bytes: bytes.clone(),
+    });
+    let charged = len.saturating_add(if has_room { len } else { 0 });
+    joined.waiting.push_back(Waiting { bytes, charged });
+    if work.is_none() {
+      self.keep_waiting_here(writing)?;
+    }
     Ok(work)
   }
 
   /// Keeps the oldest window of `writing` waiting for its hash under `digest`, the hash of the very window
-  /// [`ContentStore::put_window_prehashed`] handed out for it, hashing nothing.
+  /// [`ContentStore::put_window_prehashed`] handed out for it, hashing nothing. The hash of a window kept here
+  /// meanwhile, the store short of room, changes nothing.
   ///
   /// # Errors
   /// [`ContentRefused::NotHeld`] for another window's hash, or another object's, the window left waiting;
@@ -2337,10 +2363,13 @@ impl ContentStore {
     digest: WindowDigest,
   ) -> Result<(), ContentRefused> {
     let joined = writing.joined.as_ref().ok_or(ContentRefused::NotHeld)?;
+    if digest.stamp == joined.stamp && digest.window_index < writing.windows.len() {
+      return Ok(());
+    }
     let oldest = joined.waiting.front().ok_or(ContentRefused::NotHeld)?;
     let is_its_own = digest.stamp == joined.stamp
       && digest.window_index == writing.windows.len()
-      && digest.len == oldest.len()
+      && digest.len == oldest.bytes.len()
       && digest.window == self.window.get();
     let subtree_cv = digest
       .subtree_cv
@@ -2362,7 +2391,7 @@ impl ContentStore {
       let offset = width(writing.windows.len())?
         .checked_mul(width(self.window.get())?)
         .ok_or(ContentRefused::CountExhausted)?;
-      let (identity, subtree_cv) = hash_window_piece(offset, oldest, true);
+      let (identity, subtree_cv) = hash_window_piece(offset, &oldest.bytes, true);
       let subtree_cv = subtree_cv.ok_or(ContentRefused::NotHeld)?;
       self.keep_oldest(writing, (identity, subtree_cv))?;
     }
@@ -2377,8 +2406,9 @@ impl ContentStore {
     (identity, subtree_cv): (ContentId, blake3::hazmat::ChainingValue),
   ) -> Result<(), ContentRefused> {
     let joined = writing.joined.as_mut().ok_or(ContentRefused::NotHeld)?;
-    let mut bytes = joined.waiting.pop_front().ok_or(ContentRefused::NotHeld)?;
-    self.discharge(width(bytes.len())?)?;
+    let Waiting { mut bytes, charged } =
+      joined.waiting.pop_front().ok_or(ContentRefused::NotHeld)?;
+    self.discharge(charged)?;
     let stored = self.keep_with_id(identity, Form::Window, &bytes)?;
     writing.windows.push(stored.identity);
     joined.subtree_cvs.push(subtree_cv);
@@ -2513,7 +2543,7 @@ impl ContentStore {
       let _ = self.release(identity);
     }
     for waiting in writing.joined.iter().flat_map(|joined| &joined.waiting) {
-      let _ = self.discharge(width(waiting.len()).unwrap_or(0));
+      let _ = self.discharge(waiting.charged);
     }
   }
 
@@ -6350,6 +6380,42 @@ mod tests {
     (store, identity)
   }
 
+  /// `payload` put every way the store takes an object, its windows hashed away in pieces of `piece` bytes and handed
+  /// back `lag` windows late: each way holds the same contents by the same counts under the plain BLAKE3 of its bytes,
+  /// and every window of an object longer than one was kept under a hash made elsewhere.
+  fn assert_prehashed_is_put_window(payload: &[u8], (window, piece, lag): (usize, usize, usize)) {
+    let label = format!(
+      "{} bytes, window {window}, piece {piece}, {lag} late",
+      payload.len()
+    );
+    let mut whole = ContentStore::new(1 << 22, window).unwrap();
+    let named = whole.put_object(payload).unwrap();
+    assert_eq!(named, ContentId::of(payload), "{label}");
+    let mut streamed = ContentStore::new(1 << 22, window).unwrap();
+    let mut writing = streamed.begin_object();
+    for bytes in payload.chunks(piece) {
+      streamed.put_window(&mut writing, bytes).unwrap();
+    }
+    assert_eq!(streamed.finish_object(&mut writing).unwrap(), named);
+    let (store, identity) = put_prehashed(payload, (window, piece, lag));
+    assert_eq!(identity, named, "{label}");
+    assert_eq!(held(&store), held(&streamed), "{label}");
+    assert_eq!(
+      (store.used(), store.charged(), held(&store)),
+      (whole.used(), 0, held(&whole)),
+      "{label}"
+    );
+    let windows = match payload.len() {
+      one if one < window => 0,
+      len => len.div_ceil(window),
+    };
+    assert_eq!(
+      store.counters().prehashed_windows,
+      u64::try_from(windows).unwrap(),
+      "{label}"
+    );
+  }
+
   /// W13.2-E item 2. Do: put objects of every length about a window's edges a piece at a time, their windows hashed
   /// away from the store (`put_window_prehashed`, `keep_prehashed`), the hashes handed back at once and several windows
   /// late, beside `put_window` and `put_object`. Expect: the same identity, the plain BLAKE3 of the bytes, the same
@@ -6370,47 +6436,19 @@ mod tests {
         17 * window + 3,
       ] {
         let payload = patterned(len);
-        let mut whole = ContentStore::new(1 << 22, window).unwrap();
-        let named = whole.put_object(&payload).unwrap();
-        assert_eq!(named, ContentId::of(&payload));
         for (piece, lag) in [(window / 3, 0), (window, 2), (4 * window + 7, 6)] {
-          let mut streamed = ContentStore::new(1 << 22, window).unwrap();
-          let mut writing = streamed.begin_object();
-          for bytes in payload.chunks(piece) {
-            streamed.put_window(&mut writing, bytes).unwrap();
-          }
-          assert_eq!(streamed.finish_object(&mut writing).unwrap(), named);
-          let (store, identity) = put_prehashed(&payload, (window, piece, lag));
-          let label = format!("{len} bytes, window {window}, piece {piece}, {lag} late");
-          assert_eq!(identity, named, "{label}");
-          assert_eq!(held(&store), held(&streamed), "{label}");
-          assert_eq!(held(&store), held(&whole), "{label}");
-          assert_eq!(
-            (store.used(), store.charged()),
-            (whole.used(), 0),
-            "{label}"
-          );
-          let windows = if len > window {
-            len.div_ceil(window)
-          } else {
-            len / window
-          };
-          assert_eq!(
-            store.counters().prehashed_windows,
-            u64::try_from(windows).unwrap(),
-            "{label}"
-          );
+          assert_prehashed_is_put_window(&payload, (window, piece, lag));
         }
       }
     }
   }
 
   /// W13.2-E item 2's refusals. Do: hand a writer another writer's hash, its own hash out of order, and bytes after its
-  /// last window; then finish one whose windows' hashes never came back, abandon one mid-way, and put past a budget.
-  /// Expect: each hash that is not the oldest window's refused and the window still waiting; the late bytes refused;
-  /// the unanswered windows hashed by the finish to the same identity; nothing held or charged after either abandon.
+  /// last window; then finish it, two of its windows' hashes never handed back. Expect: each hash that is not the oldest
+  /// window's refused and the window still waiting; the late bytes refused; the unanswered windows hashed by the finish
+  /// to the same identity.
   #[test]
-  fn put_window_prehashed_refuses_a_foreign_hash_and_gives_everything_back() {
+  fn put_window_prehashed_refuses_a_hash_not_its_oldest_windows() {
     let window = SUBTREE_WINDOWS[0];
     let payload = patterned(3 * window + 5);
     let mut store = ContentStore::new(1 << 22, window).unwrap();
@@ -6420,36 +6458,68 @@ mod tests {
     );
     let mut works = store.put_window_prehashed(&mut one, &payload).unwrap();
     let foreign = store.put_window_prehashed(&mut other, &payload).unwrap();
-    for refused in [foreign[0].clone(), works[1].clone()] {
-      assert_eq!(
-        store.keep_prehashed(&mut one, refused.hash()),
-        Err(ContentRefused::NotHeld)
-      );
-    }
+    let refused = [foreign[0].clone(), works[1].clone()]
+      .map(|work| store.keep_prehashed(&mut one, work.hash()));
+    assert_eq!(refused, [Err(ContentRefused::NotHeld); 2]);
     assert_eq!(one.waiting_windows(), 3, "no window was kept under it");
     store
       .keep_prehashed(&mut one, works.remove(0).hash())
       .unwrap();
     assert!(store.end_prehashed(&mut one).unwrap().is_some());
-    assert!(matches!(
-      store.put_window_prehashed(&mut one, &[0]),
-      Err(ContentRefused::PastWindow { .. })
-    ));
+    assert_eq!(
+      store.put_window_prehashed(&mut one, &[0]).unwrap_err(),
+      ContentRefused::PastWindow {
+        len: 1,
+        window: u64::try_from(window).unwrap()
+      }
+    );
     assert_eq!(
       store.finish_object(&mut one).unwrap(),
       ContentId::of(&payload),
       "the finish hashes what never came back"
     );
-    let alone = store.used() - store.charged();
     store.abandon_object(other);
-    assert_eq!((store.used(), store.charged()), (alone, 0));
+    assert_eq!(store.charged(), 0, "nor is the other's charge left");
+  }
 
+  /// W13.2-E item 2 at a budget with no room to spare. Do: put an object of five windows and a part, its windows
+  /// hashed elsewhere, into a store of just the room `put_window` needs for it, handing back every hash late. Expect:
+  /// taken, as `put_window` takes it, the same identity and bytes used, the windows it had no room to copy hashed here
+  /// and their late hashes changing nothing.
+  #[test]
+  fn put_window_prehashed_takes_whatever_put_window_takes_in_a_tight_budget() {
+    let window = SUBTREE_WINDOWS[0];
+    let payload = patterned(5 * window + 9);
+    let mut whole = ContentStore::new(1 << 22, window).unwrap();
+    let named = whole.put_object(&payload).unwrap();
+    let mut tight = ContentStore::new(whole.used(), window).unwrap();
+    let mut writing = tight.begin_object_prehashed();
+    let mut works = Vec::new();
+    for piece in payload.chunks(window / 2) {
+      works.extend(tight.put_window_prehashed(&mut writing, piece).unwrap());
+    }
+    assert!(works.len() < 5, "{} of 5 windows copied", works.len());
+    for work in works {
+      tight.keep_prehashed(&mut writing, work.hash()).unwrap();
+    }
+    assert_eq!(tight.finish_object(&mut writing).unwrap(), named);
+    assert_eq!(
+      (tight.used(), tight.charged(), held(&tight)),
+      (whole.used(), 0, held(&whole))
+    );
+  }
+
+  /// W13.2-E item 2's way out. Do: put an object whose windows are hashed elsewhere past a budget of two windows, then
+  /// abandon it. Expect: refused as the third window fills, typed; nothing held or charged after.
+  #[test]
+  fn put_window_prehashed_past_its_budget_is_refused_and_given_back() {
+    let window = SUBTREE_WINDOWS[0];
     let room = u64::try_from(2 * window).unwrap();
     let mut tight = ContentStore::new(room, window).unwrap();
     let mut writing = tight.begin_object_prehashed();
     assert_eq!(
       tight
-        .put_window_prehashed(&mut writing, &payload)
+        .put_window_prehashed(&mut writing, &patterned(3 * window))
         .unwrap_err(),
       ContentRefused::OverBudget {
         need: u64::try_from(window).unwrap(),

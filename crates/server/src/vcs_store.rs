@@ -3423,17 +3423,16 @@ impl GitPush {
     let push = &mut self.push;
     let kept = within_budget(state, windows.saturating_mul(window), |stores| {
       let content = stores.content_mut().ok_or(GitRefused::NoStore)?;
+      let before = content.counters().prehashed_windows;
       for digest in digests {
         push
           .keep_pack_window(content, digest)
           .map_err(content_refused)?;
       }
-      Ok(())
-    });
-    if kept.is_ok() {
-      state.count(crate::git_push::PREHASHED_PACK_WINDOWS, windows);
-    }
-    kept
+      Ok(content.counters().prehashed_windows.saturating_sub(before))
+    })?;
+    state.count(crate::git_push::PREHASHED_PACK_WINDOWS, kept);
+    Ok(())
   }
 
   /// Puts what the push lacks of the `sent` bytes of its pack, the end of `input`, through `put`

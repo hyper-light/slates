@@ -1069,6 +1069,47 @@ mod tests {
     (index, adopted)
   }
 
+  /// The run of `objects` then `positions` pushed a row at a time through one builder.
+  fn built_serially(
+    (objects, positions): (&[Row], &[Row]),
+  ) -> (ContentStore, [ContentId; 1], Index) {
+    let (mut store, pack) = store_of_a_pack();
+    let rows = u64::try_from(objects.len() + positions.len()).unwrap();
+    let mut builder = SortedRunBuilder::new(rows);
+    push_rows(&mut builder, &mut store, objects, &pack);
+    push_rows(&mut builder, &mut store, positions, &pack);
+    let mut index = Index::new();
+    assert_eq!(builder.finish_into(&mut index, &mut store).unwrap(), rows);
+    (store, pack, index)
+  }
+
+  /// Asserts the run of `rows` built apart in stretches of `width` tables is the serial one bit for bit, its rows found
+  /// by their keys, and leaves nothing held once released.
+  fn assert_built_apart_is_serial(rows: (&[Row], &[Row]), width: usize) {
+    let (serial_store, _, serial) = built_serially(rows);
+    let (mut store, pack) = store_of_a_pack();
+    let (index, adopted) = built_apart(&mut store, rows, (&pack, width));
+    let label = format!("{} objects, {width} tables a stretch", rows.0.len());
+    assert_eq!(index.runs, serial.runs, "{label}");
+    assert_eq!(store.census(), serial_store.census(), "{label}");
+    let held = |store: &ContentStore| (store.used(), store.charged(), store.holders(&pack[0]));
+    assert_eq!(held(&store), held(&serial_store), "{label}");
+    assert_eq!(store.counters().prehashed_tables, adopted, "{label}");
+    assert_eq!(adopted > 0, rows.0.len() > 1, "{label}: tables built apart");
+    let found = rows.0.iter().chain(rows.1).all(|(key, _, payload)| {
+      let row = index.get(&store, key);
+      row.is_some_and(|row| row.body().ends_with(payload))
+    });
+    assert!(found, "{label}: every row by its key");
+    index.release(&mut store).unwrap();
+    store.release(&pack[0]).unwrap();
+    assert_eq!(
+      (store.len(), store.used(), store.charged()),
+      (0, 0, 0),
+      "{label}"
+    );
+  }
+
   /// W13.2-E item 3 (A-722, §4.17.1). Do: write a push's rows of four sizes through one builder a row at a time, and
   /// with its tables built away from the store in stretches of one table and of sixteen, adopted in order. Expect: the
   /// same run whatever the stretch, its tables' identities, fences, prefixes, key filter and charges, and the same
@@ -1078,43 +1119,8 @@ mod tests {
   fn radix_sort_and_parallel_sorted_run_match_serial_metadata_and_filter_oracle() {
     for count in [1, 40, 300, 1_500] {
       let (objects, positions) = git_shaped(count);
-      let (mut serial_store, pack) = store_of_a_pack();
-      let mut serial = Index::new();
-      let mut builder = SortedRunBuilder::new(u64::from(count) * 2);
-      push_rows(&mut builder, &mut serial_store, &objects, &pack);
-      push_rows(&mut builder, &mut serial_store, &positions, &pack);
-      builder.finish_into(&mut serial, &mut serial_store).unwrap();
       for width in [1, 16] {
-        let (mut store, pack) = store_of_a_pack();
-        let (index, adopted) = built_apart(&mut store, (&objects, &positions), (&pack, width));
-        let label = format!("{count} objects, {width} tables a stretch");
-        assert_eq!(index.runs, serial.runs, "{label}");
-        assert_eq!(store.census(), serial_store.census(), "{label}");
-        assert_eq!(
-          (store.used(), store.charged(), store.holders(&pack[0])),
-          (
-            serial_store.used(),
-            serial_store.charged(),
-            serial_store.holders(&pack[0])
-          ),
-          "{label}"
-        );
-        assert_eq!(store.counters().prehashed_tables, adopted, "{label}");
-        assert!(
-          adopted > 0 || count == 1,
-          "{label}: tables were built apart"
-        );
-        for (key, _, payload) in objects.iter().chain(&positions) {
-          let row = index.get(&store, key).expect("the row's key");
-          assert!(row.body().ends_with(payload), "{label}");
-        }
-        index.release(&mut store).unwrap();
-        store.release(&pack[0]).unwrap();
-        assert_eq!(
-          (store.len(), store.used(), store.charged()),
-          (0, 0, 0),
-          "{label}"
-        );
+        assert_built_apart_is_serial((&objects, &positions), width);
       }
     }
   }

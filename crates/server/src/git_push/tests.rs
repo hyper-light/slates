@@ -15333,38 +15333,48 @@ fn git_push_inc_single_message_and_homing_shortfall_forgets_landing() {
   let held = total_region_held(&daemon, 1);
   daemon.stop();
 
-  for (pushed, sequence, label) in [
-    (&first, 1, "unhindered"),
-    (&again, 2, "pushed again after a shortfall"),
-  ] {
-    assert!(pushed.outcome.is_ok(), "{label}: {:?}", pushed.outcome);
-    assert_eq!(pushed.counted, [1, 1, 0, 0], "{label}: one message, landed");
-    assert!(
-      pushed.sequences.contains(&sequence),
-      "{label}: {:?}",
-      pushed.sequences
-    );
-    assert_eq!(pushed.records, 1, "{label}");
-  }
+  assert_inc_landed(&first, 1, "unhindered");
+  assert_inc_unhomed(&short);
+  assert_inc_landed(&again, 2, "pushed again after a shortfall");
+  assert!(
+    !again.sequences.contains(&1),
+    "the forgotten changeset stays gone: {:?}",
+    again.sequences
+  );
+  assert!(
+    held > 0,
+    "the landed pushes' contents stay held by their records"
+  );
+}
+
+/// Asserts `pushed` landed in one message as its repository's changeset `sequence`, its register naming it.
+fn assert_inc_landed(pushed: &W132EInc, sequence: u64, label: &str) {
+  assert!(pushed.outcome.is_ok(), "{label}: {:?}", pushed.outcome);
+  assert_eq!(pushed.counted, [1, 1, 0, 0], "{label}: one message, landed");
+  assert!(
+    pushed.sequences.contains(&sequence),
+    "{label}: {:?}",
+    pushed.sequences
+  );
+  assert_eq!(pushed.records, 1, "{label}");
+}
+
+/// Asserts `short`, whose homes never published what they kept, was refused and left nothing: its changeset landed as
+/// its repository's first and forgotten, no record, its region holds let go.
+fn assert_inc_unhomed(short: &W132EInc) {
   assert_eq!(short.outcome, Err("Unlanded(HomedShort)".to_owned()));
   assert_eq!(
     short.counted,
     [1, 0, 1, 1],
     "landed in one message, then forgotten and counted unlanded"
   );
-  for (pushed, label) in [(&short, "refused"), (&again, "pushed again")] {
-    assert!(
-      !pushed.sequences.contains(&1),
-      "{label}: the forgotten changeset is gone: {:?}",
-      pushed.sequences
-    );
-  }
+  assert!(
+    !short.sequences.contains(&1),
+    "nothing of it in the store: {:?}",
+    short.sequences
+  );
   assert_eq!(short.records, 0, "nothing of it in the register");
   assert!(short.settled, "its region holds were let go");
-  assert!(
-    held > 0,
-    "the landed pushes' contents stay held by their records"
-  );
 }
 
 /// Shape: the content store windows [`git_push_hashes_every_window_of_its_pack_on_the_bulk_helpers`]'s pack fills

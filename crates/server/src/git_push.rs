@@ -4496,12 +4496,13 @@ impl<P> ReceivePack<P> {
           (names, pack, tickets),
         );
       }
-      (Homing::LandWaiting(sequence), Carried::LandedUnhomed) => {
+      (Homing::LandWaiting(_), Carried::LandedUnhomed) => {
         state.count(PUSH_UNLANDED, 1);
-        slates_machine::log_line!(
-          "slates-server: partition {}: a git push's changeset {sequence} landed and its homes never published its \
-           names and pack: the push is refused",
-          state.partition
+        let unanswered = Err(crate::vcs_store::homes::HomeRefused::Unanswered);
+        log_homed_short(
+          state,
+          "names or pack, kept and never published,",
+          &unanswered,
         );
         decision.homing = Homing::Unlanded(Unlanded::HomedShort);
       }
