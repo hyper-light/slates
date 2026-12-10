@@ -6412,8 +6412,9 @@ mod tests {
   /// R1 blocker 5: a push keeps `capabilities` cached only where what is cached is proved live. Do: cache a repository's
   /// reply as each of [`Cached`] has it, and invalidate it as a push does. Expect: its policy epoch kept, and the reply
   /// still served, where a live copy was found and no other; moved on, and nothing served, where none was found, a copy
-  /// was stale, or a writer held its slot. Red for the last four: a slot a writer held read as no copy, no copy was
-  /// taken for one that was live, and an owner holding a live copy never looked at the shared table.
+  /// was stale, or a writer held its slot; and a reply made before the push is not stored after it. Red for the last four
+  /// of [`Cached`]: a slot a writer held read as no copy, no copy was taken for one that was live, and an owner holding a
+  /// live copy never looked at the shared table.
   #[test]
   fn capabilities_outlive_a_push_only_where_a_live_copy_is_proved() {
     let judged = crate::test_store::run_on_stored_shard(|| async move {
@@ -6439,10 +6440,12 @@ mod tests {
         cmd: WireCmd::Capabilities,
         args: Vec::new(),
       };
-      let cache = |body: &[u8], shared: usize| {
+      let made_at = |epoch: u64, body: &[u8]| {
         let media = slates_hg::http::MEDIA_TYPE_V1;
-        let made = (current_epoch(id), record.clone());
-        let entry = SmallEntry::new(&key, id, made.0, made.1, media, body.to_vec());
+        SmallEntry::new(&key, id, epoch, record.clone(), media, body.to_vec())
+      };
+      let cache = |body: &[u8], shared: usize| {
+        let entry = made_at(current_epoch(id), body);
         assert!(publish_small(key.clone(), entry, 1 << 20, shared));
       };
       let mut judged = Vec::new();
@@ -6476,6 +6479,9 @@ mod tests {
         clear_local_for_test();
         judged.push((format!("{cached:?}"), kept, lookup_small(&key).is_some()));
       }
+      let replaced = made_at(current_epoch(id), b"a reply made before a push");
+      invalidate_repo(id);
+      assert!(!publish_small(key.clone(), replaced, 1 << 20, usize::MAX));
       judged
     });
     let expected = [

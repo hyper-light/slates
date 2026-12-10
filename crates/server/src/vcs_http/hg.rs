@@ -3518,32 +3518,35 @@ pub(crate) fn republish_discovery(id: RepositoryId) {
   else {
     return;
   };
-  let max_shared = usize::try_from(discovery.room).unwrap_or(usize::MAX);
-  let cached = |(cmd, body): &(WireCmd, Vec<u8>)| {
+  let Discovery {
+    namespace,
+    repository,
+    epoch,
+    cap_bytes,
+    room,
+    replies,
+  } = discovery;
+  let max_shared = usize::try_from(room).unwrap_or(usize::MAX);
+  let mut cached = 0u64;
+  for (cmd, body) in replies {
     let key = WireKey {
-      namespace: discovery.namespace,
-      repo_name: discovery.repository.name.clone(),
-      cmd: *cmd,
+      namespace,
+      repo_name: repository.name.clone(),
+      cmd,
       args: Vec::new(),
     };
     let entry = SmallEntry::new(
       &key,
       id,
-      discovery.epoch,
-      discovery.repository.clone(),
+      epoch,
+      repository.clone(),
       hg_wire::MEDIA_TYPE_V1,
-      body.clone(),
+      body,
     );
-    hg_cache::publish_small(key, entry, discovery.cap_bytes, max_shared)
-  };
-  let republished = discovery
-    .replies
-    .iter()
-    .filter(|reply| cached(reply))
-    .count();
-  let _ = crate::state::with_state(|state| {
-    state.count(HG_DISCOVERY_REPUBLISHED, to_u64(republished));
-  });
+    let stored = hg_cache::publish_small(key, entry, cap_bytes, max_shared);
+    cached = cached.saturating_add(u64::from(stored));
+  }
+  let _ = crate::state::with_state(|state| state.count(HG_DISCOVERY_REPUBLISHED, cached));
 }
 
 /// Builds a [`BulkKey`] for cacheable full-clone streams (`stream_out`, `stream2`, or full-history

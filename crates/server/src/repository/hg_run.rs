@@ -20,7 +20,7 @@
 //! **Homed** (main 01a20182's ruling R of 2026-11-26, with its corrections and its ruling on piece (ii): the changeset
 //! homed through git's path and A-727's barrier, as it landed, never each named text). Each segment's `Record`, `Payload`
 //! and `Texts` are put whole in the origin's content store, their buffers dropped ([`segment_held`]), and each homed in
-//! the region at `f + 1` by its identity for the push's attempt ([`homed_for`], `homes::home_in_region`: a home answers
+//! the region at `f + 1` by its identity for the push's attempt ([`homed_together`], `homes::home_in_region`: a home answers
 //! only once its image holding it is published); then the segment lands from the content store a piece at a time
 //! ([`HeldSegment::landed`]), and each section is let go at its home as a landed git pack is (`Landed::Pack`: the store
 //! keys all three by identity, `SectionKind::keyed`, so a home's read brings them back by `disk.piece`). `Texts` is homed
@@ -2939,7 +2939,8 @@ mod tests {
     super::PrehashedSection::hash_vec(bytes, 0).expect("a hash")
   }
 
-  /// A small push at its end: its one segment, of `record`, kept back in a run of its own.
+  /// A small push at its end: its one segment, of `record` and a payload and texts named by it, kept back in a run of
+  /// its own.
   struct KeptBack {
     run: super::Run,
     /// The sequence its segment and its list land at.
@@ -2949,7 +2950,7 @@ mod tests {
   }
 
   fn kept_back(repository: RepositoryId, record: &[u8]) -> KeptBack {
-    let payload = section(b"a payload".to_vec());
+    let payload = section([record, b"'s payload"].concat());
     let texts = section(super::texts_section(&[], (payload.identity().0, None)));
     let sections = [section(record.to_vec()), payload, texts];
     let [record, payload, texts] = &sections;
