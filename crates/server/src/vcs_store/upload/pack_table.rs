@@ -48,7 +48,7 @@ use slates_machine::{Derived, derived};
 use slates_store::store::PIECE_BYTES;
 use slates_vcs::{ContentId, ContentStore};
 
-use crate::vcs_store::parallel_read::{ParallelReadBudget, ShardBudgetGuard};
+use crate::vcs_store::parallel_read::{ParallelReadBudget, ParallelReadError, ShardBudgetGuard};
 
 /// Counter: partial clones that found their repository's [`PackOrderTable`] resident, so no row it
 /// holds was read again (W13.2-A2 non-vacuity). Format: a counter name.
@@ -389,6 +389,18 @@ impl PackOrderCache {
     self.tables.iter().fold(0_u64, |sum, table| {
       sum.saturating_add(table.charged_bytes())
     })
+  }
+
+  /// Total `ShardBudget` bytes held by idle tables eligible for eviction (all tables other than
+  /// `keep`).
+  fn evictable_bytes(&self, keep: Option<PackTableKey>) -> u64 {
+    self
+      .tables
+      .iter()
+      .filter(|table| Some(table.key) != keep)
+      .fold(0_u64, |sum, table| {
+        sum.saturating_add(table.charged_bytes())
+      })
   }
 
   /// Drops any tables belonging to a dead `(shard, generation)`, whose guards are discarded rather
@@ -1006,6 +1018,12 @@ pub(crate) fn forget_table(key: PackTableKey) {
   let _ = with_cache(|cache| cache.tables.retain(|table| table.key != key));
 }
 
+/// Total `ShardBudget` bytes reclaimable by evicting idle [`PackOrderTable`] entries other than
+/// `keep` on the current shard thread.
+pub(crate) fn evictable_bytes(keep: Option<PackTableKey>) -> u64 {
+  with_cache(|cache| cache.evictable_bytes(keep)).unwrap_or(0)
+}
+
 /// Evicts least-recently-used cached [`PackOrderTable`] entries but `keep` to reclaim at least
 /// `needed_bytes` back to `ShardBudget` under live memory pressure, returning the bytes freed.
 pub(crate) fn evict_for_pressure(keep: Option<PackTableKey>, needed_bytes: u64) -> u64 {
@@ -1013,18 +1031,26 @@ pub(crate) fn evict_for_pressure(keep: Option<PackTableKey>, needed_bytes: u64) 
 }
 
 /// Acquires `bytes` from `ShardBudget`, evicting idle LRU [`PackOrderTable`] entries other than
-/// `keep` on refusal before retrying.
+/// `keep` only when live headroom plus evictable tables can satisfy `bytes`.
 pub(crate) fn acquire_budget_preserving(
   keep: Option<PackTableKey>,
   bytes: u64,
 ) -> Option<ShardBudgetGuard> {
-  if let Ok(guard) = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, bytes) {
-    return Some(guard);
+  loop {
+    let free = match ShardBudgetGuard::acquire(ParallelReadBudget::Shard, bytes) {
+      Ok(guard) => return Some(guard),
+      Err(ParallelReadError::OverBudget { available, .. }) => available,
+      Err(_) => return None,
+    };
+    let evictable = evictable_bytes(keep);
+    if evictable == 0 || free.saturating_add(evictable) < bytes {
+      return None;
+    }
+    let deficit = bytes.saturating_sub(free).max(1);
+    if evict_for_pressure(keep, deficit) == 0 {
+      return None;
+    }
   }
-  if evict_for_pressure(keep, bytes) > 0 {
-    return ShardBudgetGuard::acquire(ParallelReadBudget::Shard, bytes).ok();
-  }
-  None
 }
 
 /// Evicts every cached [`PackOrderTable`] entry on the current shard thread and returns total

@@ -96,6 +96,8 @@ pub(crate) enum PartialRefused {
   OpenChain,
   /// The plan's own memory is past the shard's room.
   PlanRoom,
+  /// A later slice's worst-case single-slice peak exceeds the shard's room before Wave 1 emits.
+  WaveRoom,
   /// The first wave could not be read, or met an unfit delta.
   FirstWave,
 }
@@ -110,6 +112,7 @@ impl PartialRefused {
       Self::UnfitDelta => "vcs.git.upload.partial_refused.unfit_delta",
       Self::OpenChain => "vcs.git.upload.partial_refused.open_chain",
       Self::PlanRoom => "vcs.git.upload.partial_refused.plan_room",
+      Self::WaveRoom => "vcs.git.upload.partial_refused.wave_room",
       Self::FirstWave => "vcs.git.upload.partial_refused.first_wave",
     }
   }
@@ -1282,6 +1285,99 @@ fn measure_slice_scratch_bytes(
   Some(to_u64(max_ext).saturating_add(max_boundary))
 }
 
+/// Upper bound on the largest `PIECE_BYTES`-aligned clipped extent read for `entries` under
+/// `max_extent_bytes`.
+fn max_slice_aligned_extent_upper_bound(
+  entries: &[PlannedPartialEntry],
+  max_extent_bytes: usize,
+  aligned_max_ext: u64,
+  piece: u64,
+) -> u64 {
+  let ranges = merge_slice_src_ranges(entries, to_u64(max_extent_bytes.max(PIECE_BYTES)));
+  let mut max_ext = 0_u64;
+  for (req_start, req_end) in ranges {
+    if req_start >= req_end {
+      continue;
+    }
+    let aligned_start = req_start
+      .checked_div(piece)
+      .unwrap_or(0)
+      .saturating_mul(piece);
+    let aligned_end = req_end.div_ceil(piece).saturating_mul(piece);
+    let span_ext = aligned_end
+      .saturating_sub(aligned_start)
+      .min(aligned_max_ext);
+    max_ext = max_ext.max(span_ext);
+  }
+  max_ext
+}
+
+/// Upper bound on `boundary_buf` bytes for `entries`: the largest entry spanning a `PIECE_BYTES`
+/// boundary (entries strictly inside one block can never cross an aligned extent boundary).
+fn max_slice_boundary_entry_bytes(entries: &[PlannedPartialEntry], piece: u64) -> u64 {
+  let mut max_boundary = 0_u64;
+  for entry in entries {
+    let len = u64::from(entry.src_raw_len);
+    if len == 0 {
+      continue;
+    }
+    let start_block = entry.src_offset.checked_div(piece).unwrap_or(0);
+    let end_block = entry
+      .src_offset
+      .saturating_add(len)
+      .saturating_sub(1)
+      .checked_div(piece)
+      .unwrap_or(0);
+    if start_block != end_block {
+      max_boundary = max_boundary.max(len);
+    }
+  }
+  max_boundary
+}
+
+/// Proven upper bound on one Wave 2+ slice's peak worker + wire memory
+/// (`wire_bytes + max_clipped_extent_bytes + max_boundary_entry_bytes`), computed purely from the
+/// in-RAM plan before latching `Content-Length`.
+fn estimate_slice_peak_upper_bound(
+  plan: &PartialPackPlan,
+  span: PartialSliceSpan,
+  max_extent_bytes: usize,
+  band_packet_cap: Option<core::num::NonZeroUsize>,
+) -> Option<u64> {
+  let framed = framed_range_wire_len(
+    (span.out_start, span.out_end, plan.output_pack_len),
+    band_packet_cap,
+  )?;
+  let wire_bytes = to_u64(framed);
+  let entries = plan.entries.get(span.entry_start..span.entry_end)?;
+  let piece = to_u64(PIECE_BYTES).max(1);
+  let aligned_max_ext = to_u64(
+    max_extent_bytes
+      .max(PIECE_BYTES)
+      .div_ceil(PIECE_BYTES)
+      .checked_mul(PIECE_BYTES)?,
+  );
+  let max_ext =
+    max_slice_aligned_extent_upper_bound(entries, max_extent_bytes, aligned_max_ext, piece);
+  let max_boundary = max_slice_boundary_entry_bytes(entries, piece);
+  wire_bytes.checked_add(max_ext)?.checked_add(max_boundary)
+}
+
+/// Computes the maximum single-slice peak memory across `slices`, returning `0` when empty.
+fn max_slices_peak_upper_bound(
+  plan: &PartialPackPlan,
+  slices: impl IntoIterator<Item = PartialSliceSpan>,
+  max_extent_bytes: usize,
+  band_packet_cap: Option<core::num::NonZeroUsize>,
+) -> Option<u64> {
+  let mut max_peak = 0_u64;
+  for span in slices {
+    let peak = estimate_slice_peak_upper_bound(plan, span, max_extent_bytes, band_packet_cap)?;
+    max_peak = max_peak.max(peak);
+  }
+  Some(max_peak)
+}
+
 /// Typed refusal returned by one slice worker distinguishing pre-emit `REF_DELTA` fallback from
 /// cryptographic / CRC32 corruption or cancellation.
 #[derive(Debug)]
@@ -2210,11 +2306,80 @@ fn partition_delta_verify_chunks(
   })
 }
 
+/// Why [`PartialPackParallel::prepare_first_wave`] could not latch `Content-Length`.
+pub(super) enum PrepareFirstWaveError {
+  /// Pre-emit refusal routed seamlessly back to serial `loose()`, counted by exact reason.
+  Fallback(PartialRefused),
+  /// Corrupt block/header or terminal store unavailability.
+  Terminal(DirectPackSlabError),
+}
+
+impl From<DirectStepError> for PrepareFirstWaveError {
+  fn from(err: DirectStepError) -> Self {
+    match err {
+      DirectStepError::FallbackPreEmit => Self::Fallback(PartialRefused::FirstWave),
+      DirectStepError::Terminal(err) => Self::Terminal(err),
+    }
+  }
+}
+
+/// How one wave's `ShardBudgetGuard` was funded so [`PartialPackParallel::finish_disk_wave`]
+/// either splits fresh per-slab reservations or restores the pre-reserved single-slice guard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaveBudgetSource {
+  /// Fresh `ShardBudgetGuard` acquired for this wave (Wave 1 or uncontended multi-slice Wave 2+).
+  Fresh,
+  /// Pre-reserved single-slice `fallback_slice_guard` borrowed under Wave 2+ pressure.
+  FallbackReserve {
+    /// Exact byte count carried in the borrowed guard so restoration preserves accounting.
+    reserved_bytes: u64,
+    /// Whether no slices remain afterward, so the final slab splits its wire charge and drops
+    /// scratch excess permanently.
+    is_final_slice: bool,
+  },
+}
+
+/// Collects unordered `PartialSliceResult`s into deterministic `0..slice_count` slots, restoring
+/// any returned [`ParkedReader`] and capturing the first typed worker error while releasing helper
+/// cancel guards strictly after buffer drops.
+fn collect_partial_wave_results(
+  results: Vec<PartialSliceResult>,
+  slice_count: usize,
+  reader_out: &mut Option<ParkedReader>,
+) -> (Vec<Option<AssembledSliceWire>>, Option<SliceAssembleError>) {
+  let mut slots: Vec<Option<AssembledSliceWire>> = (0..slice_count).map(|_| None).collect();
+  let mut first_err: Option<SliceAssembleError> = None;
+  for res in results {
+    let PartialSliceResult {
+      wave_pos,
+      returned_reader,
+      output,
+      _cancel,
+    } = res;
+    if let Some(parked) = returned_reader {
+      *reader_out = Some(parked);
+    }
+    match output {
+      Ok(assembled) => {
+        if let Some(slot) = slots.get_mut(wave_pos) {
+          *slot = Some(assembled);
+        }
+      }
+      Err(err) => {
+        first_err.get_or_insert(err);
+      }
+    }
+    drop(_cancel);
+  }
+  (slots, first_err)
+}
+
 /// 13-core parallel verified partial-clone streamer coordinating `BulkPool` slice assembly,
 /// deterministic `Hasher::pack_checksum`, and exact `Content-Length` in-place sideband framing.
 ///
 /// Field drop order is load-bearing: `ready_slabs`, `remaining_slices`, `plan`, and `reader` drop
-/// strictly before `plan_budget`, and `Drop` drains settled cancelled batches.
+/// strictly before `plan_budget` and `fallback_slice_guard`, and `Drop` drains settled cancelled
+/// batches.
 pub(crate) struct PartialPackParallel {
   disk: StoreHandle,
   table_key: PackTableKey,
@@ -2231,6 +2396,8 @@ pub(crate) struct PartialPackParallel {
   reader: Option<ParkedReader>,
   ready_slabs: VecDeque<ReadyWireSlab>,
   plan_budget: ShardBudgetGuard,
+  fallback_slice_guard: ShardBudgetGuard,
+  fallback_slice_bytes: u64,
   emitted_any: bool,
 }
 
@@ -2242,6 +2409,8 @@ impl Drop for PartialPackParallel {
     self.plan.entries.shrink_to_fit();
     self.reader = None;
     self.plan_budget = ShardBudgetGuard::empty();
+    self.fallback_slice_guard = ShardBudgetGuard::empty();
+    self.fallback_slice_bytes = 0;
     reclaim_settled_cancellations();
   }
 }
@@ -2259,17 +2428,106 @@ impl PartialPackParallel {
     !self.ready_slabs.is_empty() || !self.remaining_slices.is_empty()
   }
 
-  /// Plans, verifies, checksums, and frames Wave 1 AND verifies every unverified Wave 2+ delta
-  /// header before HTTP headers commit (`Content-Length` latch).
+  /// Releases Wave 1 slabs and any pre-reserved fallback guard when falling back before emit.
+  fn clear_pre_emit_state(&mut self) {
+    self.ready_slabs.clear();
+    self.fallback_slice_guard = ShardBudgetGuard::empty();
+    self.fallback_slice_bytes = 0;
+  }
+
+  /// Maximum single-slice peak memory across all still-pending Wave 2+ slices (`0` when empty).
+  fn max_remaining_slice_peak(&self) -> Option<u64> {
+    max_slices_peak_upper_bound(
+      &self.plan,
+      self.remaining_slices.iter().copied(),
+      self.max_extent_bytes,
+      self.band_packet_cap,
+    )
+  }
+
+  /// Releases excess bytes from `fallback_slice_guard` once larger slices have finished (and
+  /// drops the guard completely once `remaining_slices` is empty).
+  fn tighten_fallback_reserve(&mut self) {
+    if self.fallback_slice_bytes == 0 {
+      return;
+    }
+    let needed = self
+      .max_remaining_slice_peak()
+      .unwrap_or(self.fallback_slice_bytes);
+    if needed == 0 {
+      self.fallback_slice_guard = ShardBudgetGuard::empty();
+      self.fallback_slice_bytes = 0;
+    } else if needed < self.fallback_slice_bytes {
+      let spare = self.fallback_slice_bytes.saturating_sub(needed);
+      self.fallback_slice_guard.release_part(spare);
+      self.fallback_slice_bytes = needed;
+    }
+  }
+
+  /// Checks before Wave 1 disk I/O whether the largest tail slice can fit in live headroom plus
+  /// evictable idle tables, returning its peak bytes so Wave 1 sizes itself without starving it.
+  fn check_tail_slice_room_pre_emit(&self) -> Result<u64, PrepareFirstWaveError> {
+    let tail_peak = max_slices_peak_upper_bound(
+      &self.plan,
+      self.remaining_slices.iter().skip(1).copied(),
+      self.max_extent_bytes,
+      self.band_packet_cap,
+    )
+    .ok_or(PrepareFirstWaveError::Terminal(
+      DirectPackSlabError::Corrupt,
+    ))?;
+    if tail_peak == 0 {
+      return Ok(0);
+    }
+    let admittable = crate::state::with_state(|state| state.store.admittable()).unwrap_or(0);
+    let reclaimable = super::pack_table::evictable_bytes(Some(self.table_key));
+    if admittable.saturating_add(reclaimable) < tail_peak {
+      return Err(PrepareFirstWaveError::Fallback(PartialRefused::WaveRoom));
+    }
+    Ok(tail_peak)
+  }
+
+  /// Acquires `fallback_slice_guard` for the worst-case remaining Wave 2+ slice BEFORE latching
+  /// `Content-Length`, returning `PartialRefused::WaveRoom` if it cannot be reserved.
+  fn reserve_fallback_slice_guard(&mut self) -> Result<(), PrepareFirstWaveError> {
+    if self.remaining_slices.is_empty() {
+      return Ok(());
+    }
+    let peak = self
+      .max_remaining_slice_peak()
+      .ok_or(PrepareFirstWaveError::Terminal(
+        DirectPackSlabError::Corrupt,
+      ))?;
+    if peak == 0 {
+      return Ok(());
+    }
+    let Some(guard) = acquire_budget_preserving(Some(self.table_key), peak) else {
+      return Err(PrepareFirstWaveError::Fallback(PartialRefused::WaveRoom));
+    };
+    self.fallback_slice_guard = guard;
+    self.fallback_slice_bytes = peak;
+    Ok(())
+  }
+
+  /// Plans, verifies, checksums, and frames Wave 1, verifies every unverified Wave 2+ delta
+  /// header, AND reserves worst-case single-slice forward-progress budget for Waves 2..end before
+  /// HTTP headers commit (`Content-Length` latch).
   ///
-  /// Returns `Ok(())` only once Wave 1 is ready in `self.ready_slabs` AND every delta entry across
-  /// all remaining waves is proven to be a canonical `OFS_DELTA` (never `REF_DELTA` or
-  /// non-canonical header length); otherwise drops Wave 1 slabs and returns `Err(FallbackPreEmit)`
-  /// or `Err(Terminal(_))`.
-  pub(super) async fn prepare_first_wave(&mut self) -> Result<(), DirectStepError> {
-    self.execute_next_wave().await?;
+  /// Returns `Ok(())` only once Wave 1 is ready in `self.ready_slabs`, every delta entry across
+  /// all remaining waves is proven canonical, and `self.fallback_slice_guard` covers the largest
+  /// remaining slice; otherwise clears pre-emit state and returns `Fallback(reason)` or `Terminal`.
+  pub(super) async fn prepare_first_wave(&mut self) -> Result<(), PrepareFirstWaveError> {
+    let tail_reserve = self.check_tail_slice_room_pre_emit()?;
+    if let Err(err) = self.execute_next_wave(tail_reserve).await {
+      self.clear_pre_emit_state();
+      return Err(err.into());
+    }
     if let Err(err) = self.verify_remaining_delta_headers().await {
-      self.ready_slabs.clear();
+      self.clear_pre_emit_state();
+      return Err(err.into());
+    }
+    if let Err(err) = self.reserve_fallback_slice_guard() {
+      self.clear_pre_emit_state();
       return Err(err);
     }
     Ok(())
@@ -2457,7 +2715,8 @@ impl PartialPackParallel {
   /// [`PARTIAL_PARALLEL_SLICES`].
   pub(super) async fn next_slab(&mut self) -> Result<DirectPackSlabStep, DirectStepError> {
     if self.ready_slabs.is_empty() && !self.remaining_slices.is_empty() {
-      self.execute_next_wave().await?;
+      self.tighten_fallback_reserve();
+      self.execute_next_wave(0).await?;
     }
     let Some(slab) = self.ready_slabs.pop_front() else {
       return Ok(DirectPackSlabStep {
@@ -2483,12 +2742,13 @@ impl PartialPackParallel {
     })
   }
 
-  /// Pops up to `workers.max(1)` slices bounded by half live shard budget AND strictly below
+  /// Pops up to `workers.max(1)` slices bounded by half live shard budget (less `tail_reserve` on
+  /// Wave 1 so the fallback guard for later slices is not starved) AND strictly below
   /// [`MAX_PLAN_SEGMENT_BYTES`] (`< u32::MAX`) source-extent bytes for the next wave.
-  fn pop_wave_slices(&mut self) -> Vec<PartialSliceSpan> {
+  fn pop_wave_slices(&mut self, tail_reserve: u64) -> Vec<PartialSliceSpan> {
     let workers = crate::bulk_pool::worker_count().max(1);
     let admittable = crate::state::with_state(|state| state.store.admittable()).unwrap_or(0);
-    let budget_cap = super::derived_wave_budget_cap(admittable).get();
+    let budget_cap = super::derived_wave_budget_cap(admittable.saturating_sub(tail_reserve)).get();
     let mut wave = Vec::with_capacity(workers.min(self.remaining_slices.len()));
     let mut approx_peak = to_u64(self.pending_head.len());
     let mut wave_src_bytes = 0_u64;
@@ -2516,8 +2776,8 @@ impl PartialPackParallel {
 
   /// Executes one wave of partial-clone slices across `BulkPool` helpers, degrading smoothly under
   /// FD permit saturation by pushing excess slices back onto `self.remaining_slices`.
-  async fn execute_next_wave(&mut self) -> Result<(), DirectStepError> {
-    let mut wave_slices = self.pop_wave_slices();
+  async fn execute_next_wave(&mut self, tail_reserve: u64) -> Result<(), DirectStepError> {
+    let mut wave_slices = self.pop_wave_slices(tail_reserve);
     if wave_slices.is_empty() {
       return Ok(());
     }
@@ -2575,11 +2835,75 @@ impl PartialPackParallel {
     }
   }
 
+  /// Pushes slices `1..` back onto `self.remaining_slices` in order, truncating the wave vectors
+  /// to slice 0 and releasing extra FD permits so the wave runs as 1 slice reusing `self.reader`.
+  fn shrink_wave_to_first_slice(
+    &mut self,
+    wave_slices: &mut Vec<PartialSliceSpan>,
+    per_slice_extents: &mut Vec<Vec<SourceExtent>>,
+    per_slice_wire: &mut Vec<u64>,
+    permits: &mut FdPermitBatch,
+  ) {
+    if wave_slices.len() > 1 {
+      let tail = wave_slices.split_off(1);
+      for span in tail.into_iter().rev() {
+        self.remaining_slices.push_front(span);
+      }
+      per_slice_extents.truncate(1);
+      per_slice_wire.truncate(1);
+    }
+    *permits = FdPermitBatch::try_acquire_up_to(0, 0);
+  }
+
+  /// Acquires a fresh `ShardBudgetGuard` for the full multi-slice wave when live headroom allows
+  /// (preserving full multi-core throughput), or immediately shrinks to 1 slice funded by
+  /// `self.fallback_slice_guard` on Wave 2+ pressure (zero 10 s wait, zero mid-body abort).
+  fn acquire_wave_budget_or_fallback(
+    &mut self,
+    wave_slices: &mut Vec<PartialSliceSpan>,
+    per_slice_extents: &mut Vec<Vec<SourceExtent>>,
+    per_slice_wire: &mut Vec<u64>,
+    permits: &mut FdPermitBatch,
+    total_peak: u64,
+  ) -> Result<(ShardBudgetGuard, WaveBudgetSource), DirectStepError> {
+    if let Some(guard) = acquire_budget_preserving(Some(self.table_key), total_peak) {
+      return Ok((guard, WaveBudgetSource::Fresh));
+    }
+    if !self.emitted_any {
+      return Err(DirectStepError::FallbackPreEmit);
+    }
+    self.shrink_wave_to_first_slice(wave_slices, per_slice_extents, per_slice_wire, permits);
+    let (single_peak, single_wire) = measure_partial_wave_budget(
+      &self.plan,
+      wave_slices,
+      per_slice_extents,
+      (self.pending_head.len(), self.band_packet_cap),
+    )?;
+    *per_slice_wire = single_wire;
+    if let Some(guard) = acquire_budget_preserving(Some(self.table_key), single_peak) {
+      return Ok((guard, WaveBudgetSource::Fresh));
+    }
+    if self.fallback_slice_bytes < single_peak {
+      return Err(DirectStepError::Terminal(DirectPackSlabError::Unavailable));
+    }
+    let is_final_slice = self.remaining_slices.is_empty();
+    let reserved_bytes = self.fallback_slice_bytes;
+    self.fallback_slice_bytes = 0;
+    let guard = core::mem::replace(&mut self.fallback_slice_guard, ShardBudgetGuard::empty());
+    Ok((
+      guard,
+      WaveBudgetSource::FallbackReserve {
+        reserved_bytes,
+        is_final_slice,
+      },
+    ))
+  }
+
   /// Runs a parallel `BulkPool` wave over landed `VerifiedExtent`s, pre-charging peak RAM and
   /// using bounded cloned-FD permits before spawning helpers.
   async fn execute_disk_wave(
     &mut self,
-    wave_slices: Vec<PartialSliceSpan>,
+    mut wave_slices: Vec<PartialSliceSpan>,
     layout: WaveExtentLayout<'_>,
     verified_plan: VerifiedReadPlan,
     permits: &mut FdPermitBatch,
@@ -2592,13 +2916,19 @@ impl PartialPackParallel {
         .ok_or(DirectStepError::Terminal(DirectPackSlabError::Corrupt))?;
       per_slice_extents.push(clipped);
     }
-    let (total_peak, per_slice_wire) = measure_partial_wave_budget(
+    let (total_peak, mut per_slice_wire) = measure_partial_wave_budget(
       &self.plan,
       &wave_slices,
       &per_slice_extents,
       (self.pending_head.len(), self.band_packet_cap),
     )?;
-    let wave_budget = acquire_direct_budget(total_peak, self.emitted_any).await?;
+    let (wave_budget, budget_source) = self.acquire_wave_budget_or_fallback(
+      &mut wave_slices,
+      &mut per_slice_extents,
+      &mut per_slice_wire,
+      permits,
+      total_peak,
+    )?;
     let workers = crate::bulk_pool::worker_count();
     let base_reader = self
       .take_or_adopt_reader(verified_plan.reader, workers)
@@ -2619,7 +2949,13 @@ impl PartialPackParallel {
       (permits, cancel_guards),
     )?;
     let results = crate::bulk_pool::run_batch(tasks, run_partial_slice_task).await;
-    self.finish_disk_wave(results, in_flight, &wave_slices, &per_slice_wire)
+    self.finish_disk_wave(
+      results,
+      in_flight,
+      &wave_slices,
+      &per_slice_wire,
+      budget_source,
+    )
   }
 
   /// Reuses `self.reader` if parked, or parks `plan_reader` behind a bounded `FdPermit`.
@@ -2789,40 +3125,44 @@ impl PartialPackParallel {
     }
   }
 
+  /// Settles `wave_budget` after a completed wave: drops fresh scratch excess (and tightens any
+  /// leftover `fallback_slice_guard`), or restores a non-final borrowed fallback guard intact so
+  /// peer pressure cannot reclaim it between slices.
+  fn settle_wave_budget(&mut self, wave_budget: ShardBudgetGuard, source: WaveBudgetSource) {
+    match source {
+      WaveBudgetSource::Fresh => {
+        drop(wave_budget);
+        self.tighten_fallback_reserve();
+      }
+      WaveBudgetSource::FallbackReserve {
+        is_final_slice: true,
+        ..
+      } => {
+        drop(wave_budget);
+      }
+      WaveBudgetSource::FallbackReserve {
+        reserved_bytes,
+        is_final_slice: false,
+      } => {
+        self.fallback_slice_guard = wave_budget;
+        self.fallback_slice_bytes = reserved_bytes;
+      }
+    }
+  }
+
   /// Collects completed slice slabs in exact deterministic `0..N` order, updates the sequential
   /// `Hasher::pack_checksum`, appends the final trailer on the last slice, frames each slab in
-  /// place, and releases scratch budget.
+  /// place, and settles wave budget.
   fn finish_disk_wave(
     &mut self,
     results: Vec<PartialSliceResult>,
     in_flight: InFlightBatchGuard,
     wave_slices: &[PartialSliceSpan],
     per_slice_wire: &[u64],
+    budget_source: WaveBudgetSource,
   ) -> Result<(), DirectStepError> {
-    let mut slots: Vec<Option<AssembledSliceWire>> = (0..wave_slices.len()).map(|_| None).collect();
-    let mut first_err: Option<SliceAssembleError> = None;
-    for res in results {
-      let PartialSliceResult {
-        wave_pos,
-        returned_reader,
-        output,
-        _cancel,
-      } = res;
-      if let Some(parked) = returned_reader {
-        self.reader = Some(parked);
-      }
-      match output {
-        Ok(assembled) => {
-          if let Some(slot) = slots.get_mut(wave_pos) {
-            *slot = Some(assembled);
-          }
-        }
-        Err(err) => {
-          first_err.get_or_insert(err);
-        }
-      }
-      drop(_cancel);
-    }
+    let (slots, first_err) =
+      collect_partial_wave_results(results, wave_slices.len(), &mut self.reader);
     let Ok(Some(mut wave_budget)) = in_flight.disarm() else {
       drop(slots);
       return Err(DirectStepError::Terminal(DirectPackSlabError::Unavailable));
@@ -2832,8 +3172,21 @@ impl PartialPackParallel {
       drop(wave_budget);
       return Err(self.map_slice_error(err));
     }
-    self.checksum_and_queue_wave(slots, wave_slices, per_slice_wire, &mut wave_budget)?;
-    drop(wave_budget);
+    let split_slabs = !matches!(
+      budget_source,
+      WaveBudgetSource::FallbackReserve {
+        is_final_slice: false,
+        ..
+      }
+    );
+    self.checksum_and_queue_wave(
+      slots,
+      wave_slices,
+      per_slice_wire,
+      &mut wave_budget,
+      split_slabs,
+    )?;
+    self.settle_wave_budget(wave_budget, budget_source);
     self.record_wave_verified_deltas(wave_slices)?;
     self.release_plan_if_done();
     Ok(())
@@ -2866,6 +3219,7 @@ impl PartialPackParallel {
     wave_slices: &[PartialSliceSpan],
     per_slice_wire: &[u64],
     wave_budget: &mut ShardBudgetGuard,
+    split_slabs: bool,
   ) -> Result<(), DirectStepError> {
     for ((slot, &span), &wire_charge) in slots
       .into_iter()
@@ -2914,7 +3268,11 @@ impl PartialPackParallel {
         self.band_packet_cap,
       )
       .map_err(|_| DirectStepError::Terminal(DirectPackSlabError::Corrupt))?;
-      let slab_budget = wave_budget.split(wire_charge);
+      let slab_budget = if split_slabs {
+        wave_budget.split(wire_charge)
+      } else {
+        ShardBudgetGuard::empty()
+      };
       self.ready_slabs.push_back(ReadyWireSlab {
         wire: assembled.wire,
         budget: slab_budget,
@@ -3111,8 +3469,8 @@ where
   };
   match stream.prepare_first_wave().await {
     Ok(()) => Ok(Some(stream)),
-    Err(DirectStepError::FallbackPreEmit) => Ok(leave_to_loose(PartialRefused::FirstWave)),
-    Err(DirectStepError::Terminal(err)) => Err(err),
+    Err(PrepareFirstWaveError::Fallback(reason)) => Ok(leave_to_loose(reason)),
+    Err(PrepareFirstWaveError::Terminal(err)) => Err(err),
   }
 }
 
@@ -3179,6 +3537,8 @@ fn stream_of(
     reader: None,
     ready_slabs: VecDeque::new(),
     plan_budget,
+    fallback_slice_guard: ShardBudgetGuard::empty(),
+    fallback_slice_bytes: 0,
     emitted_any: false,
   }))
 }
@@ -4709,11 +5069,13 @@ mod tests {
             reader: None,
             ready_slabs: VecDeque::new(),
             plan_budget: ShardBudgetGuard::empty(),
+            fallback_slice_guard: ShardBudgetGuard::empty(),
+            fallback_slice_bytes: 0,
             emitted_any: false,
           };
           let mut waves = 0_usize;
           while !stream.remaining_slices.is_empty() {
-            let wave = stream.pop_wave_slices();
+            let wave = stream.pop_wave_slices(0);
             assert!(!wave.is_empty());
             let built = build_wave_places(&stream.plan, &wave, &stream.packs, max_extent_bytes)
               .expect("every popped wave must fit under MAX_PLAN_SEGMENT_BYTES");
@@ -5683,5 +6045,618 @@ mod tests {
         expected,
       );
     }
+  }
+
+  /// Releases a synthetic test budget pin back to the active shard.
+  fn release_test_budget_pin(bytes: u64) {
+    if bytes > 0 {
+      crate::state::with_state(|s| {
+        s.store
+          .budget
+          .release(slates_mem::budget::Reservation { bytes });
+      })
+      .unwrap();
+    }
+  }
+
+  /// Pins `state.store.admittable()` down to `keep_bytes`, returning the bytes pinned.
+  fn squeeze_shard_admittable_to(keep_bytes: u64) -> u64 {
+    crate::state::with_state(|s| {
+      let take = s.store.admittable().saturating_sub(keep_bytes);
+      if take > 0 {
+        s.store.grow(take).expect("squeeze shard budget");
+      }
+      take
+    })
+    .unwrap()
+  }
+
+  /// Live unreserved `ShardBudget` headroom on the current shard (`admittable + retained`).
+  fn shard_unreserved_budget_now() -> u64 {
+    crate::state::with_state(|s| {
+      s.store
+        .admittable()
+        .saturating_add(s.store.budget.retained())
+    })
+    .unwrap()
+  }
+
+  /// Lets every window of `pack` go from RAM onto disk, returning `(away_windows, total_windows)`.
+  fn let_pack_windows_go(daemon: &crate::Daemon, pack: &[u8]) -> (usize, usize) {
+    let pack = pack.to_vec();
+    crate::daemon::observe_first(daemon, move |state| {
+      let window = state.vcs_stores.content().unwrap().window();
+      let ids: Vec<slates_vcs::ContentId> =
+        pack.chunks(window).map(slates_vcs::ContentId::of).collect();
+      crate::vcs_store::homes::landed_pack_here(state, slates_vcs::ContentId::of(&pack));
+      crate::vcs_store::within_budget(state, 0, |stores| {
+        let content = stores.content_mut().unwrap();
+        for id in &ids {
+          content.mark_landed(id);
+        }
+      });
+      for id in &ids {
+        let _ = crate::vcs_store::let_go_read(state, id);
+      }
+      let content = state.vcs_stores.content().unwrap();
+      (
+        ids.iter().filter(|id| content.is_away(id)).count(),
+        ids.len(),
+      )
+    })
+  }
+
+  /// Outcome of driving one `HttpExchange` clone while a peer squeezes free room to `room_left`
+  /// after every emitted chunk.
+  struct SteadyRoomCloneResult {
+    fixed_len: Option<u64>,
+    sent: usize,
+    ended: Result<(), String>,
+    slices: u64,
+    ids: BTreeSet<ObjectId>,
+    budget_leak: i128,
+  }
+
+  /// Drives one V2 upload-pack exchange starting with `start_room` bytes free and squeezing free
+  /// room to `room_left` after the first bytes emit.
+  async fn run_clone_in_steady_room(
+    repository: slates_db::catalog::RepositoryId,
+    request: &[u8],
+    (start_room, room_left): (u64, u64),
+  ) -> SteadyRoomCloneResult {
+    let _ = pack_table::evict_all();
+    let before = shard_unreserved_budget_now();
+    let record = crate::state::with_state(|s| {
+      s.db
+        .partition()
+        .repositories()
+        .repository(repository)
+        .cloned()
+        .expect("repo")
+    })
+    .unwrap();
+    let owner = crate::git_push::tests::owner();
+    let start = Start {
+      repository: &record,
+      principal: &owner,
+      service: Service::UploadPack,
+      version: Version::V2,
+      advertise: false,
+      allow_fixed_reply: true,
+    };
+    let read_slices = || {
+      crate::state::with_state(|s| {
+        s.refusals
+          .get(PARTIAL_PARALLEL_SLICES)
+          .copied()
+          .unwrap_or(0)
+      })
+      .unwrap()
+    };
+    let slices_before = read_slices();
+    let mut pinned = squeeze_shard_admittable_to(start_room);
+    let mut services = UploadServices::new(ShardStores, 256 << 10, 5_000_000_000);
+    let mut ex = services.start(&start).unwrap();
+    ex.run_body_bytes(request).await.unwrap();
+    ex.run_body_end().await.unwrap();
+    let fixed_len = HttpExchange::fixed_reply_len(&ex);
+    let (mut wire, mut scratch) = (Vec::new(), Vec::new());
+    let ended = loop {
+      match HttpExchange::reply_into(
+        &mut ex,
+        &mut scratch,
+        crate::vcs_http::ClientGone::never(),
+        |chunk| wire.extend_from_slice(chunk),
+      )
+      .await
+      {
+        Ok(true) => {
+          if !wire.is_empty() {
+            pinned = pinned.saturating_add(squeeze_shard_admittable_to(room_left));
+          }
+          slates_rt::futures::yield_now().await;
+        }
+        Ok(false) => break Ok(()),
+        Err(err) => break Err(format!("{err:?}")),
+      }
+    };
+    let ids = if ended.is_ok() {
+      unpack_v2_pack_ids(&wire, ObjectFormat::Sha1).unwrap_or_default()
+    } else {
+      BTreeSet::new()
+    };
+    drop(ex);
+    release_test_budget_pin(pinned);
+    let _ = pack_table::evict_all();
+    let after = shard_unreserved_budget_now();
+    SteadyRoomCloneResult {
+      fixed_len,
+      sent: wire.len(),
+      ended,
+      slices: read_slices().saturating_sub(slices_before),
+      ids,
+      budget_leak: i128::from(before) - i128::from(after),
+    }
+  }
+
+  /// Unpacks object IDs from a V2 sideband upload-pack reply for oracle comparison.
+  fn unpack_v2_pack_ids(wire: &[u8], format: ObjectFormat) -> Option<BTreeSet<ObjectId>> {
+    let raw = extract_pack_from_v2_wire(wire);
+    slates_git::unpack::read_whole(
+      &raw,
+      format,
+      &slates_git::unpack::NoIndex,
+      &mut Admission::new(u64::MAX),
+    )
+    .ok()
+    .map(|unpacked| unpacked.objects.iter().map(|object| object.id).collect())
+  }
+
+  /// Outcome of driving [`PartialPackParallel`] directly under a post-Wave-1 budget drain.
+  struct SqueezedPartialOutcome {
+    promised: u64,
+    sent_wire: usize,
+    ended: Result<(), String>,
+    budget_leak: i128,
+  }
+
+  /// Drains all remaining slabs from `stream`, returning `(added_wire_bytes, completion_result)`.
+  async fn drain_partial_stream_to_end(
+    stream: &mut PartialPackParallel,
+  ) -> (usize, Result<(), String>) {
+    let mut added = 0_usize;
+    let ended = loop {
+      match stream.next_slab().await {
+        Ok(step) => {
+          added = added.saturating_add(step.bytes.len());
+          if !step.more {
+            break Ok(());
+          }
+        }
+        Err(DirectStepError::FallbackPreEmit) => break Err("FallbackPreEmit".to_string()),
+        Err(DirectStepError::Terminal(err)) => break Err(format!("Terminal({err:?})")),
+      }
+    };
+    (added, ended)
+  }
+
+  /// Spawns a peer shard task that drains `admittable` to `room_left` and holds it until `stop`.
+  fn spawn_squeeze_peer_task(
+    room_left: u64,
+    stop: &'static core::sync::atomic::AtomicBool,
+    gone: &'static core::sync::atomic::AtomicBool,
+  ) {
+    use core::sync::atomic::Ordering;
+    let task = slates_rt::futures::spawn(async move {
+      let taken = squeeze_shard_admittable_to(room_left);
+      while !stop.load(Ordering::Acquire) {
+        let _ = slates_rt::futures::sleep(1_000_000).await;
+      }
+      release_test_budget_pin(taken);
+      gone.store(true, Ordering::Release);
+    })
+    .unwrap();
+    slates_rt::futures::detach(task).unwrap();
+  }
+
+  /// Drives `PartialPackParallel` directly: drains Wave 1, drains `admittable` to `room_left`
+  /// either before Wave 2 sizing (`inside_wave == false`) or concurrently mid-wave
+  /// (`inside_wave == true`), and verifies complete delivery with zero budget leak.
+  async fn drive_squeezed_partial_stream(
+    repository: slates_db::catalog::RepositoryId,
+    (start_room, room_left): (u64, u64),
+    inside_wave: bool,
+  ) -> SqueezedPartialOutcome {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    let _ = pack_table::evict_all();
+    let before = shard_unreserved_budget_now();
+    let pinned = squeeze_shard_admittable_to(start_room);
+    let packed = landed_packs(repository);
+    let wanted = Positions::span(0, packed.objects);
+    let seed = PartialPackSeed {
+      packed,
+      wanted,
+      whole_repo_filtered: false,
+    };
+    let mut stream = try_start_partial_pack_parallel(
+      repository,
+      &seed,
+      (b"", core::num::NonZeroUsize::new(65_515)),
+      |visit| {
+        let _ = ShardStores.lend_objects(repository, |served, _| {
+          visit(served.repository, served.store);
+        });
+      },
+    )
+    .await
+    .unwrap()
+    .expect("PartialPackParallel must start under 6 MiB initial room");
+    let promised = stream.output_pack_len();
+    let mut sent_wire = 0_usize;
+    while !stream.ready_slabs.is_empty() {
+      let step = stream.next_slab().await.map_err(|_| ()).unwrap();
+      sent_wire = sent_wire.saturating_add(step.bytes.len());
+    }
+    assert!(
+      !stream.remaining_slices.is_empty(),
+      "later wave must remain"
+    );
+    let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+    let gone: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+    let squeezed = if inside_wave {
+      spawn_squeeze_peer_task(room_left, stop, gone);
+      0
+    } else {
+      gone.store(true, Ordering::Release);
+      squeeze_shard_admittable_to(room_left)
+    };
+    let (more_wire, ended) = drain_partial_stream_to_end(&mut stream).await;
+    sent_wire = sent_wire.saturating_add(more_wire);
+    drop(stream);
+    stop.store(true, Ordering::Release);
+    while !gone.load(Ordering::Acquire) {
+      let _ = slates_rt::futures::sleep(1_000_000).await;
+    }
+    release_test_budget_pin(squeezed);
+    release_test_budget_pin(pinned);
+    let _ = pack_table::evict_all();
+    let after = shard_unreserved_budget_now();
+    SqueezedPartialOutcome {
+      promised,
+      sent_wire,
+      ended,
+      budget_leak: i128::from(before) - i128::from(after),
+    }
+  }
+
+  /// W13.2-A2 P2 regression (`rev_v3_g`): Do push a multi-wave tree history followed by a second
+  /// pack holding a single `4 MiB` blob, let every window go to disk, and run full clones under
+  /// `6 MiB` steady free room (serial and parallel) and `64 MiB` free room (parallel).
+  /// Expect: under `6 MiB` free room where the `4 MiB` slice's peak exceeds free room, the
+  /// parallel path falls back cleanly BEFORE latching `Content-Length` (never aborting mid-body),
+  /// delivering the whole repository; under `64 MiB` free room it assembles in parallel with exact
+  /// `Content-Length`, zero budget leak.
+  #[test]
+  fn late_large_object_under_tight_room_falls_back_pre_emit_and_never_aborts_mid_body() {
+    /// Shape: 4 MiB blob pushed in Pack 2 whose single-slice peak exceeds 6 MiB free room.
+    const LATE_BLOB_BYTES: usize = 4 << 20;
+    /// Shape: 6 MiB steady free room where serial completes and parallel must never mid-body abort.
+    const TIGHT_ROOM: u64 = 6 << 20;
+    /// Shape: 64 MiB ample room where parallel must assemble all slices.
+    const AMPLE_ROOM: u64 = 64 << 20;
+
+    let (first, tip, _) =
+      build_multi_wave_tree_history(24, 256 << 10, DeltaLinkVariant::CanonicalOfs);
+    let (_store, daemon, repository) = push_raw_pack_on_daemon("w13-2-a2-rev-g", &first, tip);
+    let big = vec![b'B'; LATE_BLOB_BYTES];
+    let tree = tree_row("big", &big);
+    let tree_id = name_of(ObjectFormat::Sha1, Kind::Tree, &tree).unwrap();
+    let commit = format!(
+      "tree {tree_id}\nparent {tip}\nauthor A <a@b> 1700000001 +0000\ncommitter A <a@b> 1700000001 +0000\n\nbig\n"
+    )
+    .into_bytes();
+    let next = name_of(ObjectFormat::Sha1, Kind::Commit, &commit).unwrap();
+    let (second, _) = build_pack_and_meta(&[
+      EntrySpec::Whole(Kind::Commit, &commit),
+      EntrySpec::Whole(Kind::Tree, &tree),
+      EntrySpec::Whole(Kind::Blob, &big),
+    ]);
+    push_main(&daemon, repository, (Some(tip), next), &second);
+    let away = (
+      let_pack_windows_go(&daemon, &first),
+      let_pack_windows_go(&daemon, &second),
+    );
+    assert_eq!(away.0.0, away.0.1, "Pack 1 windows must be Away");
+    assert_eq!(away.1.0, away.1.1, "Pack 2 windows must be Away");
+
+    let (parallel, serial) = (
+      v2_fetch_req(next, true, None),
+      v2_fetch_req(next, false, None),
+    );
+    let (runs, budget_leak) = crate::test_store::run_on_first(
+      &daemon,
+      move || async move {
+        let _ = pack_table::evict_all();
+        let before = shard_unreserved_budget_now();
+        let mut out = Vec::new();
+        for (request, room) in [
+          (&serial, TIGHT_ROOM),
+          (&parallel, TIGHT_ROOM),
+          (&parallel, TIGHT_ROOM),
+          (&parallel, AMPLE_ROOM),
+        ] {
+          let pinned = squeeze_shard_admittable_to(room);
+          let run = run_filtered_clone_once(repository, request).await;
+          release_test_budget_pin(pinned);
+          out.push(run);
+        }
+        let _ = pack_table::evict_all();
+        let after = shard_unreserved_budget_now();
+        (out, i128::from(before) - i128::from(after))
+      },
+      std::time::Duration::from_secs(100),
+    );
+    let wave_room_refusals = times_refused(&daemon, PartialRefused::WaveRoom);
+    daemon.stop();
+
+    assert!(runs[0].ok, "serial control at 6 MiB must succeed");
+    assert!(
+      runs[3].ok && runs[3].slices > 0 && runs[3].fixed_len == Some(to_u64(runs[3].sent)),
+      "parallel control at 64 MiB must assemble whole: {:?}",
+      runs[3]
+    );
+    for (idx, run) in runs[1..=2].iter().enumerate() {
+      assert!(
+        run.ok && run.ids == runs[0].ids,
+        "parallel clone #{idx} at 6 MiB must complete whole without mid-body abort: {run:?}"
+      );
+      if let Some(fixed) = run.fixed_len {
+        assert_eq!(
+          fixed,
+          to_u64(run.sent),
+          "latched Content-Length must match sent bytes"
+        );
+      }
+    }
+    assert!(
+      wave_room_refusals >= 2,
+      "6 MiB tight room must refuse late 4 MiB slice pre-emit via PartialRefused::WaveRoom: {wave_room_refusals}"
+    );
+    assert!(
+      budget_leak <= 0,
+      "must not leak ShardBudget bytes across tight-room fallback and parallel runs: leak={budget_leak}"
+    );
+  }
+
+  /// W13.2-A2 P2 regression (`rev_v3_a2` + `rev_v3_a`): Do clone a multi-wave Away pack under
+  /// `6 MiB` initial room while a peer squeezes remaining free room after Wave 1 down to `1 MiB`,
+  /// `512 KiB`, and `0` bytes (both steady over `HttpExchange` and directly on `PartialPackParallel`
+  /// before/inside Wave 2). Expect: every clone completes 100% of its latched `Content-Length`,
+  /// matches the serial oracle object set, fires parallel slices, and leaks zero `ShardBudget`.
+  #[test]
+  fn parallel_partial_clone_completes_under_steady_post_emit_squeeze_and_total_drain() {
+    /// Shape: 6 MiB initial room fitting Wave 1 plus single-slice forward-progress reservation.
+    const START_ROOM: u64 = 6 << 20;
+    let (pack, tip, _) =
+      build_multi_wave_tree_history(24, 256 << 10, DeltaLinkVariant::CanonicalOfs);
+    let (_store, daemon, repository) = push_raw_pack_on_daemon("w13-2-a2-rev-a2", &pack, tip);
+    let (away_n, total_n) = let_pack_windows_go(&daemon, &pack);
+    assert_eq!(away_n, total_n, "all pack windows must be Away");
+    let (parallel, serial) = (
+      v2_filtered_fetch_req(tip, true),
+      v2_filtered_fetch_req(tip, false),
+    );
+    let (exchange_rows, direct_rows) = crate::test_store::run_on_first(
+      &daemon,
+      move || async move {
+        let oracle = run_clone_in_steady_room(repository, &serial, (START_ROOM, 1 << 20)).await;
+        let mut exchange_rows = vec![(1 << 20, "serial", oracle)];
+        for room_left in [1_u64 << 20, 1 << 19, 0] {
+          let run = run_clone_in_steady_room(repository, &parallel, (START_ROOM, room_left)).await;
+          exchange_rows.push((room_left, "parallel", run));
+        }
+        let mut direct_rows = Vec::new();
+        for inside_wave in [false, true] {
+          direct_rows.push((
+            inside_wave,
+            drive_squeezed_partial_stream(repository, (START_ROOM, 0), inside_wave).await,
+          ));
+        }
+        (exchange_rows, direct_rows)
+      },
+      std::time::Duration::from_secs(120),
+    );
+    daemon.stop();
+
+    let expected_ids = &exchange_rows[0].2.ids;
+    assert!(
+      exchange_rows[0].2.ended.is_ok() && !expected_ids.is_empty(),
+      "serial oracle must succeed"
+    );
+    for (room_left, label, run) in &exchange_rows[1..] {
+      assert!(
+        run.ended.is_ok(),
+        "{label} at room_left={room_left} must never abort mid-body: {:?}",
+        run.ended
+      );
+      assert!(
+        run.slices > 0,
+        "{label} at room_left={room_left} must run parallel slices"
+      );
+      assert_eq!(
+        run.fixed_len,
+        Some(to_u64(run.sent)),
+        "{label} at room_left={room_left} Content-Length must equal delivered bytes"
+      );
+      assert_eq!(
+        &run.ids, expected_ids,
+        "{label} at room_left={room_left} objects"
+      );
+      assert_eq!(
+        run.budget_leak, 0,
+        "{label} at room_left={room_left} zero budget leak"
+      );
+    }
+    for (inside_wave, outcome) in direct_rows {
+      assert!(
+        outcome.ended.is_ok(),
+        "direct PartialPackParallel inside_wave={inside_wave} under 0 free room failed: {:?}",
+        outcome.ended
+      );
+      assert!(
+        to_u64(outcome.sent_wire) >= outcome.promised,
+        "direct stream inside_wave={inside_wave} sent {} < promised {}",
+        outcome.sent_wire,
+        outcome.promised
+      );
+      assert_eq!(
+        outcome.budget_leak, 0,
+        "direct stream inside_wave={inside_wave} zero budget leak"
+      );
+    }
+  }
+
+  /// Observed results of growing a resident table under sort pressure (Probe C).
+  struct SortGrowthCheck {
+    refused_sort: Result<(), PartialRefused>,
+    kept_after_refusal: Option<usize>,
+    grown_sort: Result<(), PartialRefused>,
+    target_segs_after: Option<usize>,
+    idle_after: Option<usize>,
+    budget_leak: i128,
+  }
+
+  /// W13.2-A2 P4 regression (`rev_v3_e` + Probe C): Do (a) warm an idle `PackOrderTable`, pin
+  /// free room to `1 KiB`, and ask `acquire_budget_preserving` for more than `free + cached`;
+  /// (b) grow a resident repository's table by a second pack while sort scratch does not fit,
+  /// first with no idle table and then with an idle table present.
+  /// Expect: (a) unsatisfiable request returns `None` leaving idle cached bytes completely intact;
+  /// (b) refusal reports `PartialRefused::TableRoom` leaving the growing table at 1 segment, and
+  /// with an idle table present the idle table is evicted while the growing table reaches 2
+  /// segments in place with zero budget leak.
+  #[test]
+  fn unsatisfiable_budget_preserves_idle_tables_and_sort_spares_growing_table() {
+    /// Shape: 1 KiB headroom strictly below sort scratch and unsatisfiable request thresholds.
+    const TINY_HEADROOM: u64 = 1_024;
+    let (_store, daemon) = crate::test_store::audit_daemon_stored();
+    let idle = crate::git_push::tests::git_repository_on(&daemon, "w13-2-a2-rev-ec-idle");
+    let target = crate::git_push::tests::git_repository_on(&daemon, "w13-2-a2-rev-ec-target");
+    let (idle_pack, idle_tip) = build_wide_blob_pack(512);
+    let (first_pack, first_tip) = build_wide_blob_pack(64);
+    let (second_pack, second_tip) = build_wide_blob_pack(160);
+    push_main(&daemon, idle, (None, idle_tip), &idle_pack);
+    push_main(&daemon, target, (None, first_tip), &first_pack);
+
+    let seed_of = |repo| {
+      let packed = landed_packs(repo);
+      let wanted = Positions::span(0, packed.objects);
+      PartialPackSeed {
+        packed,
+        wanted,
+        whole_repo_filtered: false,
+      }
+    };
+    let segments_of = |repo| {
+      let owner = crate::state::current_owner().unwrap();
+      with_cached_table_uncounted(
+        PackTableKey {
+          owner,
+          repository: repo,
+        },
+        |table| table.segments().len(),
+      )
+    };
+
+    let (cached_before, refused_unsat, cached_after, target_segs_before) =
+      crate::test_store::run_on_first(
+        &daemon,
+        move || async move {
+          let _ = pack_table::evict_all();
+          let warm = |repo| async move {
+            plan_partial_pack_from_table(repo, &seed_of(repo), |visit| {
+              let _ = ShardStores.lend_objects(repo, |served, _| {
+                visit(served.repository, served.store);
+              });
+            })
+            .await
+            .is_ok()
+          };
+          assert!(warm(idle).await, "idle table must warm");
+          let cached_before = pack_table::cached_bytes();
+          let pinned = squeeze_shard_admittable_to(TINY_HEADROOM);
+          let unsatisfiable = TINY_HEADROOM
+            .saturating_add(cached_before)
+            .saturating_add(1 << 20);
+          let refused_unsat = acquire_budget_preserving(None, unsatisfiable).is_none();
+          let cached_after = pack_table::cached_bytes();
+          release_test_budget_pin(pinned);
+
+          let _ = pack_table::evict_all();
+          assert!(warm(target).await, "target Pack 1 table must warm");
+          (
+            cached_before,
+            refused_unsat,
+            cached_after,
+            segments_of(target),
+          )
+        },
+        std::time::Duration::from_secs(60),
+      );
+    push_main(&daemon, target, (Some(first_tip), second_tip), &second_pack);
+
+    let growth = crate::test_store::run_on_first(
+      &daemon,
+      move || async move {
+        let refused_sort = plan_pinning_before_sort(target, &seed_of(target), TINY_HEADROOM).await;
+        let kept_after_refusal = segments_of(target);
+        let warm_idle = plan_partial_pack_from_table(idle, &seed_of(idle), |visit| {
+          let _ = ShardStores.lend_objects(idle, |served, _| {
+            visit(served.repository, served.store);
+          });
+        })
+        .await
+        .is_ok();
+        assert!(warm_idle, "idle table must warm before growth");
+        let before = shard_unreserved_budget_now().saturating_add(pack_table::cached_bytes());
+        let grown_sort = plan_pinning_before_sort(target, &seed_of(target), TINY_HEADROOM).await;
+        let target_segs_after = segments_of(target);
+        let idle_after = segments_of(idle);
+        let after = shard_unreserved_budget_now().saturating_add(pack_table::cached_bytes());
+        SortGrowthCheck {
+          refused_sort,
+          kept_after_refusal,
+          grown_sort,
+          target_segs_after,
+          idle_after,
+          budget_leak: i128::from(before) - i128::from(after),
+        }
+      },
+      std::time::Duration::from_secs(60),
+    );
+    daemon.stop();
+
+    assert!(cached_before > 0 && refused_unsat);
+    assert_eq!(
+      cached_after, cached_before,
+      "unsatisfiable acquire_budget_preserving must keep idle tables intact"
+    );
+    assert_eq!(target_segs_before, Some(1));
+    assert_eq!(growth.refused_sort, Err(PartialRefused::TableRoom));
+    assert_eq!(
+      growth.kept_after_refusal,
+      Some(1),
+      "growing resident table must survive sort-pressure refusal"
+    );
+    assert_eq!(growth.grown_sort, Ok(()));
+    assert_eq!(
+      growth.target_segs_after,
+      Some(2),
+      "resident table must grow in place by evicting idle table"
+    );
+    assert_eq!(
+      growth.idle_after, None,
+      "idle table must be evicted under pressure"
+    );
+    assert_eq!(growth.budget_leak, 0, "must leak 0 ShardBudget bytes");
   }
 }

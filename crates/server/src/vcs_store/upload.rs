@@ -1310,15 +1310,15 @@ fn encode_pktline_header(len: usize) -> [u8; slates_git::pktline::HEADER_LEN] {
 const MAX_PLAN_SEGMENT_BYTES: u64 =
   (u32::MAX as u64) - ((u32::MAX as u64) % (slates_store::store::PIECE_BYTES as u64));
 
-/// Derived: maximum wave memory share of live `ShardBudget::admittable()` anchored to
+/// Derived: maximum wave memory share of live `Store::admittable()` anchored to
 /// `bulk_pool::INBOX_SLOTS` so double-buffered concurrent shard fetches and pushes always keep
 /// live headroom (R3).
 fn derived_wave_budget_cap(admittable: u64) -> slates_machine::Derived<u64> {
   let share_slots = to_u64(crate::bulk_pool::INBOX_SLOTS).max(1);
   slates_machine::derived!(
     admittable.checked_div(share_slots).unwrap_or(0),
-    "ShardBudget::admittable / bulk_pool::INBOX_SLOTS (double-buffered concurrent shard headroom)",
-    ["ShardBudget::admittable", "bulk_pool::INBOX_SLOTS"]
+    "Store::admittable() / bulk_pool::INBOX_SLOTS (double-buffered concurrent shard headroom)",
+    ["Store::admittable", "bulk_pool::INBOX_SLOTS"]
   )
 }
 
@@ -2044,10 +2044,11 @@ fn estimate_extent_wave_cost(
     .saturating_add(to_u64(DIRECT_FLUSH_PKT.len()))
 }
 
-/// Caps `desired_extent` by live `ShardBudget::admittable()` (down to `PIECE_BYTES = 64 KiB`),
-/// preferring `derived_wave_budget_cap(admittable)` headroom and falling back up to
-/// `admittable - head_len` for 1-extent progress. Returns `None` when not even one `PIECE_BYTES`
-/// extent plus `head_len` fits.
+/// Caps `desired_extent` by live `Store::admittable()` (down to `PIECE_BYTES = 64 KiB`),
+/// preferring one wave's share of `derived_wave_budget_cap(admittable)` (`admittable /
+/// INBOX_SLOTS^2`) so overlapped Wave `N` + Wave `N+1` fit within half the shared pool, and
+/// falling back up to `admittable - head_len` for 1-extent progress. Returns `None` when not even
+/// one `PIECE_BYTES` extent plus `head_len` fits.
 fn budget_capped_extent_bytes(
   desired_extent: usize,
   admittable: u64,
@@ -2060,7 +2061,8 @@ fn budget_capped_extent_bytes(
   if avail < min_cost {
     return None;
   }
-  let share = derived_wave_budget_cap(admittable)
+  let clone_share = derived_wave_budget_cap(admittable).get();
+  let share = derived_wave_budget_cap(clone_share)
     .get()
     .saturating_sub(to_u64(head_len))
     .max(min_cost)
@@ -2097,20 +2099,14 @@ async fn wait_resource_step(started_ns: u64, first_yield: bool) -> bool {
 }
 
 /// Acquires `bytes` from `ShardBudget`, evicting LRU `PackOrderTable` entries on tight budget
-/// before returning `FallbackPreEmit` immediately when `!emitted_any` or waiting cooperatively up
-/// to `OBSERVE_BUDGET_NS` when already mid-stream.
+/// only when eviction can actually satisfy `bytes`, before returning `FallbackPreEmit` immediately
+/// when `!emitted_any` or waiting cooperatively up to `OBSERVE_BUDGET_NS` when already mid-stream.
 async fn acquire_direct_budget(
   bytes: u64,
   emitted_any: bool,
 ) -> Result<super::parallel_read::ShardBudgetGuard, DirectStepError> {
-  use super::parallel_read::{ParallelReadBudget, ShardBudgetGuard};
   use crate::vcs_http::git::upload::DirectPackSlabError;
-  if let Ok(guard) = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, bytes) {
-    return Ok(guard);
-  }
-  if pack_table::evict_for_pressure(None, bytes) > 0
-    && let Ok(guard) = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, bytes)
-  {
+  if let Some(guard) = pack_table::acquire_budget_preserving(None, bytes) {
     return Ok(guard);
   }
   if !emitted_any {
@@ -2120,7 +2116,7 @@ async fn acquire_direct_budget(
   let mut first_yield = true;
   while wait_resource_step(started_ns, first_yield).await {
     first_yield = false;
-    if let Ok(guard) = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, bytes) {
+    if let Some(guard) = pack_table::acquire_budget_preserving(None, bytes) {
       return Ok(guard);
     }
   }
@@ -2343,13 +2339,20 @@ impl DirectPackParallel {
     })
   }
 
-  /// Live half-budget per-wave ceiling (`derived_wave_budget_cap(admittable + ready_held)` capped
-  /// by live `admittable`) so wave `N` sending + wave `N+1` reading never double-exceed
-  /// `ShardBudget` (R3, anchored to `bulk_pool::INBOX_SLOTS`).
+  /// Live per-wave budget cap keeping one clone's combined Wave `N` (`ready_held`) + Wave `N+1`
+  /// in-flight bytes within `derived_wave_budget_cap(admittable + ready_held)` (`50%` of live
+  /// `Store::admittable()`, leaving the other half of the shared pool for peer shards/requests),
+  /// and splitting that share evenly across `INBOX_SLOTS` waves so Wave `N` leaves room for
+  /// overlapped Wave `N+1` (R3, anchored to `bulk_pool::INBOX_SLOTS`).
   fn half_wave_budget_cap(&self) -> u64 {
     let admittable = crate::state::with_state(|state| state.store.admittable()).unwrap_or(0);
-    let total_room = admittable.saturating_add(self.ready_held_bytes());
-    derived_wave_budget_cap(total_room).get().min(admittable)
+    let ready_held = self.ready_held_bytes();
+    let total_share = derived_wave_budget_cap(admittable.saturating_add(ready_held)).get();
+    let per_wave = derived_wave_budget_cap(total_share).get();
+    total_share
+      .saturating_sub(ready_held)
+      .min(per_wave)
+      .min(admittable)
   }
 
   /// Records verified bytes and bypassed `Away` windows for one completed wave or inline slab.
@@ -6256,6 +6259,23 @@ pub(crate) mod w12d_tests {
     Vec<slates_vcs::ContentId>,
   ) {
     let (store_dir, daemon) = crate::test_store::audit_daemon_stored();
+    setup_away_pack_on_daemon((store_dir, daemon), name, blob_count, blob_size)
+  }
+
+  /// Like [`setup_away_pack_daemon`] on a caller-supplied `(store_dir, daemon)` pair.
+  fn setup_away_pack_on_daemon(
+    (store_dir, daemon): (crate::test_store::TestStore, crate::Daemon),
+    name: &str,
+    blob_count: usize,
+    blob_size: usize,
+  ) -> (
+    crate::test_store::TestStore,
+    crate::Daemon,
+    RepositoryId,
+    ObjectId,
+    Vec<u8>,
+    Vec<slates_vcs::ContentId>,
+  ) {
     let repo_id = crate::git_push::tests::git_repository_on(&daemon, name);
     let mut blobs = Vec::with_capacity(blob_count);
     for idx in 0..blob_count {
@@ -9955,7 +9975,13 @@ pub(crate) mod w12d_tests {
           NonZeroUsize::new(slates_git::sideband::MAX_BAND_DATA),
           b"000dpackfile\n".to_vec(),
         );
-        stream.max_extent_bytes = slates_store::store::PIECE_BYTES * 4;
+        stream.max_extent_bytes = budget_capped_extent_bytes(
+          slates_store::store::PIECE_BYTES * 4,
+          TIGHT_BUDGET_CAP,
+          b"000dpackfile\n".len(),
+          NonZeroUsize::new(slates_git::sideband::MAX_BAND_DATA),
+        )
+        .expect("tight budget extent cap");
         stream.plan_next_segment().await.ok().expect("plan segment");
         let first = stream.next_slab().await.ok().expect("wave 1 slab 0");
         let wave2_launched_before_emit = stream.pending_wave.is_some();
@@ -9984,9 +10010,10 @@ pub(crate) mod w12d_tests {
           drop(step._budget);
         }
         drop(stream);
+        let clone_share_cap = derived_wave_budget_cap(TIGHT_BUDGET_CAP).get();
         let tight_wave_peak_ok = check_tight_wave_peak(
           (wave_n_live, wave_n1_live, slab0_released),
-          (live_both_waves, peak_live_delta, TIGHT_BUDGET_CAP),
+          (live_both_waves, peak_live_delta, clone_share_cap),
           wave2_launched_before_emit,
         );
         release_shard_pin(pin);
@@ -10154,6 +10181,196 @@ pub(crate) mod w12d_tests {
       "DirectPackParallel must fire while shared pool has room: delta={} pack={}",
       run.parallel_delta,
       expected_pack.len()
+    );
+  }
+
+  /// Leaves both shards with `0` own free bytes and `pool_left` free bytes in the shared pool,
+  /// returning `(shard_1_own_free, shard_1_total_admittable)`.
+  fn pin_two_shards_shared_pool(daemon: &crate::Daemon, pool_left: u64) -> (u64, u64) {
+    crate::daemon::observe_at(daemon, 0, |s| {
+      let own = s.store.budget.admittable();
+      s.store.grow(own).expect("fill shard 0 own ledger");
+    });
+    crate::daemon::observe_at(daemon, 1, move |s| {
+      let all = s.store.admittable();
+      s.store.grow(all).expect("claim whole shared pool");
+      s.store
+        .budget
+        .release(slates_mem::budget::Reservation { bytes: pool_left });
+      s.store.release_idle();
+      let own = s.store.budget.admittable();
+      s.store.grow(own).expect("fill shard 1 own ledger");
+      (s.store.budget.admittable(), s.store.admittable())
+    })
+  }
+
+  /// Outcome returned by a stalled `DirectPackParallel` clone task on Shard 0.
+  struct StalledCloneOutcome {
+    fixed_len: Option<u64>,
+    wire: Vec<u8>,
+    status: Result<(), String>,
+    parallel_bytes: u64,
+  }
+
+  /// Signals `stalled` and yields cooperatively until `go_on` is set.
+  async fn wait_while_stalled(
+    stalled: &'static core::sync::atomic::AtomicBool,
+    go_on: &'static core::sync::atomic::AtomicBool,
+  ) {
+    use core::sync::atomic::Ordering;
+    stalled.store(true, Ordering::Release);
+    while !go_on.load(Ordering::Acquire) {
+      let _ = slates_rt::futures::sleep(1_000_000).await;
+    }
+  }
+
+  /// Drives one V2 `DirectPackParallel` clone on Shard 0, pausing on `go_on` as soon as the first
+  /// parallel bytes are produced and signaling `stalled`.
+  async fn drive_stalled_direct_clone(
+    repo_id: RepositoryId,
+    req: Vec<u8>,
+    stalled: &'static core::sync::atomic::AtomicBool,
+    go_on: &'static core::sync::atomic::AtomicBool,
+  ) -> StalledCloneOutcome {
+    use crate::vcs_http::{ClientGone, Exchange as HttpExchange};
+    let record = crate::state::with_state(|s| {
+      s.db
+        .partition()
+        .repositories()
+        .repository(repo_id)
+        .cloned()
+        .expect("repo")
+    })
+    .unwrap();
+    let owner = crate::git_push::tests::owner();
+    let start = Start {
+      repository: &record,
+      principal: &owner,
+      service: Service::UploadPack,
+      version: Version::V2,
+      advertise: false,
+      allow_fixed_reply: true,
+    };
+    let parallel_before = shard_counter(DIRECT_PACK_PARALLEL_BYTES);
+    let mut services = UploadServices::new(ShardStores, 256 << 10, 5_000_000_000);
+    let mut ex = services.start(&start).unwrap();
+    HttpExchange::body(&mut ex, &req).await.unwrap();
+    HttpExchange::body_end(&mut ex, ClientGone::never())
+      .await
+      .unwrap();
+    let fixed_len = HttpExchange::fixed_reply_len(&ex);
+    let (mut wire, mut scratch) = (Vec::new(), Vec::new());
+    let mut status = Ok(());
+    let mut armed = true;
+    loop {
+      match HttpExchange::reply_into(&mut ex, &mut scratch, ClientGone::never(), |chunk| {
+        wire.extend_from_slice(chunk);
+      })
+      .await
+      {
+        Ok(true) => {
+          if armed && shard_counter(DIRECT_PACK_PARALLEL_BYTES) > parallel_before {
+            armed = false;
+            wait_while_stalled(stalled, go_on).await;
+          }
+        }
+        Ok(false) => break,
+        Err(err) => {
+          status = Err(format!("{err:?}"));
+          break;
+        }
+      }
+    }
+    drop(ex);
+    let parallel_bytes = shard_counter(DIRECT_PACK_PARALLEL_BYTES).saturating_sub(parallel_before);
+    StalledCloneOutcome {
+      fixed_len,
+      wire,
+      status,
+      parallel_bytes,
+    }
+  }
+
+  /// W13.2-A2 P3 regression (`rev_v3_f`): Do leave both shards with `0` own free bytes and `2 MiB`
+  /// in the shared pool, start one `DirectPackParallel` clone on Shard 0, and stall the client
+  /// right after Wave 1 starts emitting. Expect: Shard 0's combined Wave `N` + Wave `N+1` stays
+  /// within half the shared pool so Shard 1 still admits a `512 KiB` reservation while Shard 0 is
+  /// stalled, and Shard 0's clone finishes byte-exact once resumed.
+  #[test]
+  fn stalled_direct_pack_parallel_on_shard_0_leaves_shared_pool_room_for_shard_1() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    /// Shape: 2 MiB shared pool left between two shards (`8 * 256 KiB` extents).
+    const POOL_LEFT: u64 = 2 << 20;
+    /// Shape: 512 KiB peer reservation (`1/4` of `POOL_LEFT`) Shard 1 must still admit.
+    const PEER_RESERVE: u64 = 512 << 10;
+    let (_store_dir, daemon, repo_id, commit_id, expected_pack, _win_ids) =
+      setup_away_pack_on_daemon(
+        crate::test_store::audit_daemon_of_stored(2),
+        "w13-2-a2-stalled-two-shards",
+        24,
+        100_000,
+      );
+    let req = v2_fetch_req(commit_id, true);
+    let room_before = pin_two_shards_shared_pool(&daemon, POOL_LEFT);
+    let stalled: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+    let go_on: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    crate::daemon::observe_at(&daemon, 0, move |_state| {
+      let task = slates_rt::futures::spawn(async move {
+        let outcome = drive_stalled_direct_clone(repo_id, req, stalled, go_on).await;
+        let _ = tx.send(outcome);
+      })
+      .unwrap();
+      slates_rt::futures::detach(task).unwrap();
+    });
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !stalled.load(Ordering::Acquire) && std::time::Instant::now() < until {
+      std::thread::yield_now();
+    }
+    let was_stalled = stalled.load(Ordering::Acquire);
+    let (room_while_stalled, peer_admitted) = crate::daemon::observe_at(&daemon, 1, |s| {
+      let room = s.store.admittable();
+      let admitted = s
+        .store
+        .reserve(PEER_RESERVE)
+        .map(|held| s.store.budget.release(held))
+        .is_ok();
+      (room, admitted)
+    });
+    go_on.store(true, Ordering::Release);
+    let outcome = rx
+      .recv_timeout(std::time::Duration::from_secs(60))
+      .expect("stalled Shard 0 clone finished");
+    daemon.stop();
+
+    assert!(was_stalled, "Shard 0 clone must reach stalled state");
+    assert!(
+      room_before.1 >= 1 << 20,
+      "shared pool must start with room: {room_before:?}"
+    );
+    assert!(
+      peer_admitted,
+      "one stalled DirectPackParallel clone on Shard 0 left Shard 1 only {room_while_stalled} of {} bytes",
+      room_before.1
+    );
+    assert_eq!(
+      outcome.status,
+      Ok(()),
+      "resumed clone must complete cleanly"
+    );
+    assert_eq!(
+      outcome.fixed_len,
+      Some(to_u64(outcome.wire.len())),
+      "Content-Length must match delivered bytes"
+    );
+    assert!(
+      outcome.parallel_bytes > 0,
+      "DirectPackParallel must have fired on Shard 0"
+    );
+    assert_eq!(
+      extract_v2_pack(&outcome.wire),
+      expected_pack,
+      "resumed clone must be byte-exact"
     );
   }
 }
