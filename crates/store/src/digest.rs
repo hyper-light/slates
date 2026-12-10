@@ -284,21 +284,23 @@ impl PreDigestContext {
     if is_cancelled() {
       return Ok(None);
     }
-    let mut section_state = FusedSectionState::new(&self, slab_offset, bytes.len(), is_final)?;
+    let mut keyed_state = FusedKeyedState::new(&self, slab_offset, bytes.len(), is_final)?;
     let mut identity_state = IdentityForestBuilder::new(&self, slab_offset, bytes.len())?;
     let mut crc32c = 0u32;
     for (chunk_idx, chunk) in bytes.chunks(PIECE_BYTES).enumerate() {
       if is_cancelled() {
         return Ok(None);
       }
-      section_state.update_chunk(&self, chunk_idx, chunk)?;
+      if let Some(keyed) = keyed_state.as_mut() {
+        keyed.update_chunk(&self, chunk_idx, chunk)?;
+      }
       identity_state.advance(&bytes, chunk.len())?;
       crc32c = mantle_crc::crc32c_extend(crc32c, chunk);
     }
     Ok(Some(PreDigestedSlab {
       context: self,
       slab_offset,
-      digests: section_state.finish(),
+      digests: keyed_state.map_or(SectionDigests::Unkeyed, FusedKeyedState::finish),
       identity: identity_state.finish(),
       bytes,
       crc32c,
@@ -476,29 +478,27 @@ fn validate_interior_slab(slab_offset: u64, len: usize, len_u64: u64) -> Result<
   Ok(())
 }
 
-/// A slab's section digests while its bytes pass: both for a keyed section, neither for an unkeyed.
-enum FusedSectionState {
-  Keyed {
-    plain: FusedPlainState,
-    blocks: FusedBlockState,
-  },
-  Unkeyed,
+/// A keyed section's digests of one slab while its bytes pass; an unkeyed section's slab has none.
+struct FusedKeyedState {
+  plain: FusedPlainState,
+  blocks: FusedBlockState,
 }
 
-impl FusedSectionState {
+impl FusedKeyedState {
+  /// `None` for an unkeyed section.
   fn new(
     ctx: &PreDigestContext,
     slab_offset: u64,
     len: usize,
     is_final: bool,
-  ) -> Result<Self, StoreError> {
+  ) -> Result<Option<Self>, StoreError> {
     if !ctx.kind.keyed() {
-      return Ok(Self::Unkeyed);
+      return Ok(None);
     }
-    Ok(Self::Keyed {
+    Ok(Some(Self {
       plain: FusedPlainState::new(slab_offset, len, is_final)?,
       blocks: FusedBlockState::new(ctx, slab_offset, len, is_final)?,
-    })
+    }))
   }
 
   fn update_chunk(
@@ -507,20 +507,14 @@ impl FusedSectionState {
     chunk_index: usize,
     chunk: &[u8],
   ) -> Result<(), StoreError> {
-    let Self::Keyed { plain, blocks } = self else {
-      return Ok(());
-    };
-    plain.update_chunk(chunk)?;
-    blocks.update_chunk(ctx, chunk_index, chunk)
+    self.plain.update_chunk(chunk)?;
+    self.blocks.update_chunk(ctx, chunk_index, chunk)
   }
 
   fn finish(self) -> SectionDigests {
-    match self {
-      Self::Keyed { plain, blocks } => SectionDigests::Keyed {
-        plain: plain.finish(),
-        blocks: blocks.finish(),
-      },
-      Self::Unkeyed => SectionDigests::Unkeyed,
+    SectionDigests::Keyed {
+      plain: self.plain.finish(),
+      blocks: self.blocks.finish(),
     }
   }
 }
@@ -861,9 +855,8 @@ fn most_aligned_subtrees(len: usize) -> usize {
 fn left_sibling_start(start: u64, level: u8) -> Option<u64> {
   let width = CHUNK_LEN_U64.checked_shl(u32::from(level))?;
   let index = start.checked_div(width)?;
-  (index.checked_rem(2) == Some(1))
-    .then(|| start.checked_sub(width))
-    .flatten()
+  let is_right_child = index & 1 == 1;
+  is_right_child.then(|| start.checked_sub(width)).flatten()
 }
 
 /// Returns the largest power of two `<= value`, or `0` when `value == 0`.
@@ -1571,6 +1564,7 @@ mod tests {
       let slab = ctx
         .digest_slab(u64::try_from(at).unwrap(), part.to_vec())
         .unwrap();
+      assert_eq!(slab.digests(), &SectionDigests::Unkeyed);
       most = most.max(slab.identity().subtrees.len());
       identity.push_forest(slab.bytes(), slab.identity()).unwrap();
     }

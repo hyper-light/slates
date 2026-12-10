@@ -1310,16 +1310,6 @@ impl Joined {
   }
 }
 
-/// How a request met a commit group.
-enum Offered {
-  /// It is written, and answered after the flush.
-  Joined(Joined),
-  /// The store refused it before its commit: answered now, the group none the worse.
-  Refused(StoreError),
-  /// The rows waiting leave it no room: nothing of it is written, and it is served after the group.
-  Full(Request, StoreError),
-}
-
 /// Serves `lead` and then `peer` and the requests behind it as one commit group: each landing written in turn, one flush
 /// for all, then each answered. Stops at the first request that cannot share the flush, or that finds no room, and
 /// returns it to be served next.
@@ -1357,75 +1347,48 @@ fn has_room(store: &Store, members: &[Member]) -> bool {
   size_of_val(members) < store.pending_memory_budget()
 }
 
-/// Offers one request to `group`: joined, it is a member; refused before its commit, it is answered at once; without
-/// room, it is returned whole. A group without members refuses rather than returns it, since no flush would make room.
+/// Offers one request to `group`: joined, it is a member; refused before its commit, it is answered at once, the group
+/// none the worse; without room for its rows, it is returned whole, nothing of it written, to be served after the group.
+/// A group without members refuses rather than returns it, since no flush of its own would make room.
 fn join_group(
   (store, staging, texts): (&mut Store, &Staging, &TextCache),
   group: &mut CommitGroup,
   members: &mut Vec<Member>,
   (asked, taken): (Asked, Taken),
 ) -> Option<Asked> {
-  let Asked {
-    sent_ns,
-    timing,
-    answer,
-    request,
-  } = asked;
-  let mut timer = Timer::of((sent_ns, timing, request.kind()), taken, store);
-  match offer_to_group(store, staging, group, request) {
-    Offered::Joined(joined) => members.push(Member {
+  let mut timer = Timer::of(
+    (asked.sent_ns, asked.timing, asked.request.kind()),
+    taken,
+    store,
+  );
+  match write_into_group(store, staging, group, &asked.request) {
+    Ok(joined) => members.push(Member {
       timer,
-      answer,
+      answer: asked.answer,
       joined,
     }),
-    Offered::Full(request, _) if !members.is_empty() => {
-      return Some(Asked {
-        sent_ns,
-        timing,
-        answer,
-        request,
-      });
-    }
-    Offered::Refused(error) | Offered::Full(_, error) => {
-      timer.reply((store, texts), answer, Err(error));
-    }
+    Err(error) if error.is_buffered_queue_limit() && !members.is_empty() => return Some(asked),
+    Err(error) => timer.reply((store, texts), asked.answer, Err(error)),
   }
   None
 }
 
 /// Writes `request`'s landing into `group`, its commit's flush and answer left to the group's.
-fn offer_to_group(
+fn write_into_group(
   store: &mut Store,
   staging: &Staging,
   group: &mut CommitGroup,
-  request: Request,
-) -> Offered {
+  request: &Request,
+) -> Result<Joined, StoreError> {
   match request {
-    Request::Sync => Offered::Joined(Joined::Synced),
-    Request::Commit { .. } => match store.commit_landing_in_group(group) {
-      Ok(located) => Offered::Joined(Joined::Committed(located)),
-      Err(error) => Offered::Refused(error),
-    },
-    Request::Land {
-      header,
-      parts,
-      sync,
-    } => match store.land_in_group(group, header, &contents_of(&parts), staging) {
-      Ok(located) => Offered::Joined(Joined::Landed(located)),
-      Err(error) if error.is_buffered_queue_limit() => Offered::Full(
-        Request::Land {
-          header,
-          parts,
-          sync,
-        },
-        error,
-      ),
-      Err(error) => Offered::Refused(error),
-    },
-    other => Offered::Full(
-      other,
-      StoreError::Sizing("a request with no flush to share in a commit group"),
-    ),
+    Request::Sync => Ok(Joined::Synced),
+    Request::Commit { .. } => store.commit_landing_in_group(group).map(Joined::Committed),
+    Request::Land { header, parts, .. } => store
+      .land_in_group(group, *header, &contents_of(parts), staging)
+      .map(Joined::Landed),
+    _ => Err(StoreError::Sizing(
+      "a request with no flush to share in a commit group",
+    )),
   }
 }
 
@@ -1439,12 +1402,13 @@ fn answer_group(
   if members.is_empty() {
     return;
   }
-  if members.len() > 1 {
+  let flushes = store.log_sync_barriers();
+  let flushed = store.flush_group(group);
+  if members.len() > 1 && flushed.is_ok() && store.log_sync_barriers() > flushes {
     GROUP_COMMIT_BATCHES.fetch_add(1, Ordering::Relaxed);
     let shared = u64::try_from(members.len()).unwrap_or(u64::MAX);
     GROUP_COMMIT_COALESCED.fetch_add(shared, Ordering::Relaxed);
   }
-  let flushed = store.flush_group(group);
   for mut member in members {
     let outcome = match &flushed {
       Ok(flushed) => member.joined.answer(flushed),

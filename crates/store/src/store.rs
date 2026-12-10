@@ -1957,7 +1957,8 @@ impl Store {
   /// Executes one durable flush barrier (`sync_data`) on [`LOG_FILE`], advances
   /// [`Store::durable_end`] past all buffered landings, applies every queued buffered landing's
   /// rows into `rows` in exact log order with zero log read-back, and returns the new durable end
-  /// offset (S4 / A-904).
+  /// offset (S4 / A-904). Refused while any durable landing's rows are refused, its own error the
+  /// answer, the rest applied.
   pub fn sync(&mut self) -> Result<u64, StoreError> {
     let result = sync_pending_in(
       &mut self.log,
@@ -2084,10 +2085,10 @@ impl Store {
     staging: &Staging,
   ) -> Result<Located, StoreError> {
     if group.first.is_some() {
-      let mut lengths = Vec::with_capacity(sections.len());
-      for (kind, contents) in sections {
-        lengths.push((*kind, resolve_contents(contents, staging)?.len()));
-      }
+      let lengths = sections
+        .iter()
+        .map(|(kind, contents)| Ok((*kind, resolve_contents(contents, staging)?.len())))
+        .collect::<Result<Vec<_>, StoreError>>()?;
       self.pending_buffered.check_room(
         BufferedLanding::least_bytes(lengths.into_iter()),
         self.pending_memory_budget,
@@ -7389,6 +7390,7 @@ fn drain_pending_entries<F: BlockFile>(
   while let Some(entry) = pending_buffered.pop_front_for_apply() {
     let located = entry.located;
     let was_buffered = entry.was_buffered;
+    let refused_before = matches!(entry.data, PendingRowData::FromLog);
     match apply_one_pending_entry(
       log.file(),
       rows,
@@ -7409,10 +7411,12 @@ fn drain_pending_entries<F: BlockFile>(
         }
       }
       Err(error) => {
-        slates_machine::log_line!(
-          "slates-store: the rows of the durable landing at offset {} were refused ({error}); they are tried again at the next flush",
-          located.offset
-        );
+        if !refused_before {
+          slates_machine::log_line!(
+            "slates-store: the rows of the durable landing at offset {} were refused ({error}); they are tried again at every flush, and the engine is not checkpointed past them",
+            located.offset
+          );
+        }
         kept.push(BufferedLanding::from_log(located, was_buffered));
         unapplied.push(Unapplied {
           offset: located.offset,
@@ -7734,7 +7738,7 @@ fn decode_changeset(key: &[u8], value: &[u8]) -> Result<Changeset, StoreError> {
 }
 
 /// What a test does to a store that its callers cannot: the faults a commit group must bear.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Store {
   /// Makes the next `count` flushes of written landings refuse, the device having taken them.
   pub(crate) fn fail_next_syncs(&mut self, count: u32) {
@@ -8129,43 +8133,33 @@ mod keyed_spill_tests {
     sequences
   }
 
-  /// W13.2-C2: Do: land one changeset, write a commit group of three over a device whose flush fails
-  /// having kept a random half of the group's sectors, then cut the power before anything else runs,
-  /// over 64 seeds (so over many ways for whole records of the group to have reached the medium).
-  /// Expect: every cold open recovers the first changeset alone. Red without the marker's own flush:
-  /// the group's first record, whole on the medium, is recovered though its lander was refused.
+  /// W13.2-C2 (Rebello et al., ATC 2020): Do: land one changeset, with and without a landing buffered
+  /// after it, then a commit group of three over a device that keeps every byte of the group and
+  /// fails its flush, then cut the power before anything else runs. Expect: a cold open recovers what
+  /// was landed and buffered before the group, and none of the group, whose landers were refused.
   #[test]
   fn a_refused_groups_landings_stay_gone_through_a_power_cut() {
-    for seed in 0..64u64 {
+    for buffered in [false, true] {
       let mut harness = SpillHarness::new(1 << 20);
-      let align = hyper_block::buf::Alignment::BYTE;
-      let device = SimFile::new(align, align, 9000 + seed).unwrap();
-      device
-        .write_all_at(&encode_seal_preamble(&harness.seal), 0)
-        .unwrap();
-      device.sync_data().unwrap();
-      let preamble_len = u64::try_from(SEAL_PREAMBLE_BYTES).unwrap();
-      harness.log =
-        ChangesetLog::recover_sealed(device, preamble_len, harness.seal, |_, _| {}).unwrap();
       let first = write_group(&mut harness, 1..=1);
       flush_group_of(&mut harness, &first).unwrap();
-
-      let group = write_group(&mut harness, 2..=4);
-      harness
-        .log
-        .file()
-        .inject(hyper_block::sim::Fault::SyncError)
-        .unwrap();
+      let mut before = vec![1];
+      if buffered {
+        harness.try_land_buffered(2, b"buffered", 1).unwrap();
+        before.push(2);
+      }
+      let group = write_group(&mut harness, 3..=5);
+      harness.log.fail_next_syncs(1);
       assert!(matches!(
         flush_group_of(&mut harness, &group),
         Err(StoreError::Log(LogError::Disk(_)))
       ));
-      assert!(harness.pending.is_empty());
+      assert_eq!(harness.pending.len(), usize::from(buffered));
       let image = harness.log.file().durable_image().unwrap();
       assert_eq!(
         recovered_sequences(&image, harness.seal),
-        vec![1],
-        "seed {seed}"
+        before,
+        "buffered {buffered}"
       );
     }
   }
@@ -8856,12 +8850,9 @@ mod w13_2_c1_tests {
     let image = fast.log.file().durable_image().unwrap();
     replayed.recover_from(&image);
     assert_eq!(replayed.log.durable_end(), landed.end());
-    assert_eq!(replayed.dump_rows_by_tag(CONTENTS), contents);
-    assert_eq!(replayed.dump_rows_by_tag(BLOCK_DIGESTS), blocks);
-    assert_eq!(
-      replayed.dump_rows_by_tag(CHANGESETS),
-      fast.dump_rows_by_tag(CHANGESETS)
-    );
+    for tag in [CHANGESETS, CONTENTS, BLOCK_DIGESTS] {
+      assert_eq!(replayed.dump_rows_by_tag(tag), fast.dump_rows_by_tag(tag));
+    }
   }
 
   /// Do: submit slabs built from a wrong token, wrong seal, wrong section offset, wrong section
