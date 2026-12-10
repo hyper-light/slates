@@ -1704,10 +1704,11 @@ fn double_buffered_checkout_overlaps_prefetch_and_preserves_exact_payloads() {
       String::from_utf8_lossy(tag)
     );
   }
-  let overlap_hits = svn_counter_total(&daemon, crate::vcs_store::svn_texts::PREFETCH_OVERLAP_HITS);
+  let fused_waves = svn_counter_total(&daemon, crate::vcs_store::svn_texts::SVN_FUSED_WAVES);
+  let parallel_files = svn_counter_total(&daemon, super::SVN_PARALLEL_WIRE_FILES);
   assert!(
-    overlap_hits > 0,
-    "non-vacuity: expected svn_prefetch_overlap_hits > 0 across {file_count}-file checkout, got {overlap_hits}"
+    fused_waves > 0 && parallel_files >= u64::try_from(file_count).unwrap_or(u64::MAX),
+    "non-vacuity: expected fused single-pass waves > 0 and parallel_wire_files >= {file_count} across {file_count}-file checkout, got waves={fused_waves}, parallel_files={parallel_files}"
   );
   let (pinned, cached, inflight, _) = svn_piece_memory_totals(&daemon);
   assert_eq!(
@@ -2419,11 +2420,12 @@ fn denied_subtree_does_not_wedge_double_buffered_prefetch() {
       .any(|window| window == b"SECRET-"),
     "denied /trunk/secret bytes must never leak"
   );
-  let overlap_hits = svn_counter_total(&daemon, crate::vcs_store::svn_texts::PREFETCH_OVERLAP_HITS);
+  let fused_waves = svn_counter_total(&daemon, crate::vcs_store::svn_texts::SVN_FUSED_WAVES);
+  let parallel_files = svn_counter_total(&daemon, super::SVN_PARALLEL_WIRE_FILES);
   let pieces_fetched = svn_counter_total(&daemon, crate::vcs_store::svn_texts::PIECE_FETCHED);
   assert!(
-    overlap_hits > 0 && pieces_fetched < 50,
-    "denied /trunk/secret must not wedge double-buffered prefetch for /trunk/z/* (overlap_hits={overlap_hits}, pieces_fetched={pieces_fetched})"
+    fused_waves > 0 && parallel_files >= 400 && pieces_fetched < 50,
+    "denied /trunk/secret must not wedge fused single-pass checkout for /trunk/z/* (fused_waves={fused_waves}, parallel_files={parallel_files}, pieces_fetched={pieces_fetched})"
   );
   let (pinned, cached, inflight, _) = svn_piece_memory_totals(&daemon);
   assert_eq!(
