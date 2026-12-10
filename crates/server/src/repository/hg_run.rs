@@ -3375,30 +3375,36 @@ mod tests {
 
         let before = counted(super::PREDIGESTED_SEGMENT_SLABS);
         let inline = (fallback == "no helper").then(crate::bulk_pool::TestInlineGuard::disable);
-        let mut taken = Vec::new();
-        if fallback == "no room" {
-          on(|state| {
-            let all = state.store.admittable();
-            taken.extend(state.store.reserve(all));
-            while let Ok(room) = state.store.reserve(held.payload.1) {
-              taken.push(room);
-            }
-          });
-        }
         let header = super::Header {
           sections: 3,
           ..held.header
         };
-        let landed = held.landed_buffered(&disk(), header, Some(parts)).await;
+        let (disk, mut taken) = (disk(), Vec::new());
+        let mut landing = Box::pin(held.landed_buffered(&disk, header, Some(parts)));
+        let landed = core::future::poll_fn(|context| {
+          // Taken again before each step, so nothing let go since the last leaves room.
+          if fallback == "no room" {
+            on(|state| {
+              let all = state.store.admittable();
+              taken.extend(state.store.reserve(all));
+              while let Ok(room) = state.store.reserve(held.payload.1) {
+                taken.push(room);
+              }
+            });
+          }
+          landing.as_mut().poll(context)
+        })
+        .await;
+        drop(landing);
         for room in taken {
           on(|state| state.store.budget.release(room));
         }
         drop(inline);
         landed.expect("the segment landed");
-        disk().sync().await.expect("the store syncs");
+        disk.sync().await.expect("the store syncs");
         slabs.push(counted(super::PREDIGESTED_SEGMENT_SLABS) - before);
         let (identity, len) = held.payload;
-        let read = crate::vcs_store::keyed_bytes(&disk(), identity.0, len).await;
+        let read = crate::vcs_store::keyed_bytes(&disk, identity.0, len).await;
         assert!(read.as_ref() == Some(&bytes), "{fallback}");
         on(|state| held.given_back(state, true));
       }
