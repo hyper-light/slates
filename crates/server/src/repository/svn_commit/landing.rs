@@ -260,7 +260,7 @@ const MAX_CV_STACK_DEPTH: usize = 55;
 fn derived_fill_piece_bytes(state: &ShardState) -> Derived<usize> {
   let copy_slice = usize::try_from(state.config.copy_slice_bytes()).unwrap_or(usize::MAX);
   derived!(
-    copy_slice.min(PIECE_BYTES).max(1),
+    copy_slice.clamp(1, PIECE_BYTES),
     "min(DaemonConfig::copy_slice_bytes, slates_store::store::PIECE_BYTES).max(1)",
     [
       "DaemonConfig::copy_slice_bytes",
