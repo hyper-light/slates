@@ -48,7 +48,7 @@ use slates_svn::svndiff::WINDOW_LIMIT;
 
 use crate::vcs_http::svn::Lent;
 use crate::vcs_store::parallel_read::{
-  BatchCancelHandle, HelperCancelGuard, InFlightBatchGuard, ParallelReadBudget, ShardBudgetGuard,
+  BatchCancelHandle, HelperCancelGuard, InFlightBatchGuard, ShardBudgetGuard,
 };
 use crate::vcs_store::svn_texts::{
   self, ActiveWaveReaders, FusedWorkerError, FusedWorkerResult, FusedWorkerTask, LoadBatchError,
@@ -1384,7 +1384,7 @@ fn prepare_fused_wave_tasks(
     active_readers.restore_from_wave(planned.seal, readers, false);
     return PreparedWave::StoreFailed;
   };
-  let Ok(wave_budget) = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, peak_bytes) else {
+  let Ok(wave_budget) = svn_texts::acquire_fused_budget(peak_bytes) else {
     active_readers.restore_from_wave(planned.seal, readers, false);
     restore_ops_from_layouts(batch, layouts, &mut authz_paths);
     return PreparedWave::Budget(authz_paths);

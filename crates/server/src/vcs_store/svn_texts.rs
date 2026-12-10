@@ -2359,12 +2359,56 @@ pub(crate) fn derived_svn_wave1_bytes(
   )
 }
 
+/// Whether `state.store.budget` is under a shard admission pressure hold with zero local
+/// `budget.admittable()` room (after charging held image frees via `content_holder::charge_held`).
+pub(crate) fn is_pressure_held_in(state: &mut ShardState) -> bool {
+  crate::content_holder::charge_held(state);
+  state.store.budget.hold() > 0 && state.store.budget.admittable() == 0
+}
+
+/// Reserves `bytes` from the current shard's admission budget for a fused checkout/update wave,
+/// refusing with [`LoadBatchError::Budget`] without growing the shard arena from the global pool
+/// whenever the shard is under a pressure hold (`budget.hold() > 0 && budget.admittable() == 0`).
+pub(crate) fn acquire_fused_budget_in(
+  state: &mut ShardState,
+  bytes: u64,
+) -> Result<crate::vcs_store::parallel_read::ShardBudgetGuard, LoadBatchError> {
+  use crate::vcs_store::parallel_read::ShardBudgetGuard;
+  if is_pressure_held_in(state) {
+    return Err(LoadBatchError::Budget);
+  }
+  if bytes == 0 {
+    return Ok(ShardBudgetGuard::empty());
+  }
+  let Some(generation) = crate::state::current_generation() else {
+    return Err(LoadBatchError::Budget);
+  };
+  let Ok(reservation) = state.store.reserve(bytes) else {
+    return Err(LoadBatchError::Budget);
+  };
+  Ok(ShardBudgetGuard::from_reservation(
+    (state.shard, generation),
+    reservation,
+  ))
+}
+
+/// Reserves `bytes` from the current shard's admission budget for a fused checkout/update wave
+/// after reclaiming settled cancelled reservations, refusing with [`LoadBatchError::Budget`]
+/// whenever the shard is under a pressure hold (`budget.hold() > 0 && budget.admittable() == 0`)
+/// so a pressure-held shard never grows its arena from the shared pool to bypass `max_bytes == 0`.
+pub(crate) fn acquire_fused_budget(
+  bytes: u64,
+) -> Result<crate::vcs_store::parallel_read::ShardBudgetGuard, LoadBatchError> {
+  crate::vcs_store::parallel_read::reclaim_settled_cancellations();
+  crate::state::with_state(|state| acquire_fused_budget_in(state, bytes))
+    .unwrap_or(Err(LoadBatchError::Budget))
+}
+
 /// Derives `(max_files, max_bytes)` for one fused SVN checkout/update wave on `state` (R3).
 /// Returns `max_bytes == 0` under pressure hold (`admittable == 0`) so `collect_fused_wire_batch`
 /// degrades cleanly to bounded piecewise streaming without uncharged allocations.
 pub(crate) fn fused_wave_limits_in(state: &mut ShardState, is_first_wave: bool) -> (usize, u64) {
-  crate::content_holder::charge_held(state);
-  if state.store.budget.hold() > 0 && state.store.budget.admittable() == 0 {
+  if is_pressure_held_in(state) {
     return (1, 0);
   }
   let admittable = state.store.admittable();
@@ -2709,7 +2753,7 @@ fn collect_resident_fused_in(
     estimate_resident_bytes_in_view(lent.repository.texts, unique)
   })
   .ok_or(LoadBatchError::StoreMissing)?;
-  let mut guard = reserve_resident_guard_in(state, estimated)?;
+  let mut guard = acquire_fused_budget_in(state, estimated)?;
   let scanned = lend_held_or_live(state, repository, held, |lent| {
     scan_resident_texts_in_view(lent.repository.texts, unique)
   })
@@ -2735,27 +2779,6 @@ fn estimate_resident_bytes_in_view(
       acc
     }
   })
-}
-
-/// Reserves `estimated` shard admission bytes for copying resident texts on the current shard.
-fn reserve_resident_guard_in(
-  state: &mut ShardState,
-  estimated: u64,
-) -> Result<crate::vcs_store::parallel_read::ShardBudgetGuard, LoadBatchError> {
-  use crate::vcs_store::parallel_read::ShardBudgetGuard;
-  if estimated == 0 {
-    return Ok(ShardBudgetGuard::empty());
-  }
-  let Some(generation) = crate::state::current_generation() else {
-    return Err(LoadBatchError::Budget);
-  };
-  let Ok(reservation) = state.store.reserve(estimated) else {
-    return Err(LoadBatchError::Budget);
-  };
-  Ok(ShardBudgetGuard::from_reservation(
-    (state.shard, generation),
-    reservation,
-  ))
 }
 
 /// Copies resident entries in `unique` out of `texts` and collects non-resident entries into
@@ -2953,12 +2976,10 @@ async fn fetch_fused_fallback_texts(
   fallback_reqs: Vec<(ContentIdentity, u64)>,
   inline_texts: &mut BTreeMap<ContentIdentity, Vec<u8>>,
 ) -> Result<crate::vcs_store::parallel_read::ShardBudgetGuard, LoadBatchError> {
-  use crate::vcs_store::parallel_read::{ParallelReadBudget, ShardBudgetGuard};
   let fb_bytes = fallback_reqs
     .iter()
     .fold(0u64, |acc, &(_, size)| acc.saturating_add(size));
-  let fb_guard = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, fb_bytes)
-    .map_err(|_| LoadBatchError::Budget)?;
+  let fb_guard = acquire_fused_budget(fb_bytes)?;
   let batch_cap = crate::state::with_state(half_batch_cap).unwrap_or(0);
   if batch_cap == 0 {
     return Err(LoadBatchError::Budget);
