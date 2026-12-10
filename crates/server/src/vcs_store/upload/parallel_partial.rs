@@ -402,6 +402,49 @@ fn build_planned_entry(
   })
 }
 
+/// Allocates initial fixpoint offset (`PACK_HEADER_LEN`) and raw-length arrays from `state`.
+fn init_fixpoint_arrays(state: &PreFixpointState) -> Option<(Vec<u64>, Vec<u32>)> {
+  let count = state.kept.len();
+  let mut out_at = Vec::new();
+  out_at.try_reserve_exact(count).ok()?;
+  out_at.resize(count, PACK_HEADER_LEN);
+  let mut out_len = Vec::new();
+  out_len.try_reserve_exact(count).ok()?;
+  for entry in &state.kept {
+    out_len.push(entry.raw_len);
+  }
+  Some((out_at, out_len))
+}
+
+/// Computes `(object_count, output_pack_len)` from kept entry count, converged payload end, and
+/// pack hash format.
+fn plan_output_geometry(
+  entry_count: usize,
+  payload_end: u64,
+  format: ObjectFormat,
+) -> Option<(u32, u64)> {
+  let trailer_len = u64::try_from(format.raw_len()).ok()?;
+  let output_pack_len = payload_end.checked_add(trailer_len)?;
+  let object_count = u32::try_from(entry_count).ok()?;
+  Some((object_count, output_pack_len))
+}
+
+/// Runs monotone `OFS_DELTA` fixpoint passes until convergence (`<= 10` passes), returning the
+/// converged payload end offset.
+fn converge_fixpoint(
+  state: &PreFixpointState,
+  out_at: &mut [u64],
+  out_len: &mut [u32],
+) -> Option<u64> {
+  for _ in 0..MAX_OFS_VARINT_BYTES {
+    let (end_off, changed) = run_fixpoint_pass(state, out_at, out_len)?;
+    if !changed {
+      return Some(end_off);
+    }
+  }
+  None
+}
+
 /// Filters `entries` by `wanted`, enforces closed `OFS_DELTA` base chains before fixpoint, and
 /// converges exact output offsets and total pack length in `<= 10` monotone passes.
 pub(crate) fn filter_and_plan_entries(
@@ -415,31 +458,10 @@ pub(crate) fn filter_and_plan_entries(
     return None;
   }
   let state = collect_closed_kept_entries(entries, max_position, wanted)?;
-  let count = state.kept.len();
-  let mut out_at = Vec::new();
-  out_at.try_reserve_exact(count).ok()?;
-  out_at.resize(count, PACK_HEADER_LEN);
-  let mut out_len = Vec::new();
-  out_len.try_reserve_exact(count).ok()?;
-  for entry in &state.kept {
-    out_len.push(entry.raw_len);
-  }
-  let mut payload_end = PACK_HEADER_LEN;
-  let mut converged = false;
-  for _ in 0..MAX_OFS_VARINT_BYTES {
-    let (end_off, changed) = run_fixpoint_pass(&state, &mut out_at, &mut out_len)?;
-    payload_end = end_off;
-    if !changed {
-      converged = true;
-      break;
-    }
-  }
-  if !converged {
-    return None;
-  }
-  let trailer_len = u64::try_from(format.raw_len()).ok()?;
-  let output_pack_len = payload_end.checked_add(trailer_len)?;
-  let object_count = u32::try_from(count).ok()?;
+  let (mut out_at, mut out_len) = init_fixpoint_arrays(&state)?;
+  let payload_end = converge_fixpoint(&state, &mut out_at, &mut out_len)?;
+  let (object_count, output_pack_len) =
+    plan_output_geometry(state.kept.len(), payload_end, format)?;
   build_planned_entries(&state, &out_at, &out_len, object_count, output_pack_len)
 }
 
@@ -617,6 +639,23 @@ async fn build_planned_entries_cooperative(
   })
 }
 
+/// Runs monotone `OFS_DELTA` fixpoint passes cooperatively until convergence (`<= 10` passes),
+/// returning the converged payload end offset.
+async fn converge_fixpoint_cooperative(
+  state: &PreFixpointState,
+  out_at: &mut [u64],
+  out_len: &mut [u32],
+  pace: &mut ShardTurnPace,
+) -> Option<u64> {
+  for _ in 0..MAX_OFS_VARINT_BYTES {
+    let (end_off, changed) = run_fixpoint_pass_cooperative(state, out_at, out_len, pace).await?;
+    if !changed {
+      return Some(end_off);
+    }
+  }
+  None
+}
+
 /// Cooperatively filters `key`'s cached [`PackOrderTable`], validates closed delta chains,
 /// converges the monotone `OFS_DELTA` fixpoint, and materializes [`PartialPackPlan`].
 async fn filter_and_plan_cached_cooperative(
@@ -626,40 +665,10 @@ async fn filter_and_plan_cached_cooperative(
   pace: &mut ShardTurnPace,
 ) -> Option<PartialPackPlan> {
   let state = collect_closed_kept_cooperative(key, wanted, pace).await?;
-  let count = state.kept.len();
-  let mut out_at = Vec::new();
-  out_at.try_reserve_exact(count).ok()?;
-  out_at.resize(count, PACK_HEADER_LEN);
-  let mut out_len = Vec::new();
-  out_len.try_reserve_exact(count).ok()?;
-  for entry in &state.kept {
-    out_len.push(entry.raw_len);
-  }
-  let mut payload_end = PACK_HEADER_LEN;
-  let mut converged = false;
-  for _ in 0..MAX_OFS_VARINT_BYTES {
-    let (end_off, changed) =
-      run_fixpoint_pass_cooperative(&state, &mut out_at, &mut out_len, pace).await?;
-    payload_end = end_off;
-    if !changed {
-      converged = true;
-      break;
-    }
-  }
-  if !converged {
-    return None;
-  }
-  let trailer_len = u64::try_from(format.raw_len()).ok()?;
-  let output_pack_len = payload_end.checked_add(trailer_len)?;
-  let object_count = u32::try_from(count).ok()?;
-  build_planned_entries_cooperative(
-    &state,
-    &out_at,
-    &out_len,
-    (object_count, output_pack_len),
-    pace,
-  )
-  .await
+  let (mut out_at, mut out_len) = init_fixpoint_arrays(&state)?;
+  let payload_end = converge_fixpoint_cooperative(&state, &mut out_at, &mut out_len, pace).await?;
+  let geometry = plan_output_geometry(state.kept.len(), payload_end, format)?;
+  build_planned_entries_cooperative(&state, &out_at, &out_len, geometry, pace).await
 }
 
 /// Derived target byte size per parallel partial-clone slice (`2–4 MiB` on Apple silicon for
@@ -1839,6 +1848,18 @@ fn build_delta_verify_places(
   Some((places, total_bytes))
 }
 
+/// One balanced worker chunk of unverified delta entries paired with its clipped verified extents.
+struct DeltaVerifyChunk {
+  deltas: Vec<PlannedPartialEntry>,
+  extents: Vec<VerifiedExtent>,
+}
+
+/// Partitioned worker chunks and pre-charged scratch byte ceiling for one delta-verify batch.
+struct DeltaVerifyBatchPlan {
+  chunks: Vec<DeltaVerifyChunk>,
+  total_scratch: u64,
+}
+
 /// Splits `deltas` across `task_count` balanced chunks, clipping `wave_extents` for each chunk
 /// and computing total worst-case scratch bytes.
 fn partition_delta_verify_chunks(
@@ -1846,7 +1867,7 @@ fn partition_delta_verify_chunks(
   wave_extents: &[VerifiedExtent],
   task_count: usize,
   format: ObjectFormat,
-) -> Option<(Vec<(Vec<PlannedPartialEntry>, Vec<VerifiedExtent>)>, u64)> {
+) -> Option<DeltaVerifyBatchPlan> {
   let per_task = deltas.len().div_ceil(task_count.max(1)).max(1);
   let max_hdr = to_u64(entry::longest_header(format));
   let mut chunks = Vec::with_capacity(task_count);
@@ -1857,9 +1878,15 @@ fn partition_delta_verify_chunks(
     let max_ext = clipped.iter().map(|ext| ext.read_len).max().unwrap_or(0);
     let scratch = to_u64(max_ext).saturating_add(max_hdr);
     total_scratch = total_scratch.checked_add(scratch)?;
-    chunks.push((slice.to_vec(), clipped));
+    chunks.push(DeltaVerifyChunk {
+      deltas: slice.to_vec(),
+      extents: clipped,
+    });
   }
-  Some((chunks, total_scratch))
+  Some(DeltaVerifyBatchPlan {
+    chunks,
+    total_scratch,
+  })
 }
 
 /// 13-core parallel verified partial-clone streamer coordinating `BulkPool` slice assembly,
@@ -1974,14 +2001,14 @@ impl PartialPackParallel {
     let fd_ceiling = direct_fd_ceiling(crate::bulk_pool::worker_count());
     let mut permits = FdPermitBatch::try_acquire_up_to(desired_tasks.saturating_sub(1), fd_ceiling);
     let task_count = permits.count().saturating_add(1).min(desired_tasks).max(1);
-    let (chunks, total_scratch) =
+    let batch_plan =
       partition_delta_verify_chunks(deltas, &verified_plan.extents, task_count, self.format)
         .ok_or(DirectStepError::Terminal(DirectPackSlabError::Corrupt))?;
-    let verify_budget = acquire_direct_budget(total_scratch, false).await?;
+    let verify_budget = acquire_direct_budget(batch_plan.total_scratch, false).await?;
     let base_reader = self
       .take_or_adopt_reader(verified_plan.reader, crate::bulk_pool::worker_count())
       .await?;
-    let (cancel_handle, cancel_guards) = match BatchCancelHandle::claim(chunks.len()) {
+    let (cancel_handle, cancel_guards) = match BatchCancelHandle::claim(batch_plan.chunks.len()) {
       Ok(claimed) => claimed,
       Err(_) => {
         self.reader = Some(base_reader);
@@ -1990,7 +2017,7 @@ impl PartialPackParallel {
     };
     let in_flight = InFlightBatchGuard::new(verify_budget, cancel_handle);
     let tasks = self.build_delta_verify_tasks(
-      chunks,
+      batch_plan.chunks,
       (verified_plan.seal, verified_plan.durable_end),
       base_reader,
       (&mut permits, cancel_guards),
@@ -2003,21 +2030,21 @@ impl PartialPackParallel {
   /// `self.reader`) and cloning bounded descriptors for tasks `1..N`.
   fn build_delta_verify_tasks(
     &mut self,
-    chunks: Vec<(Vec<PlannedPartialEntry>, Vec<VerifiedExtent>)>,
+    chunks: Vec<DeltaVerifyChunk>,
     (seal, durable_end): ([u8; slates_store::log::SEAL_BYTES], u64),
     base_reader: ParkedReader,
     (permits, mut cancel_guards): (&mut FdPermitBatch, Vec<HelperCancelGuard>),
   ) -> Result<Vec<DeltaVerifyTask>, DirectStepError> {
     let mut tasks = Vec::with_capacity(chunks.len());
     let mut iter = chunks.into_iter();
-    let Some((first_deltas, first_extents)) = iter.next() else {
+    let Some(first) = iter.next() else {
       self.reader = Some(base_reader);
       return Ok(tasks);
     };
     let first_cancel = cancel_guards
       .pop()
       .ok_or(DirectStepError::FallbackPreEmit)?;
-    for (deltas, extents) in iter {
+    for chunk in iter {
       let Some(permit) = permits.take_one() else {
         return Err(DirectStepError::FallbackPreEmit);
       };
@@ -2029,8 +2056,8 @@ impl PartialPackParallel {
         .pop()
         .ok_or(DirectStepError::FallbackPreEmit)?;
       tasks.push(DeltaVerifyTask {
-        deltas,
-        extents,
+        deltas: chunk.deltas,
+        extents: chunk.extents,
         format: self.format,
         seal,
         durable_end,
@@ -2045,8 +2072,8 @@ impl PartialPackParallel {
     tasks.insert(
       0,
       DeltaVerifyTask {
-        deltas: first_deltas,
-        extents: first_extents,
+        deltas: first.deltas,
+        extents: first.extents,
         format: self.format,
         seal,
         durable_end,
@@ -2750,15 +2777,15 @@ mod tests {
       let mut size_bytes = Vec::new();
       if copy_len & 0xff != 0 {
         cmd |= 0x10;
-        size_bytes.push((copy_len & 0xff) as u8);
+        size_bytes.push(u8::try_from(copy_len & 0xff).unwrap());
       }
       if (copy_len >> 8) & 0xff != 0 {
         cmd |= 0x20;
-        size_bytes.push(((copy_len >> 8) & 0xff) as u8);
+        size_bytes.push(u8::try_from((copy_len >> 8) & 0xff).unwrap());
       }
       if (copy_len >> 16) & 0xff != 0 {
         cmd |= 0x40;
-        size_bytes.push(((copy_len >> 16) & 0xff) as u8);
+        size_bytes.push(u8::try_from((copy_len >> 16) & 0xff).unwrap());
       }
       delta.push(cmd);
       delta.extend_from_slice(&size_bytes);
@@ -2933,17 +2960,21 @@ mod tests {
     assert_eq!(ofs_varint_len(0), None);
   }
 
-  /// Verifies cascading `128 -> 127` and `16_512 -> 16_511` `OFS_DELTA` shrinking across multiple
-  /// slices, excluded-base pre-fixpoint rejection, `REF_DELTA` pre-emit fallback, and corrupt
-  /// CRC32 refusal.
-  fn assert_pure_varint_and_refusal_oracles() {
-    assert_ofs_varint_boundaries();
-    let seal = [0x5a_u8; slates_store::log::SEAL_BYTES];
+  /// Fixture pack and inputs for varint-shrinking, multi-slice assembly, and refusal tests.
+  struct VarintOracleFixture {
+    pack: Vec<u8>,
+    metas: Vec<PackEntryMeta>,
+    base_bytes: Vec<u8>,
+    pad1_bytes: [u8; 220],
+    delta1_bytes: Vec<u8>,
+    obj1_len: u64,
+  }
 
-    // Base blob (short) + excluded pad1 (~200 B -> pushes delta1 past 128) + delta1 (-> base)
-    // + excluded pad2 (~17,000 B -> pushes delta2 past 16,512) + delta2 (-> delta1) + delta3 (-> base).
+  /// Builds a 6-entry pack whose `OFS_DELTA` distances sit strictly above 128 and 16,512 before
+  /// filtering out the two padding blobs.
+  fn build_varint_oracle_fixture() -> VarintOracleFixture {
     let base_bytes = b"base-tree-payload-0123456789".to_vec();
-    let pad1_bytes = vec![0x41_u8; 220];
+    let pad1_bytes = [0x41_u8; 220];
     let delta1_bytes = test_append_delta(base_bytes.len(), base_bytes.len(), b"-v1");
     let obj1_len = to_u64(base_bytes.len() + 3);
     let pad2_bytes = vec![0x42_u8; 17_000];
@@ -2976,17 +3007,28 @@ mod tests {
       },
     ]);
 
-    // Confirm source distances sit strictly above 128 and 16,512 before filtering.
     assert!(metas[2].offset - metas[0].offset >= 128);
     assert!(metas[4].offset - metas[2].offset >= 16_512);
     assert!(metas[5].offset - metas[0].offset >= 16_512);
 
-    // Filter out pad1 (pos 1) and pad2 (pos 3), keeping base + chained deltas (0, 2, 4, 5).
+    VarintOracleFixture {
+      pack,
+      metas,
+      base_bytes,
+      pad1_bytes,
+      delta1_bytes,
+      obj1_len,
+    }
+  }
+
+  /// Plans keeping `(0, 2, 4, 5)` from `metas` and asserts cascading varint shrinkage across
+  /// `128 -> 127` and `16_512 -> 16_511`.
+  fn plan_and_assert_varint_shrink(metas: &[PackEntryMeta]) -> PartialPackPlan {
     let mut wanted = Positions::new();
     for pos in [0_u64, 2, 4, 5] {
       wanted.insert(pos);
     }
-    let plan = filter_and_plan_entries(&metas, 5, false, &wanted, ObjectFormat::Sha1)
+    let plan = filter_and_plan_entries(metas, 5, false, &wanted, ObjectFormat::Sha1)
       .expect("closed OFS_DELTA chain plans cleanly");
     assert_eq!(plan.object_count, 4);
     assert!(
@@ -3004,13 +3046,20 @@ mod tests {
         && plan.entries[3].dst_raw_len + 2 == plan.entries[3].src_raw_len,
       "delta3 must shrink 3-byte varint -> 1-byte varint (-2 bytes)"
     );
+    plan
+  }
 
-    // Assemble across multiple slices (target_slice_bytes = 32 forces >= 3 slices!) and verify
-    // assembled bytes unpack cleanly through `slates_git::unpack::read_whole`.
-    let slices = partition_partial_slices(&plan, 32);
+  /// Assembles `plan` across `>= 3` slices and verifies `slates_git::unpack::read_whole` unpacks
+  /// all 4 objects with exact predicted pack length.
+  fn assert_multi_slice_assembly_unpacks(
+    pack: &[u8],
+    plan: &PartialPackPlan,
+    seal: &[u8; slates_store::log::SEAL_BYTES],
+  ) {
+    let slices = partition_partial_slices(plan, 32);
     assert!(slices.len() >= 3, "must exercise multi-slice assembly");
-    let (reader, durable_end) = MemReader::from_pack(&pack);
-    let extents = make_verified_extents(&pack);
+    let (reader, durable_end) = MemReader::from_pack(pack);
+    let extents = make_verified_extents(pack);
     let mut assembled = Vec::new();
     let mut hasher = Hasher::pack_checksum(ObjectFormat::Sha1);
     for span in &slices {
@@ -3019,7 +3068,7 @@ mod tests {
       let clipped = clip_extents_for_ranges(&extents, &ranges).expect("clip extents");
       let raw = assemble_slice_raw_from_extents(
         &reader,
-        (&seal, durable_end),
+        (seal, durable_end),
         &clipped,
         entries,
         (*span, plan.object_count, ObjectFormat::Sha1),
@@ -3044,28 +3093,32 @@ mod tests {
     )
     .expect("assembled partial pack unpacks with valid checksum and OFS_DELTA offsets");
     assert_eq!(unpacked.objects.len(), 4);
+  }
 
-    // Excluded-base (`blob:limit`) fallback BEFORE fixpoint: keep pos 0 and pos 4 while excluding
-    // pos 2 (delta2's base) -> `filter_and_plan_entries` MUST return `None`.
+  /// Asserts excluded-base pre-fixpoint rejection and internal `REF_DELTA` pre-emit fallback.
+  fn assert_excluded_base_and_ref_delta_fallback(
+    fixture: &VarintOracleFixture,
+    seal: &[u8; slates_store::log::SEAL_BYTES],
+  ) {
     let mut broken_wanted = Positions::new();
     broken_wanted.insert(0);
     broken_wanted.insert(4);
     assert!(
-      filter_and_plan_entries(&metas, 5, false, &broken_wanted, ObjectFormat::Sha1).is_none(),
+      filter_and_plan_entries(&fixture.metas, 5, false, &broken_wanted, ObjectFormat::Sha1)
+        .is_none(),
       "excluded delta base must fall back cleanly to loose() BEFORE fixpoint"
     );
 
-    // Internal `REF_DELTA` fallback pre-emit -> `SliceAssembleError::RefDeltaOrLengthDrift`.
-    let base_id = name_of(ObjectFormat::Sha1, Kind::Blob, &base_bytes).unwrap();
+    let base_id = name_of(ObjectFormat::Sha1, Kind::Blob, &fixture.base_bytes).unwrap();
     let (ref_pack, ref_metas) = build_pack_and_meta(&[
-      EntrySpec::Whole(Kind::Blob, &base_bytes),
-      EntrySpec::Whole(Kind::Blob, &pad1_bytes),
+      EntrySpec::Whole(Kind::Blob, &fixture.base_bytes),
+      EntrySpec::Whole(Kind::Blob, &fixture.pad1_bytes),
       EntrySpec::RefDelta {
         base_idx: 0,
         base_id,
         kind: Kind::Blob,
-        delta: &delta1_bytes,
-        obj_len: obj1_len,
+        delta: &fixture.delta1_bytes,
+        obj_len: fixture.obj1_len,
       },
     ]);
     let mut ref_wanted = Positions::new();
@@ -3078,7 +3131,7 @@ mod tests {
     let ref_extents = make_verified_extents(&ref_pack);
     let ref_err = assemble_slice_raw_from_extents(
       &ref_reader,
-      (&seal, ref_durable_end),
+      (seal, ref_durable_end),
       &ref_extents,
       &ref_plan.entries,
       (ref_slices[0], ref_plan.object_count, ObjectFormat::Sha1),
@@ -3092,9 +3145,11 @@ mod tests {
       filter_and_plan_entries(&ref_metas, 2, true, &ref_wanted, ObjectFormat::Sha1).is_none(),
       "has_ref_delta=true skips immediately before fixpoint"
     );
+  }
 
-    // Corrupt CRC32 bit-flip -> typed `SliceAssembleError::Corrupt`.
-    let mut bad_entry = plan.entries[0];
+  /// Asserts a 1-bit CRC32 mismatch produces typed [`SliceAssembleError::Corrupt`].
+  fn assert_corrupt_crc32_refused(pack: &[u8], first_entry: PlannedPartialEntry) {
+    let mut bad_entry = first_entry;
     bad_entry.crc32 ^= 1;
     let raw0_start = usize::try_from(bad_entry.src_offset).unwrap();
     let raw0_end = raw0_start + usize::try_from(bad_entry.src_raw_len).unwrap();
@@ -3110,6 +3165,19 @@ mod tests {
       ),
       "1-bit CRC32 mismatch must return typed SliceAssembleError::Corrupt"
     );
+  }
+
+  /// Verifies cascading `128 -> 127` and `16_512 -> 16_511` `OFS_DELTA` shrinking across multiple
+  /// slices, excluded-base pre-fixpoint rejection, `REF_DELTA` pre-emit fallback, and corrupt
+  /// CRC32 refusal.
+  fn assert_pure_varint_and_refusal_oracles() {
+    assert_ofs_varint_boundaries();
+    let seal = [0x5a_u8; slates_store::log::SEAL_BYTES];
+    let fixture = build_varint_oracle_fixture();
+    let plan = plan_and_assert_varint_shrink(&fixture.metas);
+    assert_multi_slice_assembly_unpacks(&fixture.pack, &plan, &seal);
+    assert_excluded_base_and_ref_delta_fallback(&fixture, &seal);
+    assert_corrupt_crc32_refused(&fixture.pack, plan.entries[0]);
   }
 
   /// Builds a protocol v2 `fetch` request with `filter blob:none` and optional `ofs-delta`.
@@ -3163,147 +3231,44 @@ mod tests {
     out
   }
 
-  /// W13.2-A2 Deliverables 1 & 2:
-  /// 1) Pure varint-boundary oracle (`127->128`, `16_511->16_512`), multi-slice `OFS_DELTA`
-  ///    rewrite, excluded-base (`blob:limit`) pre-fixpoint fallback, internal `REF_DELTA`
-  ///    pre-emit fallback, and 1-bit CRC32 corruption refusal.
-  /// 2) Live `Daemon` cold `Away` pack `git clone --filter=blob:none`:
-  ///    - Clone #1 lazily builds `ShardBudget`-charged `PackOrderTable`, runs parallel slice
-  ///      assembly (`PARTIAL_PARALLEL_SLICES > 0`, `WHOLE_REPO_FILTERED_CLONES == 1`), latches
-  ///      exact `Content-Length` (`fixed_reply_len() == Some(wire.len())`), and matches the
-  ///      serial `loose()` oracle object-for-object.
-  ///    - Clone #2 hits cached `PackOrderTable` (`PACK_ORDER_TABLE_HITS == 1`) and emits
-  ///      byte-identical packfile.
-  ///    - `pack_table::evict_all()` reclaims 100% of cached `ShardBudget` (0-byte leak).
-  #[test]
-  fn partial_parallel_slice_oracle_matches_serial_and_varint_boundaries() {
-    assert_pure_varint_and_refusal_oracles();
+  /// Captured observations from one live cold/warm/serial filtered-clone check.
+  struct LivePartialCheck {
+    fixed_len_1: Option<u64>,
+    wire_1: Vec<u8>,
+    fixed_len_2: Option<u64>,
+    wire_2: Vec<u8>,
+    wire_serial: Vec<u8>,
+    slices_after_1: u64,
+    slices_after_2: u64,
+    table_hits_after_1: u64,
+    table_hits_after_2: u64,
+    filtered_clones: u64,
+    cached_during: u64,
+    cached_after_evict: u64,
+    budget_before: u64,
+    budget_after_evict: u64,
+  }
 
-    // Seed a live cold `Away` pack daemon with commits, trees, and 24 × 100 KiB blobs (~2.4 MiB)
-    // so `filter blob:none` omits all blobs and tests live `PackOrderTable` + `PartialPackParallel`.
-    let (_store_dir, daemon, repo_id, commit_id, _full_pack, _win_ids) =
-      crate::vcs_store::upload::w12d_tests::setup_away_pack_daemon("w13-2-a2-partial", 24, 100_000);
-    let req_parallel = v2_filtered_fetch_req(commit_id, true);
-    let req_serial = v2_filtered_fetch_req(commit_id, false);
-
-    struct LivePartialCheck {
-      fixed_len_1: Option<u64>,
-      wire_1: Vec<u8>,
-      fixed_len_2: Option<u64>,
-      wire_2: Vec<u8>,
-      wire_serial: Vec<u8>,
-      slices_after_1: u64,
-      slices_after_2: u64,
-      table_hits_after_1: u64,
-      table_hits_after_2: u64,
-      filtered_clones: u64,
-      cached_during: u64,
-      cached_after_evict: u64,
-      budget_before: u64,
-      budget_after_evict: u64,
+  /// Drives one `UploadServices` exchange through request end and drains its full reply wire.
+  async fn drive_upload_exchange_reply(
+    services: &mut UploadServices<ShardStores>,
+    start: &Start<'_>,
+    req: &[u8],
+  ) -> (Option<u64>, Vec<u8>) {
+    let mut ex = services.start(start).unwrap();
+    ex.run_body_bytes(req).await.unwrap();
+    ex.run_body_end().await.unwrap();
+    let fixed_len = HttpExchange::fixed_reply_len(&ex);
+    let mut wire = Vec::new();
+    while ex.run_reply(&mut wire).await.unwrap() {
+      slates_rt::futures::yield_now().await;
     }
+    drop(ex);
+    (fixed_len, wire)
+  }
 
-    let check = crate::test_store::run_on_first(
-      &daemon,
-      move || async move {
-        let _ = pack_table::evict_all();
-        let budget_before = crate::state::with_state(|s| s.store.budget.committed()).unwrap();
-        let record = crate::state::with_state(|s| {
-          s.db
-            .partition()
-            .repositories()
-            .repository(repo_id)
-            .cloned()
-            .expect("repo")
-        })
-        .unwrap();
-        let owner = crate::git_push::tests::owner();
-        let start = Start {
-          repository: &record,
-          principal: &owner,
-          service: Service::UploadPack,
-          version: Version::V2,
-          advertise: false,
-          allow_fixed_reply: true,
-        };
-        let mut services = UploadServices::new(ShardStores, 256 << 10, 5_000_000_000);
-
-        // Cold filtered clone #1 (lazy PackOrderTable build + PartialPackParallel).
-        let mut ex1 = services.start(&start).unwrap();
-        ex1.run_body_bytes(&req_parallel).await.unwrap();
-        ex1.run_body_end().await.unwrap();
-        let fixed_len_1 = HttpExchange::fixed_reply_len(&ex1);
-        let mut wire_1 = Vec::new();
-        while ex1.run_reply(&mut wire_1).await.unwrap() {
-          slates_rt::futures::yield_now().await;
-        }
-        drop(ex1);
-        let (slices_after_1, table_hits_after_1, cached_during) = crate::state::with_state(|s| {
-          let c = |k: &str| s.refusals.get(k).copied().unwrap_or(0);
-          (
-            c(PARTIAL_PARALLEL_SLICES),
-            c(pack_table::PACK_ORDER_TABLE_HITS),
-            pack_table::cached_bytes(),
-          )
-        })
-        .unwrap();
-
-        // Cold filtered clone #2 (warm PackOrderTable cache hit + PartialPackParallel).
-        let mut ex2 = services.start(&start).unwrap();
-        ex2.run_body_bytes(&req_parallel).await.unwrap();
-        ex2.run_body_end().await.unwrap();
-        let fixed_len_2 = HttpExchange::fixed_reply_len(&ex2);
-        let mut wire_2 = Vec::new();
-        while ex2.run_reply(&mut wire_2).await.unwrap() {
-          slates_rt::futures::yield_now().await;
-        }
-        drop(ex2);
-        let (slices_after_2, table_hits_after_2, filtered_clones) = crate::state::with_state(|s| {
-          let c = |k: &str| s.refusals.get(k).copied().unwrap_or(0);
-          (
-            c(PARTIAL_PARALLEL_SLICES),
-            c(pack_table::PACK_ORDER_TABLE_HITS),
-            c(WHOLE_REPO_FILTERED_CLONES),
-          )
-        })
-        .unwrap();
-
-        // Evict PackOrderTable cache BEFORE serial loose() -> 0 bytes cached, 0 ShardBudget leaked.
-        let _ = pack_table::evict_all();
-        let cached_after_evict = pack_table::cached_bytes();
-        let budget_after_evict = crate::state::with_state(|s| s.store.budget.committed()).unwrap();
-
-        // Serial loose() oracle (no ofs-delta -> bypasses PartialPackParallel).
-        let mut ex_serial = services.start(&start).unwrap();
-        ex_serial.run_body_bytes(&req_serial).await.unwrap();
-        ex_serial.run_body_end().await.unwrap();
-        let mut wire_serial = Vec::new();
-        while ex_serial.run_reply(&mut wire_serial).await.unwrap() {
-          slates_rt::futures::yield_now().await;
-        }
-        drop(ex_serial);
-
-        LivePartialCheck {
-          fixed_len_1,
-          wire_1,
-          fixed_len_2,
-          wire_2,
-          wire_serial,
-          slices_after_1,
-          slices_after_2,
-          table_hits_after_1,
-          table_hits_after_2,
-          filtered_clones,
-          cached_during,
-          cached_after_evict,
-          budget_before,
-          budget_after_evict,
-        }
-      },
-      std::time::Duration::from_nanos(crate::daemon::OBSERVE_BUDGET_NS.saturating_mul(2)),
-    );
-    daemon.stop();
-
+  /// Asserts exact `Content-Length` latch and byte-identical cold/warm wire replies.
+  fn assert_live_partial_wire_framing(check: &LivePartialCheck) {
     assert_eq!(
       check.fixed_len_1,
       Some(to_u64(check.wire_1.len())),
@@ -3318,6 +3283,10 @@ mod tests {
       check.wire_1, check.wire_2,
       "Clone #1 (cold build) and Clone #2 (cached PackOrderTable) must be byte-identical"
     );
+  }
+
+  /// Asserts parallel slice, `PackOrderTable` cache hit, and filtered-clone non-vacuity counters.
+  fn assert_live_partial_counters(check: &LivePartialCheck) {
     assert!(
       check.slices_after_1 > 0 && check.slices_after_2 > check.slices_after_1,
       "both partial clones must assemble slices through PartialPackParallel: {} -> {}",
@@ -3337,6 +3306,10 @@ mod tests {
       "WHOLE_REPO_FILTERED_CLONES preserved on PartialPackParallel: {}",
       check.filtered_clones
     );
+  }
+
+  /// Asserts `PackOrderTable` charges `ShardBudget` while resident and leaks 0 bytes on eviction.
+  fn assert_live_partial_budget(check: &LivePartialCheck) {
     assert!(
       check.cached_during > 0,
       "PackOrderTable must be charged to ShardBudget while resident"
@@ -3346,7 +3319,10 @@ mod tests {
       check.budget_after_evict, check.budget_before,
       "evicting PackOrderTable must leak 0 ShardBudget bytes"
     );
+  }
 
+  /// Asserts the parallel partial pack unpacks identically to the serial `loose()` oracle.
+  fn assert_live_partial_pack_matches_serial(check: &LivePartialCheck) {
     let pack_parallel = extract_pack_from_v2_wire(&check.wire_1);
     let pack_serial = extract_pack_from_v2_wire(&check.wire_serial);
     let unpacked_parallel = slates_git::unpack::read_whole(
@@ -3379,6 +3355,111 @@ mod tests {
       ids_parallel, ids_serial,
       "parallel partial clone matches serial oracle object IDs exactly"
     );
+  }
+
+  /// W13.2-A2 Deliverables 1 & 2:
+  /// 1) Pure varint-boundary oracle (`127->128`, `16_511->16_512`), multi-slice `OFS_DELTA`
+  ///    rewrite, excluded-base (`blob:limit`) pre-fixpoint fallback, internal `REF_DELTA`
+  ///    pre-emit fallback, and 1-bit CRC32 corruption refusal.
+  /// 2) Live `Daemon` cold `Away` pack `git clone --filter=blob:none`:
+  ///    - Clone #1 lazily builds `ShardBudget`-charged `PackOrderTable`, runs parallel slice
+  ///      assembly (`PARTIAL_PARALLEL_SLICES > 0`, `WHOLE_REPO_FILTERED_CLONES == 1`), latches
+  ///      exact `Content-Length` (`fixed_reply_len() == Some(wire.len())`), and matches the
+  ///      serial `loose()` oracle object-for-object.
+  ///    - Clone #2 hits cached `PackOrderTable` (`PACK_ORDER_TABLE_HITS == 1`) and emits
+  ///      byte-identical packfile.
+  ///    - `pack_table::evict_all()` reclaims 100% of cached `ShardBudget` (0-byte leak).
+  #[test]
+  fn partial_parallel_slice_oracle_matches_serial_and_varint_boundaries() {
+    assert_pure_varint_and_refusal_oracles();
+
+    // Seed a live cold `Away` pack daemon with commits, trees, and 24 × 100 KiB blobs (~2.4 MiB)
+    // so `filter blob:none` omits all blobs and tests live `PackOrderTable` + `PartialPackParallel`.
+    let (_store_dir, daemon, repo_id, commit_id, _full_pack, _win_ids) =
+      crate::vcs_store::upload::w12d_tests::setup_away_pack_daemon("w13-2-a2-partial", 24, 100_000);
+    let req_parallel = v2_filtered_fetch_req(commit_id, true);
+    let req_serial = v2_filtered_fetch_req(commit_id, false);
+
+    let check = crate::test_store::run_on_first(
+      &daemon,
+      move || async move {
+        let _ = pack_table::evict_all();
+        let budget_before = crate::state::with_state(|s| s.store.budget.committed()).unwrap();
+        let record = crate::state::with_state(|s| {
+          s.db
+            .partition()
+            .repositories()
+            .repository(repo_id)
+            .cloned()
+            .expect("repo")
+        })
+        .unwrap();
+        let owner = crate::git_push::tests::owner();
+        let start = Start {
+          repository: &record,
+          principal: &owner,
+          service: Service::UploadPack,
+          version: Version::V2,
+          advertise: false,
+          allow_fixed_reply: true,
+        };
+        let mut services = UploadServices::new(ShardStores, 256 << 10, 5_000_000_000);
+
+        let (fixed_len_1, wire_1) =
+          drive_upload_exchange_reply(&mut services, &start, &req_parallel).await;
+        let (slices_after_1, table_hits_after_1, cached_during) = crate::state::with_state(|s| {
+          let c = |k: &str| s.refusals.get(k).copied().unwrap_or(0);
+          (
+            c(PARTIAL_PARALLEL_SLICES),
+            c(pack_table::PACK_ORDER_TABLE_HITS),
+            pack_table::cached_bytes(),
+          )
+        })
+        .unwrap();
+
+        let (fixed_len_2, wire_2) =
+          drive_upload_exchange_reply(&mut services, &start, &req_parallel).await;
+        let (slices_after_2, table_hits_after_2, filtered_clones) = crate::state::with_state(|s| {
+          let c = |k: &str| s.refusals.get(k).copied().unwrap_or(0);
+          (
+            c(PARTIAL_PARALLEL_SLICES),
+            c(pack_table::PACK_ORDER_TABLE_HITS),
+            c(WHOLE_REPO_FILTERED_CLONES),
+          )
+        })
+        .unwrap();
+
+        let _ = pack_table::evict_all();
+        let cached_after_evict = pack_table::cached_bytes();
+        let budget_after_evict = crate::state::with_state(|s| s.store.budget.committed()).unwrap();
+        let (_, wire_serial) =
+          drive_upload_exchange_reply(&mut services, &start, &req_serial).await;
+
+        LivePartialCheck {
+          fixed_len_1,
+          wire_1,
+          fixed_len_2,
+          wire_2,
+          wire_serial,
+          slices_after_1,
+          slices_after_2,
+          table_hits_after_1,
+          table_hits_after_2,
+          filtered_clones,
+          cached_during,
+          cached_after_evict,
+          budget_before,
+          budget_after_evict,
+        }
+      },
+      std::time::Duration::from_nanos(crate::daemon::OBSERVE_BUDGET_NS.saturating_mul(2)),
+    );
+    daemon.stop();
+
+    assert_live_partial_wire_framing(&check);
+    assert_live_partial_counters(&check);
+    assert_live_partial_budget(&check);
+    assert_live_partial_pack_matches_serial(&check);
   }
 
   /// Final-tree delta encoding variant for multi-wave late-delta regression tests.
@@ -3568,6 +3649,26 @@ mod tests {
     unpacked_objects: Option<usize>,
   }
 
+  /// Drains `HttpExchange::reply_into` into `wire`, returning `true` if the stream finished cleanly.
+  async fn drain_exchange_reply_into<E: HttpExchange>(ex: &mut E) -> (bool, Vec<u8>) {
+    let mut wire = Vec::new();
+    let mut scratch = Vec::new();
+    loop {
+      match HttpExchange::reply_into(
+        ex,
+        &mut scratch,
+        crate::vcs_http::ClientGone::never(),
+        |chunk| wire.extend_from_slice(chunk),
+      )
+      .await
+      {
+        Ok(true) => slates_rt::futures::yield_now().await,
+        Ok(false) => return (true, wire),
+        Err(_) => return (false, wire),
+      }
+    }
+  }
+
   /// Executes one live `UploadServices` filtered clone over `HttpExchange::reply_into`.
   async fn run_filtered_clone_once(
     repository: slates_db::catalog::RepositoryId,
@@ -3600,28 +3701,11 @@ mod tests {
     ex.run_body_bytes(request).await.unwrap();
     let ended = ex.run_body_end().await;
     let fixed_len = HttpExchange::fixed_reply_len(&ex);
-    let mut wire = Vec::new();
-    let mut scratch = Vec::new();
-    let mut ok = ended.is_ok();
-    if ok {
-      loop {
-        match HttpExchange::reply_into(
-          &mut ex,
-          &mut scratch,
-          crate::vcs_http::ClientGone::never(),
-          |chunk| wire.extend_from_slice(chunk),
-        )
-        .await
-        {
-          Ok(true) => slates_rt::futures::yield_now().await,
-          Ok(false) => break,
-          Err(_) => {
-            ok = false;
-            break;
-          }
-        }
-      }
-    }
+    let (ok, wire) = if ended.is_ok() {
+      drain_exchange_reply_into(&mut ex).await
+    } else {
+      (false, Vec::new())
+    };
     drop(ex);
     let complete = ok && fixed_len.is_none_or(|len| len == to_u64(wire.len()));
     let unpacked_objects = complete.then(|| {
@@ -3699,6 +3783,28 @@ mod tests {
     (charged, before.saturating_sub(after))
   }
 
+  /// Asserts canonical multi-wave `OFS_DELTA` clone invariants (`Content-Length`, slices, hits).
+  fn assert_canonical_clone_run(name: &str, idx: usize, run: &CloneRun) {
+    assert_eq!(
+      run.fixed_len,
+      Some(to_u64(run.sent)),
+      "{name} clone #{}: canonical multi-wave OFS_DELTA must latch exact Content-Length",
+      idx + 1
+    );
+    assert!(
+      run.slices > 1,
+      "{name} clone #{}: control must execute multi-wave parallel slices: {run:?}",
+      idx + 1
+    );
+    if !idx.is_multiple_of(2) {
+      assert!(
+        run.table_hits >= 1,
+        "{name} clone #{}: warm clone must hit cached PackOrderTable",
+        idx + 1
+      );
+    }
+  }
+
   /// Asserts one clone run matches expected `200 OK`, object count, and pre-emit fallback /
   /// `Content-Length` latch contract for `variant`.
   fn assert_clone_run_contract(
@@ -3720,24 +3826,7 @@ mod tests {
       idx + 1
     );
     if variant == DeltaLinkVariant::CanonicalOfs {
-      assert_eq!(
-        run.fixed_len,
-        Some(to_u64(run.sent)),
-        "{name} clone #{}: canonical multi-wave OFS_DELTA must latch exact Content-Length",
-        idx + 1
-      );
-      assert!(
-        run.slices > 1,
-        "{name} clone #{}: control must execute multi-wave parallel slices: {run:?}",
-        idx + 1
-      );
-      if idx % 2 == 1 {
-        assert!(
-          run.table_hits >= 1,
-          "{name} clone #{}: warm clone must hit cached PackOrderTable",
-          idx + 1
-        );
-      }
+      assert_canonical_clone_run(name, idx, run);
     } else {
       assert!(
         run.fixed_len.is_none(),
@@ -3763,12 +3852,12 @@ mod tests {
           take
         })
         .unwrap();
-        let mut runs = Vec::with_capacity(4);
-        runs.push(run_filtered_clone_once(repository, &req).await);
-        runs.push(run_filtered_clone_once(repository, &req).await);
+        let r1 = run_filtered_clone_once(repository, &req).await;
+        let r2 = run_filtered_clone_once(repository, &req).await;
         let _ = pack_table::evict_all();
-        runs.push(run_filtered_clone_once(repository, &req).await);
-        runs.push(run_filtered_clone_once(repository, &req).await);
+        let r3 = run_filtered_clone_once(repository, &req).await;
+        let r4 = run_filtered_clone_once(repository, &req).await;
+        let runs = [r1, r2, r3, r4];
         let (plan_charged_live, budget_leak) = if variant == DeltaLinkVariant::CanonicalOfs {
           verify_plan_budget_live_and_release(repository).await
         } else {
@@ -3910,20 +3999,16 @@ mod tests {
     }
   }
 
-  /// W13.2-A2 R1 P4 fix: proves [`clip_extents_for_ranges`] matches a brute-force reference oracle
-  /// across overlapping, multi-block, cross-extent, and `SinglePiece` shapes AND runs in strict
-  /// `O(N + M)` linear steps on 8,000 ranges over 8,000 extents (`steps <= N + M`, vs `64,000,000`
-  /// quadratic).
-  #[test]
-  fn clip_extents_for_ranges_linear_merge_on_8000_ranges() {
+  /// Asserts `clip_extents_for_ranges` matches the brute-force oracle on tricky multi-block,
+  /// boundary-spanning, and `SinglePiece` shapes.
+  fn assert_clip_extents_oracle_cases() {
     let piece = to_u64(PIECE_BYTES);
-    // (1) Oracle parity across tricky multi-block, shared-block, and boundary-spanning ranges.
-    let tricky_extents = vec![
+    let tricky_extents = [
       synthetic_keyed_extent(0, 4),
       synthetic_keyed_extent(4, 2),
       synthetic_keyed_extent(10, 3),
     ];
-    let tricky_ranges = vec![
+    let tricky_ranges = [
       (10, 200),
       (500, 900),
       (2 * piece + 100, 2 * piece + 400),
@@ -3937,13 +4022,21 @@ mod tests {
       assert_eq!((g.log_offset, g.read_len), (e.log_offset, e.read_len));
     }
 
-    // (2) SinglePiece deduplication oracle.
     let single = make_verified_extents(b"small pack payload for single piece clip");
-    let single_ranges = vec![(0, 10), (12, 20), (25, 35)];
+    let single_ranges = [(0, 10), (12, 20), (25, 35)];
     let got_single = clip_extents_for_ranges(&single, &single_ranges).unwrap();
     assert_eq!(got_single.len(), 1);
+  }
 
-    // (3) 8,000 ranges over 8,000 extents (1 block wanted every 3 blocks): linear step bound.
+  /// W13.2-A2 R1 P4 fix: proves [`clip_extents_for_ranges`] matches a brute-force reference oracle
+  /// across overlapping, multi-block, cross-extent, and `SinglePiece` shapes AND runs in strict
+  /// `O(N + M)` linear steps on 8,000 ranges over 8,000 extents (`steps <= N + M`, vs `64,000,000`
+  /// quadratic).
+  #[test]
+  fn clip_extents_for_ranges_linear_merge_on_8000_ranges() {
+    assert_clip_extents_oracle_cases();
+
+    let piece = to_u64(PIECE_BYTES);
     /// Shape: 8,000 disjoint ranges matching R1's quadratic regression repro.
     const RANGE_COUNT: usize = 8_000;
     let extents: Vec<VerifiedExtent> = (0..RANGE_COUNT)
@@ -3993,6 +4086,44 @@ mod tests {
       }
     }
     (metas, wanted, at)
+  }
+
+  /// Verifies pre-emit `StoreError::Sizing` maps to `FallbackPreEmit` while post-emit remains
+  /// terminal `Unavailable`.
+  async fn check_sizing_fallback_modes(
+    disk: &StoreHandle,
+    max_extent_bytes: usize,
+  ) -> (bool, bool) {
+    let oversized_places = vec![
+      Place {
+        payload: [7_u8; 32],
+        offset: 0,
+        len: u64::from(u32::MAX),
+      },
+      Place {
+        payload: [7_u8; 32],
+        offset: u64::from(u32::MAX),
+        len: 64,
+      },
+    ];
+    let over_total = u64::from(u32::MAX) + 64;
+    let pre = plan_partial_wave_spans(
+      disk,
+      oversized_places.clone(),
+      over_total,
+      max_extent_bytes,
+      false,
+    )
+    .await;
+    let mid =
+      plan_partial_wave_spans(disk, oversized_places, over_total, max_extent_bytes, true).await;
+    (
+      matches!(pre, Err(DirectStepError::FallbackPreEmit)),
+      matches!(
+        mid,
+        Err(DirectStepError::Terminal(DirectPackSlabError::Unavailable))
+      ),
+    )
   }
 
   /// W13.2-A2 R1 P3 fix: proves every partial slice and every wave popped by `pop_wave_slices`
@@ -4070,39 +4201,9 @@ mod tests {
             );
             waves += 1;
           }
-          // Verify pre-emit `StoreError::Sizing` maps cleanly to `FallbackPreEmit`.
-          let oversized_places = vec![
-            Place {
-              payload: [7_u8; 32],
-              offset: 0,
-              len: u64::from(u32::MAX),
-            },
-            Place {
-              payload: [7_u8; 32],
-              offset: u64::from(u32::MAX),
-              len: 64,
-            },
-          ];
-          let over_total = u64::from(u32::MAX) + 64;
-          let pre = plan_partial_wave_spans(
-            &disk,
-            oversized_places.clone(),
-            over_total,
-            max_extent_bytes,
-            false,
-          )
-          .await;
-          let mid =
-            plan_partial_wave_spans(&disk, oversized_places, over_total, max_extent_bytes, true)
-              .await;
-          (
-            waves,
-            matches!(pre, Err(DirectStepError::FallbackPreEmit)),
-            matches!(
-              mid,
-              Err(DirectStepError::Terminal(DirectPackSlabError::Unavailable))
-            ),
-          )
+          let (pre_fell_back, mid_terminal) =
+            check_sizing_fallback_modes(&disk, max_extent_bytes).await;
+          (waves, pre_fell_back, mid_terminal)
         },
         std::time::Duration::from_secs(120),
       );
@@ -4196,7 +4297,7 @@ mod tests {
       rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
       random_case.push(make_meta((rng >> 16) % 100_000, idx));
     }
-    let cases: Vec<Vec<PackEntryMeta>> = vec![
+    let cases = [
       Vec::new(),
       vec![make_meta(42, 0)],
       (0..64_u32)

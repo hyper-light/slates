@@ -718,21 +718,18 @@ pub(crate) fn insert_or_keep(mut table: PackOrderTable) -> Option<()> {
   reconcile_table_budget(&mut table)?;
   let key = table.key;
   let live_owner = crate::state::current_owner();
-  let inserted = PACK_ORDER_CACHE
+  PACK_ORDER_CACHE
     .try_with(|cell| {
       let mut cache = cell.try_borrow_mut().ok()?;
       cache.purge_stale_owners(live_owner);
-      if cache.touch(key).is_some() {
-        return Some(false);
+      if cache.touch(key).is_none() {
+        cache.total_bytes = cache.total_bytes.saturating_add(table.charged_bytes);
+        cache.tables.push_back(table);
       }
-      cache.total_bytes = cache.total_bytes.saturating_add(table.charged_bytes);
-      cache.tables.push_back(table);
-      Some(true)
+      Some(())
     })
     .ok()
-    .flatten()?;
-  let _ = inserted;
-  Some(())
+    .flatten()
 }
 
 /// Marks `key`'s cached [`PackOrderTable`] as containing an internal `REF_DELTA` or non-canonical
