@@ -3129,7 +3129,7 @@ mod tests {
     let unpublished = matches!(ends, EndsUnnamed::BarrierFalse).then_some(0);
     super::TEST_HOLD_LIST_LAND.with(|held| held.set(hold));
     crate::verbs::PUBLICATIONS_LEFT.with(|left| left.set(unpublished));
-    let pending = landing(&mut run, repository).await;
+    let mut pending = landing(&mut run, repository).await;
     super::TEST_HOLD_LIST_LAND.with(|held| held.set(false));
     if hold {
       drop(pending);
@@ -3141,6 +3141,11 @@ mod tests {
     })
     .await;
     if matches!(ends, EndsUnnamed::DroppedOnceLanded) {
+      // The store's answer waited for and put back, so it is there unread as the push drops.
+      let (answer, unread) = slates_rt::sync::channel(1).expect("a channel");
+      let landed = pending.outcome.recv().await.expect("the store's answer");
+      assert!(landed && answer.try_send(landed).is_ok());
+      pending.outcome = unread;
       drop(pending);
       drop(run);
       return;
