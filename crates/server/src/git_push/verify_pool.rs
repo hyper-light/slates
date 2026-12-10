@@ -1885,6 +1885,22 @@ impl RawInflatePump {
     }
   }
 
+  /// Whether the dedicated helper holds input it has not read through, so [`Self::wait_next`] comes
+  /// to something without another byte of the push's. A chunk's events are sent before its
+  /// acknowledgement, the pack's end in its stead, and [`Self::try_recv_event`] takes
+  /// acknowledgements first: once that finds nothing with every chunk acknowledged, nothing is
+  /// left. An inline pump reads all it is handed as its events are taken.
+  pub(super) fn is_at_work(&self) -> bool {
+    match &self.0 {
+      Some(RawInflatePumpInner::Dedicated {
+        in_flight_chunks,
+        saw_terminal,
+        ..
+      }) => *in_flight_chunks > 0 && !*saw_terminal,
+      Some(RawInflatePumpInner::Inline(_)) | None => false,
+    }
+  }
+
   /// Flushes any coalesced output byte credits waiting in `pending_credit_bytes` without ever
   /// dropping byte accounting on `SyncError::Full`.
   fn flush_pending_credits(&mut self) {
@@ -2135,6 +2151,24 @@ impl RawInflatePump {
         None => PumpWait::InputSlotFree,
       },
     }
+  }
+
+  /// [`Self::wait_next`], unless `interrupted` resolves first, what the pump came to being taken
+  /// when both are ready. The wait given up loses nothing: an event, an acknowledgement and a credit
+  /// are each taken or sent only by the poll that resolves it.
+  pub(super) async fn wait_next_unless<T>(
+    &mut self,
+    interrupted: impl Future<Output = T>,
+  ) -> Result<PumpWait, T> {
+    let mut next = core::pin::pin!(self.wait_next());
+    let mut interrupted = core::pin::pin!(interrupted);
+    core::future::poll_fn(|cx| {
+      if let Poll::Ready(wait) = next.as_mut().poll(cx) {
+        return Poll::Ready(Ok(wait));
+      }
+      interrupted.as_mut().poll(cx).map(Err)
+    })
+    .await
   }
 }
 
@@ -3237,9 +3271,9 @@ mod w12_b1_tests {
 
   use crate::git_push::tests::{git_repository_on as make_repo, owner};
   use crate::git_push::{
-    Answering, PUSH_BULK_POOL_MAX_WORKERS, PUSH_BULK_POOL_TASKS, PUSH_COMPRESSED_ROOT_HITS,
-    PUSH_DEDICATED_INFLATE_USED, PUSH_PARALLEL_DELTA_OBJECTS, PUSH_PARALLEL_DELTA_TREES,
-    PUSH_RAW_ROOT_FALLBACKS, ReceivePack, Unpresented,
+    Answering, InflateTurn, PUSH_BULK_POOL_MAX_WORKERS, PUSH_BULK_POOL_TASKS,
+    PUSH_COMPRESSED_ROOT_HITS, PUSH_DEDICATED_INFLATE_USED, PUSH_PARALLEL_DELTA_OBJECTS,
+    PUSH_PARALLEL_DELTA_TREES, PUSH_RAW_ROOT_FALLBACKS, ReceivePack, Unpresented,
   };
 
   /// Format: standard receive-pack capabilities matching git client pushes.
@@ -3654,6 +3688,133 @@ mod w12_b1_tests {
         "BulkPool must run parallel workers (tasks={bulk_tasks}, max_workers={bulk_workers})"
       );
     }
+  }
+
+  /// Shape: the object names in the first file of the push whose turns are taken, 128 KiB of them: they
+  /// do not deflate, so the pack is past the bytes that take it to a helper (64 KiB at most) before its end.
+  const TURN_NAMES: u32 = 6_554;
+
+  /// Shape: the zeros in that push's last file, 4 MiB: a few kilobytes deflated, which the helper is
+  /// milliseconds inflating once the shard has handed over the pack's last bytes.
+  const TURN_ZEROS: usize = 4 << 20;
+
+  /// Hands `req` whole to a push of `repo` with no end of input, then takes turns of its pack read
+  /// beside the shard until none is left, every other one given up at once: whether the push was then
+  /// read whole and checked, the turns given up, and what it was answered.
+  async fn drive_interrupted_push(repo: RepositoryId, req: Vec<u8>) -> (bool, u64, Received) {
+    let mut lender = crate::vcs_http::git::ThisShard;
+    let mut push = crate::state::with_state(|state| {
+      ReceivePack::start(state, (&owner(), repo), false, &mut Vec::new(), Unpresented)
+        .expect("start")
+    })
+    .expect("state");
+    let mut checked = false;
+    for piece in req.chunks(16 * 1024) {
+      checked = push
+        .input_pipelined(&mut lender, piece)
+        .await
+        .expect("lend")
+        .expect("input_pipelined");
+    }
+    let (mut turns, mut given_up) = (0u64, 0u64);
+    while push.is_inflating() {
+      let give_up = turns.is_multiple_of(2);
+      turns += 1;
+      let interrupted = core::future::poll_fn(|_| {
+        if give_up {
+          std::task::Poll::Ready(())
+        } else {
+          std::task::Poll::Pending
+        }
+      });
+      match push
+        .inflate_turn(&mut lender, interrupted)
+        .await
+        .expect("lend")
+        .expect("inflate_turn")
+      {
+        InflateTurn::Taken(read) => checked = read,
+        InflateTurn::Interrupted(()) => given_up += 1,
+      }
+    }
+    while push.is_resolving() {
+      push
+        .resolve_step_pipelined(&mut lender)
+        .await
+        .expect("lend")
+        .expect("resolve_step_pipelined");
+    }
+    (checked, given_up, answer_push(&mut push).await)
+  }
+
+  /// A-983's turns (`ReceivePack::inflate_turn`; §4.3, a wait dropped loses nothing). Do: on a
+  /// daemon with bulk helpers, hand the driver a whole push whose last blob a helper is long at,
+  /// never end its input, and take turns of the pack until none is left, every other turn's wait
+  /// given up at its first look. Expect: the push read whole and checked with no end of input told,
+  /// waits given up on the way where a helper read the pack, and its ref created.
+  #[test]
+  fn a_pack_read_beside_the_shard_ends_by_turns_whose_waits_were_given_up() {
+    let store = crate::test_store::TestStore::start("a983-turns");
+    let handle = store.handle();
+    let daemon = crate::daemon::audit_daemon_of_configured(1, move |config| {
+      config.vcs_disk = Some(handle);
+    });
+    crate::test_store::keep_landed(&daemon);
+    let repo = make_repo(&daemon, "a983-turns");
+    let zeros = vec![0u8; TURN_ZEROS];
+    let names: Vec<u8> = (0..TURN_NAMES)
+      .flat_map(|n| {
+        slates_git::object_name::name_of(ObjectFormat::Sha1, Kind::Blob, &n.to_be_bytes())
+          .expect("named")
+          .as_bytes()
+          .to_vec()
+      })
+      .collect();
+    let name = |kind, bytes: &[u8]| {
+      slates_git::object_name::name_of(ObjectFormat::Sha1, kind, bytes).expect("named")
+    };
+    let mut tree = b"100644 names\0".to_vec();
+    tree.extend_from_slice(name(Kind::Blob, &names).as_bytes());
+    tree.extend_from_slice(b"100644 zeros\0");
+    tree.extend_from_slice(name(Kind::Blob, &zeros).as_bytes());
+    let commit = format!(
+      "tree {}\nauthor A <a@example.com> 1700000000 +0000\n\
+       committer A <a@example.com> 1700000000 +0000\n\nturns\n",
+      name(Kind::Tree, &tree)
+    )
+    .into_bytes();
+    let objects = [
+      (Kind::Commit, commit.as_slice()),
+      (Kind::Tree, tree.as_slice()),
+      (Kind::Blob, names.as_slice()),
+      (Kind::Blob, zeros.as_slice()),
+    ];
+    let pack = slates_git::pack::of_whole(ObjectFormat::Sha1, objects.into_iter()).expect("pack");
+    let tip = name(Kind::Commit, &commit).to_string();
+    let req = build_request("", &tip, b"refs/heads/main", &pack);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    crate::daemon::observe_first(&daemon, move |_| {
+      let task = slates_rt::futures::spawn(async move {
+        let _ = tx.send(drive_interrupted_push(repo, req).await);
+      })
+      .expect("spawn");
+      slates_rt::futures::detach(task).expect("detach");
+    });
+    let driven = crate::test_patience::recv_from_daemon(&rx, &daemon);
+    let helpers = crate::daemon::observe_first(&daemon, |_| {
+      crate::bulk_pool::max_dedicated_workers(crate::bulk_pool::worker_count())
+    });
+    daemon.stop();
+    let (checked, given_up, received) = driven.expect("the push driven while the daemon stepped");
+    assert!(checked, "read whole and checked with no end of input");
+    assert!(
+      given_up > 0 || helpers == 0,
+      "waits were given up while one of {helpers} helpers read the pack"
+    );
+    assert!(
+      matches!(received.outcomes.as_slice(), [Outcome::Ok(_)]),
+      "the ref created: {received:?}"
+    );
   }
 
   /// Builds a valid packfile containing `count` zero-filled blobs of `blob_size` bytes each

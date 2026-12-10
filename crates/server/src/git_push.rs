@@ -689,6 +689,16 @@ enum RawSliceStop {
   Failed,
 }
 
+/// How one turn of a push whose pack is being read beside the shard ended
+/// ([`ReceivePack::inflate_turn`]).
+pub(crate) enum InflateTurn<T> {
+  /// What the pack had come to was taken: whether the push is now read whole and checked, as
+  /// [`ReceivePack::input_pipelined`] answers.
+  Taken(bool),
+  /// The caller's own wait ended first, with this.
+  Interrupted(T),
+}
+
 /// Result of the synchronous request-parsing and pack-bytes-keeping step on the owner shard.
 enum RawInputStep {
   /// Delete-only push or empty probe already checked.
@@ -3224,6 +3234,37 @@ impl<P> ReceivePack<P> {
     Some(finished.unwrap_or(Ok(false)))
   }
 
+  /// Whether the pack's bytes handed over so far are still being read beside the shard: the push then
+  /// has more to do without another byte of its client's ([`Self::inflate_turn`]). An edge whose
+  /// client may send nothing more must not wait for input alone meanwhile. git over SSH waits for its
+  /// report with its channel open, so no end of input comes to ask what the pack came to.
+  pub(crate) fn is_inflating(&self) -> bool {
+    self
+      .inflate_pump
+      .as_ref()
+      .is_some_and(RawInflatePump::is_at_work)
+  }
+
+  /// Waits for what the pack being read beside the shard comes to next, and takes that with whatever
+  /// else is ready, unless `interrupted` resolves first, when nothing is taken and nothing is lost.
+  /// `None` as [`Self::input_pipelined`] answers it.
+  pub(crate) async fn inflate_turn<L: crate::vcs_http::git::ShardLender, T>(
+    &mut self,
+    lender: &mut L,
+    interrupted: impl Future<Output = T>,
+  ) -> Option<Result<InflateTurn<T>, PushFailed>> {
+    let pump = self.inflate_pump.as_mut()?;
+    let wait = match pump.wait_next_unless(interrupted).await {
+      Ok(wait) => wait,
+      Err(by) => return Some(Ok(InflateTurn::Interrupted(by))),
+    };
+    let mut ended = self.take_pump_wait(lender, wait).await?;
+    if ended.is_none() {
+      ended = self.feed_inflate_chunk(lender, &[]).await?;
+    }
+    Some(ended.unwrap_or(Ok(false)).map(InflateTurn::Taken))
+  }
+
   /// Hands the pack's windows filled since the last call to the bulk helpers, and keeps those whose hashes came back:
   /// the wave under way goes on while the push reads, unless `all` of them are needed now.
   async fn hash_pack_windows<L: crate::vcs_http::git::ShardLender>(
@@ -3288,6 +3329,16 @@ impl<P> ReceivePack<P> {
     lender: &mut L,
   ) -> Option<Option<Result<bool, PushFailed>>> {
     let wait = self.inflate_pump.as_mut()?.wait_next().await;
+    self.take_pump_wait(lender, wait).await
+  }
+
+  /// Takes what one wait on `self.inflate_pump` came to: the push's outcome if it ended the pack, and
+  /// `None` if the helper died before the pack's end.
+  async fn take_pump_wait<L: crate::vcs_http::git::ShardLender>(
+    &mut self,
+    lender: &mut L,
+    wait: PumpWait,
+  ) -> Option<Option<Result<bool, PushFailed>>> {
     match wait {
       PumpWait::InputSlotFree => Some(None),
       PumpWait::Event(ev) => self.handle_inflate_event(lender, ev).await,

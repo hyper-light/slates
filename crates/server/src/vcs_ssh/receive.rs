@@ -20,6 +20,14 @@
 //! as git's is. The client's end of input checks a push whose pack was cut short, which the report answers with git's
 //! `unpack` words; the end of a request cut short is refused, as git's reader refuses it.
 //!
+//! **A pack read beside the shard** (A-983). A pack past the driver's promotion point is inflated on a helper's thread,
+//! which ends it after the step that handed its last bytes over. git's client then sends nothing more, not even its
+//! channel's EOF: it waits for the report. So while the helper holds bytes it has not read through, the push can step
+//! again without its client ([`Next::More`]), and that step waits for what the helper comes to and for the client both,
+//! whichever is first: more of the client's bytes go to the session at once, so reading them overlaps the helper's work,
+//! and a client gone ends the connection at once, the push dropped with its helper's job. Waiting for the client's input
+//! alone there left both sides waiting for good.
+//!
 //! **The answer, a step at a time** (A-665 part 3), as the HTTP site answers it: each of the command's steps is one of
 //! the driver's answer steps, so a turn of a hook's view sealed is a step and the edge yields the shard between steps,
 //! and a hook runs off the shard's step, what it answered handed back in a lend of its own. The daemon's presenter shows
@@ -47,13 +55,15 @@
 //! connection whose `exec` names a repository another shard holds to that shard before the site dispatches it (A-651
 //! part 4, as the HTTP edge moves one), and the command, made there, is lent that shard's state.
 
+use core::task::Poll;
+
 use slates_db::catalog::{Principal, RepositoryId};
 use slates_git::http::Version;
 use slates_git::pktline::{self, Packet};
 
 use super::site::{ClientGone, Command, GIT_DIE_STATUS, Next, Refused, Stepped};
 use crate::git_push::words::{self, HUNG_UP, NOT_SERVED};
-use crate::git_push::{Answering, PushFailed, ReceivePack, Unpresented};
+use crate::git_push::{Answering, InflateTurn, PushFailed, ReceivePack, Unpresented};
 use crate::state::ShardState;
 use crate::vcs_http::git::ShardLender;
 
@@ -135,14 +145,40 @@ impl<S: ShardLender> ReceiveCommand<S> {
     })
   }
 
-  /// What the push waits for while it reads: another step when input is held, has ended, or the push is checked; the
-  /// client's input otherwise.
+  /// What the push waits for while it reads: another step when input is held, has ended, the push is checked, or its
+  /// pack is still being read beside the shard (the module doc); the client's input otherwise.
   fn waiting(&self) -> Next {
-    if self.checked || self.input_ended || !self.input.is_empty() {
+    let inflating = self.push.as_ref().is_some_and(ReceivePack::is_inflating);
+    if self.checked || self.input_ended || !self.input.is_empty() || inflating {
       Next::More
     } else {
       Next::Input
     }
+  }
+
+  /// The step of a push with no input to hand over: what its pack, read beside the shard, comes to next is taken as it
+  /// comes, unless the client is heard first (the module doc).
+  async fn read_beside(&mut self, gone: ClientGone<'_>) -> Result<Stepped, Refused> {
+    let next = match self.push.as_mut().filter(|push| push.is_inflating()) {
+      None => Next::Input,
+      Some(push) => {
+        let turn = push
+          .inflate_turn(&mut self.lender, heard(gone))
+          .await
+          .ok_or_else(|| died(NOT_SERVED))?
+          .map_err(|failed| refused(failed, &self.name))?;
+        match turn {
+          InflateTurn::Taken(checked) => {
+            self.checked = checked;
+            self.waiting()
+          }
+          InflateTurn::Interrupted(Heard::Sent) => Next::More,
+          // The edge's own read meets the client's end and ends the connection.
+          InflateTurn::Interrupted(Heard::Gone) => Next::Input,
+        }
+      }
+    };
+    Ok(Stepped { consumed: 0, next })
   }
 
   /// The words of a failure of the exchange's own writing, which a short line never meets.
@@ -225,10 +261,7 @@ impl<S: ShardLender> Command for ReceiveCommand<S> {
         next: Next::More,
       });
     }
-    Ok(Stepped {
-      consumed: 0,
-      next: Next::Input,
-    })
+    self.read_beside(gone).await
   }
 
   fn output(&self) -> (&[u8], &[u8]) {
@@ -238,6 +271,33 @@ impl<S: ShardLender> Command for ReceiveCommand<S> {
   fn sent(&mut self, _stderr: usize, stdout: usize) {
     self.out.drain(..stdout.min(self.out.len()));
   }
+}
+
+/// How the client was heard while a step waited on something of its own ([`heard`]).
+enum Heard {
+  /// It may have sent more: whatever it sent is kept for the edge's session.
+  Sent,
+  /// It has gone.
+  Gone,
+}
+
+/// Resolves once the edge has something of its client's to take up while a step waits on something of its own. `gone`'s
+/// watch keeps the client's bytes as they come without saying so, so the task's next wake ends this wait: theirs, or one
+/// of the step's own that came to nothing, which costs the edge a turn and loses nothing.
+async fn heard(gone: ClientGone<'_>) -> Heard {
+  let mut left = core::pin::pin!(gone.gone());
+  let mut waited = false;
+  core::future::poll_fn(|cx| {
+    if left.as_mut().poll(cx).is_ready() {
+      return Poll::Ready(Heard::Gone);
+    }
+    if waited {
+      return Poll::Ready(Heard::Sent);
+    }
+    waited = true;
+    Poll::Pending
+  })
+  .await
 }
 
 /// Runs `step` over the shard's state `lender` lends (the module doc's lend); refused in the not-served words when it is

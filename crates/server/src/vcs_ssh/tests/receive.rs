@@ -605,6 +605,200 @@ fn a_shallow_clone_of_a_later_push_let_go_is_answered_whole_over_ssh() {
   );
 }
 
+/// Shape: the names in [`create_read_beside`]'s first file, 128 KiB of them: object names do not deflate, so the pack is
+/// past the bytes the driver hands to a helper (64 KiB at most) well before its last entry.
+const NAMES: u32 = 6_554;
+
+/// Shape: the zeros in [`create_read_beside`]'s last file: 4 MiB, which deflate to a few kilobytes, one message of the
+/// client's, and take the helper that reads them milliseconds to inflate, where the shard's look for what the helper came
+/// to takes microseconds.
+const ZEROS: usize = 4 << 20;
+
+/// Shape: the content store's windows the names fill in the push its client leaves: four, so the push's quarantine holds
+/// the first, hashed off the shard, while the rest still arrive.
+const WINDOWS_HELD: usize = 4;
+
+/// Shape: the bytes of one message of the client that leaves: half the packet OpenSSH's sends at most.
+const MESSAGE: usize = 1 << 14;
+
+/// A push whose pack ends in an entry its reader is long at: git's request creating `main`, the files it lands, and the
+/// length of the pack's last entry and trailer, the request's last bytes.
+struct ReadBeside {
+  /// The request.
+  request: Vec<u8>,
+  /// The files of `main` once it has landed, as [`files`] gives them.
+  files: Vec<(String, Vec<u8>)>,
+  /// The length of the pack's last entry and its trailer.
+  last_entry: usize,
+}
+
+/// [`ReadBeside`]: a root commit of two files, `names` object names and [`ZEROS`] zeros, the zeros last in the pack.
+fn create_read_beside(names: u32) -> ReadBeside {
+  use crate::vcs_http::daemon_edge_tests::git_name;
+  use slates_git::object_name::{Kind, ObjectFormat};
+  let names: Vec<u8> = (0..names)
+    .flat_map(|n| git_name(Kind::Blob, &n.to_be_bytes()).as_bytes().to_vec())
+    .collect();
+  let zeros = vec![0u8; ZEROS];
+  let mut tree = b"100644 names\0".to_vec();
+  tree.extend_from_slice(git_name(Kind::Blob, &names).as_bytes());
+  tree.extend_from_slice(b"100644 zeros\0");
+  tree.extend_from_slice(git_name(Kind::Blob, &zeros).as_bytes());
+  let commit = format!(
+    "tree {}\nauthor A <a@example.com> 1700000000 +0000\n\
+     committer A <a@example.com> 1700000000 +0000\n\nread beside\n",
+    git_name(Kind::Tree, &tree)
+  )
+  .into_bytes();
+  let objects = [
+    (Kind::Commit, commit.as_slice()),
+    (Kind::Tree, tree.as_slice()),
+    (Kind::Blob, names.as_slice()),
+    (Kind::Blob, zeros.as_slice()),
+  ];
+  let (pack, placed) =
+    slates_git::pack::of_whole_placed(ObjectFormat::Sha1, objects.into_iter()).expect("the pack");
+  let zeros_at = usize::try_from(*placed.last().expect("the zeros' entry")).expect("an offset");
+  let mut request = Vec::new();
+  let line = format!(
+    "{} {} refs/heads/main\0 report-status",
+    "0".repeat(git_name(Kind::Commit, &commit).to_string().len()),
+    git_name(Kind::Commit, &commit)
+  );
+  pktline::write(Packet::Data(line.as_bytes()), &mut request).expect("the command");
+  pktline::write(Packet::Flush, &mut request).expect("the flush");
+  request.extend_from_slice(&pack);
+  ReadBeside {
+    last_entry: pack.len() - zeros_at,
+    request,
+    files: vec![("names".to_owned(), names), ("zeros".to_owned(), zeros)],
+  }
+}
+
+/// The packs `daemon`'s first shard has given a helper to read.
+fn packs_read_beside(daemon: &crate::Daemon) -> u64 {
+  observe_first(daemon, |state| {
+    state
+      .refusals
+      .get(crate::git_push::PUSH_DEDICATED_INFLATE_USED)
+      .copied()
+      .unwrap_or(0)
+  })
+}
+
+/// How many of `daemon`'s helpers may read a pack at once: none on a machine with no processor beyond its shards', where
+/// the shard reads every pack itself (R8).
+fn pack_helpers(daemon: &crate::Daemon) -> usize {
+  observe_first(daemon, |_| {
+    crate::bulk_pool::max_dedicated_workers(crate::bulk_pool::worker_count())
+  })
+}
+
+/// What pushes hold of `daemon`'s first shard now, read through what they leave: the helpers it could give a pack, each
+/// taken and given back, and the bytes its content store holds.
+fn held_now(daemon: &crate::Daemon) -> (usize, Option<u64>) {
+  observe_first(daemon, |state| {
+    let helpers: Vec<_> = std::iter::from_fn(crate::bulk_pool::try_reserve_dedicated).collect();
+    let stored = state
+      .vcs_stores
+      .content()
+      .map(slates_vcs::ContentStore::used);
+    (helpers.len(), stored)
+  })
+}
+
+/// A-983 over SSH (the receive-pack module's "A pack read beside the shard"; §4.17.2 "Transports" item 2). Do: on an audit
+/// daemon's shard, serve the SSH edge with the production site and services; push [`create_read_beside`], the pack's last
+/// entry and trailer in one message, so the helper is still inflating it when the shard has handed it over; then, as git's
+/// client does, send nothing more, not even the channel's EOF, and read the session to its end. Expect: on standard output
+/// the advertisement then git's report of the created ref, exit status 0, EOF and close; `main` holding both files; and
+/// the pack read by a helper, where the machine has one. Red before: the helper ended the pack after the shard's last
+/// look, and the server waited for the client's input while the client waited for its report, for good.
+#[test]
+fn a_push_whose_helper_ends_its_pack_last_is_answered_over_ssh_with_the_channel_open() {
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  crate::test_store::keep_landed(&daemon);
+  let made = git_repository_on(&daemon, NAME);
+  let (repository, address, advertised) = observe_first(&daemon, move |state| serving(state, made));
+  let push = create_read_beside(NAMES);
+  let (pieces, last) = push.request.split_at(push.request.len() - push.last_entry);
+  let pushed =
+    push_sent(address, pieces.chunks(PIECE).chain([last])).map(|mut peer| transcript(&mut peer));
+  let landed = observe_first(&daemon, move |state| files(state, repository, "main"));
+  let (read_beside, helpers) = (packs_read_beside(&daemon), pack_helpers(&daemon));
+  daemon.stop();
+  let mut answered = advertised;
+  for line in [b"unpack ok\n".as_slice(), b"ok refs/heads/main\n"] {
+    pktline::write(Packet::Data(line), &mut answered).expect("a line");
+  }
+  pktline::write(Packet::Flush, &mut answered).expect("the flush");
+  assert_eq!(pushed, Some(exited_cleanly(answered)));
+  assert!(landed == push.files, "both files landed whole");
+  assert!(
+    read_beside > 0 || helpers == 0,
+    "the pack was read beside the shard, {helpers} helpers to read one"
+  );
+}
+
+/// A-983 over SSH, its cancellation (§4.3: what a dropped task holds comes back; the receive-pack module's "A pack read
+/// beside the shard"). Do: serve the edge as above and note its shard's free helpers and the bytes its store holds; from
+/// one client more than the helpers that may read a pack at once, one after another, push [`create_read_beside`], its
+/// names past a window of the store's, up to its last entry; once the push's quarantine holds bytes of the store, send
+/// that entry short of the pack's trailer and end the connection at once, while a helper inflates it; then wait until
+/// both are what they were. Then push it whole. Expect: the server ends each connection, and its helper and its
+/// quarantine's bytes come back; every pack was given a helper, where the machine has one; and the whole push lands both
+/// files.
+#[test]
+fn a_client_gone_while_a_helper_reads_its_pack_gives_back_the_helper_and_the_quarantine() {
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  crate::test_store::keep_landed(&daemon);
+  let made = git_repository_on(&daemon, NAME);
+  let (repository, address, _) = observe_first(&daemon, move |state| serving(state, made));
+  let window = observe_first(&daemon, |state| {
+    state
+      .vcs_stores
+      .content()
+      .map(slates_vcs::ContentStore::window)
+  })
+  .expect("the shard's content store");
+  let name_len = slates_git::object_name::ObjectFormat::Sha1.raw_len();
+  let names = u32::try_from(WINDOWS_HELD * window / name_len).expect("a count");
+  let push = create_read_beside(names.max(NAMES));
+  let (before, last) = push.request.split_at(push.request.len() - push.last_entry);
+  let short_of_trailer = last
+    .get(..last.len() - name_len)
+    .expect("the last entry before the trailer");
+  let (helpers, idle) = (pack_helpers(&daemon), held_now(&daemon));
+  let gone = helpers + 1;
+  let ended: Vec<bool> = (0..gone)
+    .map(|_| {
+      let mut peer = push_sent(address, before.chunks(MESSAGE)).expect("the push's session");
+      crate::test_patience::wait_on_daemon(&daemon, || held_now(&daemon).1 > idle.1)
+        .expect("the push's quarantine held bytes while the daemon stepped");
+      send_data(&mut peer, short_of_trailer);
+      peer
+        .stream
+        .shutdown(std::net::Shutdown::Write)
+        .expect("the client's end of the connection");
+      let ended = peer.ended();
+      crate::test_patience::wait_on_daemon(&daemon, || held_now(&daemon) == idle)
+        .expect("what the push held came back while the daemon stepped");
+      ended
+    })
+    .collect();
+  let whole =
+    push_sent(address, push.request.chunks(MESSAGE)).map(|mut peer| transcript(&mut peer).status);
+  let landed = observe_first(&daemon, move |state| files(state, repository, "main"));
+  let read_beside = packs_read_beside(&daemon);
+  daemon.stop();
+  assert_eq!(idle.0, helpers, "every helper free before the first push");
+  assert_eq!(ended, vec![true; gone]);
+  assert_eq!(whole, Some(Some(0)));
+  assert!(landed == push.files, "both files landed whole");
+  let pushes = u64::try_from(gone + 1).expect("a count");
+  assert_eq!(read_beside, if helpers == 0 { 0 } else { pushes });
+}
+
 /// A-855 on the SSH edge (main 01a20182's order of 2026-11-23: a fetch past its room waits for room and is answered,
 /// never refused while room may come; the HTTP edge's `Upload::wait_for_room` had no SSH twin). Do: on an audit daemon's
 /// shard, serve the SSH edge with the production site; push over SSH `vcs_http::daemon_edge_tests::tagged_history` of a
@@ -732,14 +926,21 @@ fn transcript_giving_the_window_back(peer: &mut Peer) -> Transcript {
 /// [`pushed_over_ssh`] at protocol v0, its client patient: it waits for the push's answer while the session is open,
 /// however long the push's work takes on a loaded machine (`Peer::connect_patient`).
 fn pushed_patiently(address: SocketAddrV4, request: &[u8]) -> Option<Transcript> {
+  let mut peer = push_sent(address, request.chunks(PIECE))?;
+  Some(transcript(&mut peer))
+}
+
+/// A patient client's push session, `messages` sent and nothing after them, as git's client leaves one: no channel EOF,
+/// the report awaited.
+fn push_sent<'m>(address: SocketAddrV4, messages: impl Iterator<Item = &'m [u8]>) -> Option<Peer> {
   let mut peer = Peer::connect_patient(address)?;
   (query(&mut peer, &HELD_SEED)? == 60).then_some(())?;
   (sign(&mut peer, &HELD_SEED)? == 52).then_some(())?;
   exec_asking(&mut peer, None).then_some(())?;
-  for piece in request.chunks(PIECE) {
-    send_data(&mut peer, piece);
+  for message in messages {
+    send_data(&mut peer, message);
   }
-  Some(transcript(&mut peer))
+  Some(peer)
 }
 
 /// A clone session with the held key: authenticate, run `git-upload-pack '/pushed'` at protocol v2, send `request` and a
