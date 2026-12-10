@@ -24348,3 +24348,58 @@ PATH="/opt/homebrew/bin:$PATH" python3 <bench>/clamber_bench.py \
 - **Live `30/30` stock Hg interop & post-rebase verification (`slates-w13-2-b` `sha256: c9376f255a461bf2f17a38e946c372cc7ffdc47dc58f2c121e5ff3200dacee5f`, rebased onto `A-988` `a2da6615e4d3` with `3/3` identical patch-IDs and `0` overlap files, `0` new `unsafe` [`slates-server 11/11`], `0` new production `#[allow]`):**
   - **Live stock Mercurial interop (`PATH="/opt/homebrew/bin:$PATH" bash ci/interop/hg-matrix.sh <bench>/bin/slates-w13-2-b <hg-src> <work>/hg`):** **`30/30` PASS** on `hg 7.2.4` (`57,036`-changeset `<hg-src>`, `stream-clone 1 s`, `clone 11 s`, `ssh-clone 9 s`, peak daemon RSS **`782 MiB`** vs `997.8 MiB` prior).
   - **Post-rebase central gates:** `FMT=0`, `XTASK=0` (`43` crates), macOS + Linux `cargo clippy --all-targets -- -D warnings = 0`, `cargo test --offline -p xtask --quiet` (`114/114`, `SLATES_DESIGN.md` host-path doc-truth PASS), and focused `hg_view` / `hg_cache` / `hg` tests PASS.
+
+### 4. Stage 12-C (`w13_2_d1` arm): `A-990` Subversion 17-core `svn_load` wave hashing, A-783 pacing, and two-stage encode
+
+> **Status & honest caveats (2026-12-09):** Measured in a strictly quiesced `n = 4` counterbalanced `svn_bench.py`
+> run (`<metrics>/festival12_stage3_svn_ops_2026_12_09_21_16_38.json`, `svn 1.15.0`, `2,000`-revision `<svn-dump>`,
+> Apple M5 Max `Mac17,6` 18 cores / 128 GiB RAM / macOS arm64, Rust `1.98.1 --release`,
+> `2026-12-09T21:46:09Z..22:00:28Z`) at `load_start = { 11.63 10.40 11.31 }`, `load_end = { 8.26 9.44 10.56 }`, and
+> **`overloaded_rounds = 0`**. Candidate `w13_2_d1` (`A-990`, `<bench>/bin/slates-w13-2-d1`,
+> `sha256: 6d53fd6933b5e2319bd5ec6837542264fc17bae1d806bc3bd9d5b8c03f52776a`, built atop unified `main` through
+> `A-986`) ran alongside unified `main_m45` (`f68bd5d4…`) and tuned `stock_svn` (`svnserve -c 0 -T` + `svnadmin load`).
+> Statistical gating (`<metrics>/festival12_clamber_gate_2026_12_09.json`) confirms **`svn_load` drops from
+> `4.0121 ± 0.3094 s` (`main_m45`) to `3.2587 ± 0.2352 s` (`w13_2_d1`) — `1.2312×` (`-753 ms`, `-24%` σ,
+> `MWU p_1s = 0.0152`, exact `p_2s = 0.0286`, Holm-Bonferroni `p_holm = 0.0456 < 0.05`, Amdahl ok `f = 0.45`,
+> `max_speedup = 1.82×`) and `37.9436×` E2E vs `stock_svn` (`123.65 s`)**, while cutting peak daemon RSS by
+> **`-54 MiB`** (`575.4 -> 521.4 MiB`) and daemon FD delta by **`-41%`** (`22 -> 13`) with **`0`** significant
+> secondary regressions. **Honest caveats:** (1) exploratory sample size (`rounds = 4 < 20`, `UNDERPOWERED GATE`);
+> (2) `svn_checkout_server_s` (`67.0 ms`, `9.86×`), `svn_update_1000_server_s` (`45.9 ms`, `10.76×`), and
+> `svn_commit_server_s` (`8.5 ms`, `7.41×`) await Wave 13.2B `W13.2-D2` (`plan_texts` + `parallel_read` +
+> `PreDigestedSlab`) and `W13.2-G`.
+
+**Recorded command:**
+
+```bash
+PATH="/opt/homebrew/bin:$PATH" python3 <bench>/svn_bench.py \
+  --rounds 4 --no-amdahl-check \
+  --arm stock_svn=stock-svn \
+  --arm main_m45=slates:<bench>/bin/slates-main-m45 \
+  --arm w13_2_d1=slates:<bench>/bin/slates-w13-2-d1 \
+  --base-arm main_m45 --candidate-arm w13_2_d1 --competitor-arm stock_svn \
+  --dump <svn-dump> \
+  --out <metrics>/festival12_stage3_svn_ops_2026_12_09_21_16_38.json
+```
+
+| Operation (`n = 4`, **`overloaded_rounds = 0`**, `<svn-dump>`) | `stock_svn` (`svnserve -c 0 -T`; all 4; med ± σ) | `main_m45` (`A-986` `f68bd5d4…`; all 4; med ± σ) | `w13_2_d1` (`+A-990` `6d53fd69…`; all 4; med ± σ) | `w13_2_d1` vs `main_m45` (ratio, exact `MWU p_2s` / gate) | `w13_2_d1` vs `stock_svn` (ratio, exact `MWU p_2s`) |
+|---|---|---|---|---|---|
+| `svn_load` E2E (s) | `148.3045, 123.5919, 121.6185, 123.7041` (`123.6480 ± 12.7027`) | `3.9774, 4.5023, 4.0469, 3.7681` (`4.0121 ± 0.3094`) | `3.4277, 3.0898, 3.4887, 3.0221` (**`3.2587 ± 0.2352`**) | **`1.2312×`** (`-0.7534 s`, **`p_1s = 0.0152`**, **`p_2s = 0.0286`**, **`p_holm = 0.0456`**, Amdahl ok `f = 0.45`) | **`37.9436×`** (**`p_2s = 0.0286`**; **`>= 10×` E2E**) |
+| `svn_checkout_server_s` (s) | `0.680970, 0.640696, 0.539308, 0.722741` (`0.6608 ± 0.0786`) | `0.066121, 0.065675, 0.068046, 0.069960` (`0.0671 ± 0.0020`) | `0.067098, 0.066924, 0.073490, 0.061465` (**`0.0670 ± 0.0049`**) | `1.0011×` (`p_2s = 1.0000`) | **`9.8616×`** (**`p_2s = 0.0286`**) |
+| `svn_checkout` E2E (s) | `3.4331, 3.0943, 4.2862, 3.8139` (`3.6235 ± 0.5123`) | `4.4198, 3.1499, 4.4256, 4.3160` (`4.3679 ± 0.6207`) | `4.8161, 3.8320, 4.0162, 3.7165` (`3.9241 ± 0.4962`) | `1.1131×` (`p_2s = 0.8857`) | `0.9234×` (`p_2s = 0.3429`; client-floored) |
+| `svn_log_q_server_s` (s) | `0.140297, 0.138535, 0.188122, 0.146276` (`0.1433 ± 0.0234`) | `0.001582, 0.001659, 0.001209, 0.001007` (`0.0014 ± 0.0003`) | `0.001506, 0.001136, 0.001110, 0.000850` (**`0.0011 ± 0.0003`**) | `1.2428×` (`p_2s = 0.3429`) | **`127.6261×`** (**`p_2s = 0.0286`**; **`>= 10×`**) |
+| `svn_log_q` E2E (s) | `0.1991, 0.1672, 0.2177, 0.1795` (`0.1893 ± 0.0222`) | `0.0459, 0.0435, 0.0515, 0.0412` (`0.0447 ± 0.0044`) | `0.0492, 0.0469, 0.0416, 0.0432` (`0.0451 ± 0.0035`) | `0.9919×` (`p_2s = 1.0000`) | **`4.2013×`** (**`p_2s = 0.0286`**) |
+| `svn_commit_server_s` (s) | `0.062344, 0.038223, 0.067167, 0.062910` (`0.0626 ± 0.0131`) | `0.008722, 0.006165, 0.010178, 0.008075` (`0.0084 ± 0.0017`) | `0.011638, 0.005271, 0.018313, 0.005021` (`0.0085 ± 0.0063`) | `0.9934×` (`p_2s = 1.0000`) | **`7.4075×`** (**`p_2s = 0.0286`**) |
+| `svn_commit` E2E (s) | `0.2180, 0.7737, 0.3683, 0.1926` (`0.2932 ± 0.2684`) | `0.9141, 0.2448, 0.9792, 0.4323` (`0.6732 ± 0.3603`) | `0.8184, 1.0725, 0.2615, 0.6682` (`0.7433 ± 0.3396`) | `0.9057×` (`p_2s = 0.8857`) | `0.3944×` (`p_2s = 0.2000`; client-floored) |
+| `svn_update_1_server_s` (s) | `0.000940, 0.000850, 0.000728, 0.000922` (`0.0009 ± 0.0001`) | `0.000671, 0.000592, 0.000593, 0.000626` (`0.0006 ± 0.0000`) | `0.000774, 0.000547, 0.004861, 0.000433` (`0.0007 ± 0.0021`) | `0.9224×` (`p_2s = 1.0000`) | `1.3409×` (`p_2s = 0.4857`) |
+| `svn_update_1` E2E (s) | `0.9620, 0.9751, 0.9745, 0.9664` (`0.9704 ± 0.0064`) | `0.9652, 0.9652, 0.9592, 0.9626` (`0.9639 ± 0.0028`) | `0.9676, 0.9624, 0.9602, 0.9639` (`0.9631 ± 0.0031`) | `1.0008×` (`p_2s = 1.0000`) | `1.0076×` (`p_2s = 0.3429`; client-floored) |
+| `svn_update_1000_server_s` (s) | `0.484709, 0.396343, 0.502749, 0.533634` (`0.4937 ± 0.0589`) | `0.057987, 0.035046, 0.037003, 0.037641` (`0.0373 ± 0.0108`) | `0.058170, 0.034223, 0.034773, 0.057001` (**`0.0459 ± 0.0133`**) | `0.8133×` (`p_2s = 0.8857`) | **`10.7597×`** (**`p_2s = 0.0286`**; **`>= 10×`**) |
+| `svn_update_1000` E2E (s) | `1.9801, 1.9854, 1.9837, 1.9711` (`1.9819 ± 0.0064`) | `1.9867, 1.9926, 1.9897, 1.9899` (`1.9898 ± 0.0024`) | `1.9850, 1.9887, 1.9835, 2.9850` (`1.9869 ± 0.4996`) | `1.0015×` (`p_2s = 0.4857`) | `0.9975×` (`p_2s = 0.2000`; client-floored) |
+
+- **Peak daemon RSS & daemon FD deltas (Festival #12 Stage 12-C, `w13_2_d1` vs `main_m45`):**
+  - Peak daemon RSS: `w13_2_d1` **`521.35 MiB`** median (`[372.14, 581.28, 500.80, 541.91] MiB`) vs `main_m45`
+    `575.36 MiB` (`[578.20, 576.95, 573.77, 512.23] MiB`) — **`-54.01 MiB`** (`-9.39%`, `p = 0.4857`).
+  - Daemon FD deltas: `w13_2_d1` **`[9, 13, 13, 13]`** (median **`13`**) vs `main_m45` `[22, 22, 22, 22]` (median
+    `22`) — **`-41%`** fewer retained descriptors.
+- **Live `33/33` stock SVN interop & post-rebase verification (`slates-w13-2-d1` `sha256: 6d53fd6933b5e2319bd5ec6837542264fc17bae1d806bc3bd9d5b8c03f52776a`, rebased onto `A-989` `7758d8a437b9` with `5/5` identical patch-IDs and `0` overlap files, `0` new `unsafe` [`slates-cluster 0/0`, `slates-svn 0/0`, `slates-server 11/11`], `0` new production `#[allow]`):**
+  - **Live stock Subversion interop (`PATH="/opt/homebrew/bin:$PATH" bash ci/interop/svn-matrix.sh <bench>/bin/slates-w13-2-d1 <svn-dump> <work>/svn`):** **`33/33` PASS** on `svn 1.15.0` (`import 3 s` at `259 MiB` RSS, `svnrdump-dump 2 s` at `230 MiB`, `svnsync` 2,000 revs PASS, `NO_SVN_VIEW_MOUNTS`).
+  - **Post-rebase central gates:** `FMT=0`, `XTASK=0` (`43` crates), macOS + Linux `cargo clippy --all-targets -- -D warnings = 0`, `cargo test --offline -p xtask --quiet` (`114/114`, `SLATES_DESIGN.md` host-path doc-truth PASS), `slates-cluster::content::` (`22/22`), and `slates-server` `w13_2_d1_` (`19/19`) PASS.
