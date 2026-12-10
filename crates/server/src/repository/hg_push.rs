@@ -6546,7 +6546,8 @@ async fn step_serial_slice(
   if matches!(stepped, Ok(Stepped::Done)) {
     taking.cut_rest();
     let last = (&mut *run, &mut *pipeline, &mut *verify_pool, &mut *unsynced);
-    if let Err(outcome) = last_segment_kept(repository, taking, room, last).await? {
+    // On the heap: the steps before the last would otherwise hold its state too.
+    if let Err(outcome) = Box::pin(last_segment_kept(repository, taking, room, last)).await? {
       return Some(Err(outcome));
     }
   }

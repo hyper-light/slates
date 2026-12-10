@@ -283,7 +283,8 @@ impl HgStores for ServedViews {
     if !crate::state::with_state(|state| held(state, id)).unwrap_or(false) {
       return None;
     }
-    let outcome = hg_push::unbundle(id, pushing, room).await;
+    // On the heap: awaited in place, every connection's future would hold a push's whole state, a fetch's with them.
+    let outcome = Box::pin(hg_push::unbundle(id, pushing, room)).await;
     if matches!(outcome, Some(Outcome::Accepted(_))) {
       crate::vcs_http::hg_cache::invalidate_repo(id);
       slates_rt::futures::yield_now().await;
