@@ -16145,6 +16145,118 @@ async fn w13_2_e_wait_forgetting_idle(
   }
 }
 
+/// Captures the shard's forgetting queue length, task flag, and unhomed counters.
+fn w13_2_e_forget_snapshot() -> (usize, bool, [u64; 2]) {
+  (
+    super::unnamed_len(),
+    super::FORGETTING.get(),
+    w13_2_e_unhomed(),
+  )
+}
+
+/// Returns the changeset sequences on `disk` for `repository` that were absent from `before`.
+async fn w13_2_e_added_changesets(
+  disk: &slates_store::owner::StoreHandle,
+  repository: RepositoryId,
+  before: &[u64],
+) -> Vec<u64> {
+  let mut added = w13_2_e_changesets(disk, repository).await;
+  added.retain(|seq| !before.contains(seq));
+  added
+}
+
+/// Pre-existing sequences and open sliced landing created before queuing a small push behind it.
+struct W132EOpenBaseline {
+  open_repo: RepositoryId,
+  small_repo: RepositoryId,
+  open_before: Vec<u64>,
+  small_before: Vec<u64>,
+  sliced: slates_store::owner::SlicedLanding,
+}
+
+/// Records pre-existing sequences for both repositories and opens an uncommitted sliced landing on
+/// `open_repo`.
+async fn w13_2_e_open_behind_baseline(
+  disk: &slates_store::owner::StoreHandle,
+  open_repo: RepositoryId,
+  small_repo: RepositoryId,
+) -> W132EOpenBaseline {
+  let open_before = w13_2_e_changesets(disk, open_repo).await;
+  let small_before = w13_2_e_changesets(disk, small_repo).await;
+  let sliced = w13_2_e_open_sliced_landing(disk, open_repo).await;
+  W132EOpenBaseline {
+    open_repo,
+    small_repo,
+    open_before,
+    small_before,
+    sliced,
+  }
+}
+
+/// Polls a small `git_push` landing once behind an open sliced landing, asserts `small_repo`
+/// remains unchanged on `disk`, drops the landing to enqueue `Request::Forget`, and returns its
+/// `SMALL_SINGLE_MESSAGE_LANDS` delta.
+async fn w13_2_e_queue_and_drop_small_landing(
+  disk: &slates_store::owner::StoreHandle,
+  baseline: &W132EOpenBaseline,
+  create: &[u8],
+) -> u64 {
+  let (push, landing) = w13_2_e_asked_to_land(baseline.small_repo, create).await;
+  let [small_before] = w13_2_e_counts([super::SMALL_SINGLE_MESSAGE_LANDS]);
+  let mut landing = w13_2_e_landing(W132ECut::Asked, landing);
+  assert!(w13_2_e_polled_once(landing.as_mut()).await.is_none());
+  let [small_after] = w13_2_e_counts([super::SMALL_SINGLE_MESSAGE_LANDS]);
+  assert_eq!(
+    w13_2_e_changesets(disk, baseline.small_repo).await,
+    baseline.small_before
+  );
+  drop(landing);
+  dropped_in_a_step(push);
+  small_after - small_before
+}
+
+/// Turns the shard while the sliced landing remains open, asserts `small_repo` stays unchanged on
+/// `disk`, and returns the shard's forgetting snapshot.
+async fn w13_2_e_observe_while_sliced_open(
+  disk: &slates_store::owner::StoreHandle,
+  baseline: &W132EOpenBaseline,
+) -> (usize, bool, [u64; 2]) {
+  w13_2_e_turned().await;
+  assert_eq!(
+    w13_2_e_changesets(disk, baseline.small_repo).await,
+    baseline.small_before
+  );
+  w13_2_e_turned().await;
+  w13_2_e_forget_snapshot()
+}
+
+/// Commits `baseline.sliced`, waits for `forget_owed` to drain, and finishes assembling
+/// [`W132EForgetBehindOpen`].
+async fn w13_2_e_commit_sliced_and_collect(
+  disk: &slates_store::owner::StoreHandle,
+  baseline: W132EOpenBaseline,
+  small_lands: u64,
+  while_open: (usize, bool, [u64; 2]),
+) -> W132EForgetBehindOpen {
+  let _ = baseline
+    .sliced
+    .commit()
+    .await
+    .expect("sliced landing commits");
+  w13_2_e_wait_forgetting_idle(disk, baseline.small_repo).await;
+  let after_commit = w13_2_e_forget_snapshot();
+  let open_added = w13_2_e_added_changesets(disk, baseline.open_repo, &baseline.open_before).await;
+  let small_added =
+    w13_2_e_added_changesets(disk, baseline.small_repo, &baseline.small_before).await;
+  W132EForgetBehindOpen {
+    small_lands,
+    while_open,
+    after_commit,
+    open_added,
+    small_added,
+  }
+}
+
 /// Observable counts and added sequences from [`w13_2_e_drop_small_behind_open_sliced`].
 struct W132EForgetBehindOpen {
   small_lands: u64,
@@ -16162,49 +16274,10 @@ async fn w13_2_e_drop_small_behind_open_sliced(
   small_repo: RepositoryId,
   create: &[u8],
 ) -> W132EForgetBehindOpen {
-  let open_before = w13_2_e_changesets(disk, open_repo).await;
-  let small_before_seqs = w13_2_e_changesets(disk, small_repo).await;
-  let sliced = w13_2_e_open_sliced_landing(disk, open_repo).await;
-  let (push, landing) = w13_2_e_asked_to_land(small_repo, create).await;
-  let [small_before] = w13_2_e_counts([super::SMALL_SINGLE_MESSAGE_LANDS]);
-  let mut landing = w13_2_e_landing(W132ECut::Asked, landing);
-  assert!(w13_2_e_polled_once(landing.as_mut()).await.is_none());
-  let [small_after] = w13_2_e_counts([super::SMALL_SINGLE_MESSAGE_LANDS]);
-  assert_eq!(
-    w13_2_e_changesets(disk, small_repo).await,
-    small_before_seqs
-  );
-  drop(landing);
-  dropped_in_a_step(push);
-  w13_2_e_turned().await;
-  assert_eq!(
-    w13_2_e_changesets(disk, small_repo).await,
-    small_before_seqs
-  );
-  w13_2_e_turned().await;
-  let while_open = (
-    super::unnamed_len(),
-    super::FORGETTING.get(),
-    w13_2_e_unhomed(),
-  );
-  let _ = sliced.commit().await.expect("sliced landing commits");
-  w13_2_e_wait_forgetting_idle(disk, small_repo).await;
-  let after_commit = (
-    super::unnamed_len(),
-    super::FORGETTING.get(),
-    w13_2_e_unhomed(),
-  );
-  let mut open_added = w13_2_e_changesets(disk, open_repo).await;
-  open_added.retain(|seq| !open_before.contains(seq));
-  let mut small_added = w13_2_e_changesets(disk, small_repo).await;
-  small_added.retain(|seq| !small_before_seqs.contains(seq));
-  W132EForgetBehindOpen {
-    small_lands: small_after - small_before,
-    while_open,
-    after_commit,
-    open_added,
-    small_added,
-  }
+  let baseline = w13_2_e_open_behind_baseline(disk, open_repo, small_repo).await;
+  let small_lands = w13_2_e_queue_and_drop_small_landing(disk, &baseline, create).await;
+  let while_open = w13_2_e_observe_while_sliced_open(disk, &baseline).await;
+  w13_2_e_commit_sliced_and_collect(disk, baseline, small_lands, while_open).await
 }
 
 /// W13.2-E + A-991 end-to-end FIFO guard: a small `git_push` landing dropped mid-homing while
