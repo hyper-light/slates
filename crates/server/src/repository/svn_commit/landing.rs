@@ -34,12 +34,22 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 
+use blake3::hazmat::{
+  ChainingValue, HasherExt as _, Mode, merge_subtrees_non_root, merge_subtrees_root,
+};
 use slates_db::catalog::RepositoryId;
+use slates_machine::{Derived, derived};
+use slates_store::digest::{PreDigestContext, PreDigestedSlab, predigest_slab_cap};
 use slates_store::log::{Header, SectionKind, Tool};
-use slates_store::owner::{OwnerError, Part, StoreHandle};
+use slates_store::owner::{OwnerError, Part, SlicedLanding, StoreHandle};
+use slates_store::staging::Identity;
+use slates_store::store::{PIECE_BYTES, StoreError};
 
 use super::Uncommitted;
 use crate::state::ShardState;
+use crate::vcs_store::parallel_read::{
+  BatchCancelHandle, HelperCancelGuard, InFlightBatchGuard, ShardBudgetGuard,
+};
 
 /// Format: the register's reference to a Subversion changeset on the store: this mark, then its sequence, eight bytes
 /// little-endian.
@@ -89,6 +99,17 @@ pub(crate) const LANDED: &str = "repository.svn.changeset_landed";
 /// Counter: Subversion changesets the store refused (its owner busy or gone, or its write failed), answered
 /// [`Uncommitted::Unstored`]: nothing of them is in the register. Format: a counter name.
 pub(crate) const UNLANDED: &str = "repository.svn.changeset_unlanded";
+/// Counter: Subversion `SectionKind::Payload` bytes landed through [`PreDigestedSlab`] (`W13.2-D2`).
+/// Format: a counter name in the status report.
+pub(crate) const PREDIGESTED_PAYLOAD_BYTES: &str = "vcs.svn.landing.predigested_payload_bytes";
+/// Counter: idle `yield_now()` calls skipped inside the Subversion `Payload` streaming loop under
+/// A-783 `others_waiting()` adaptive pacing (`W13.2-D2`). Format: a counter name in the status
+/// report.
+pub(crate) const LANDING_IDLE_YIELDS_SKIPPED: &str = "vcs.svn.landing.idle_yields_skipped";
+/// Counter: small text-carrying Subversion changesets (`payload_len + texts_len + records_len <=
+/// PIECE_BYTES`) collapsed from 8 sliced IPC hops into one `StoreHandle::land` message (`W13.2-D2`).
+/// Format: a counter name in the status report.
+pub(crate) const SINGLE_MESSAGE_LANDS: &str = "vcs.svn.commit.single_message_lands";
 
 /// Lands `parts` as repository `repository`'s changeset `sequence` on the node's store `disk`, durable once answered;
 /// refused [`Uncommitted::Unstored`] where the store refused it. Counted either way. Called holding the repository's
@@ -127,11 +148,12 @@ pub(crate) struct LandedText {
 }
 
 /// Lands repository `repository`'s changeset `sequence` on the store `disk` (module docs): its `records` alone where the
-/// changeset brings no text ([`land`]); else, in one sliced landing, the texts' `Payload`, read from the content store a
-/// piece at a time, their `Texts`, then a `Record` section each record, in order, durable once answered. One record a
-/// changeset is a commit's; an import's batch lands its revisions' records together (C2 stage C). Refused `Unstored`
-/// where the store refused it, `NotHeld` where a text is not whole in the content store; nothing of a refused one is
-/// visible. Counted.
+/// changeset brings no text ([`land`]); in one `StoreHandle::land` message where `payload_len + texts_len +
+/// records_len <= PIECE_BYTES` (`W13.2-D2`); else, in one sliced landing whose `Payload` uses off-owner
+/// [`PreDigestedSlab`] streaming when `payload_len > PIECE_BYTES`, followed by `Texts` and `Record` sections, durable
+/// once answered. One record a changeset is a commit's; an import's batch lands its revisions' records together (C2
+/// stage C). Refused `Unstored` where the store refused it, `NotHeld` where a text is not whole in the content store;
+/// nothing of a refused one is visible. Counted.
 pub(crate) async fn land_changeset(
   disk: &StoreHandle,
   (repository, sequence): (RepositoryId, u64),
@@ -153,9 +175,52 @@ pub(crate) async fn land_changeset(
     )
     .await;
   }
-  let landed = land_sliced(disk, (repository, sequence), records, texts).await;
-  let _ = crate::state::with_state(|state| match &landed {
-    Ok(()) => state.count(LANDED, 1),
+  let (payload_len, texts_len, places) = measured(texts).await?;
+  let records_len = total_records_bytes(&records);
+  let piece_cap = u64::try_from(PIECE_BYTES).unwrap_or(u64::MAX);
+  let single_message = payload_len
+    .saturating_add(texts_len)
+    .saturating_add(records_len)
+    <= piece_cap;
+  let landed = if single_message {
+    land_single_message(
+      disk,
+      (repository, sequence),
+      records,
+      texts,
+      (payload_len, texts_len, &places),
+    )
+    .await
+  } else {
+    land_sliced(
+      disk,
+      (repository, sequence),
+      records,
+      texts,
+      (payload_len, texts_len, places),
+    )
+    .await
+  };
+  record_changeset_landing(sequence, single_message, &landed);
+  landed
+}
+
+/// Sums byte lengths across all `Record` sections in `records`.
+fn total_records_bytes(records: &[Vec<u8>]) -> u64 {
+  records.iter().fold(0u64, |acc, bytes| {
+    acc.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
+  })
+}
+
+/// Records landing counters and refusal diagnostics for [`land_changeset`].
+fn record_changeset_landing(sequence: u64, single_message: bool, landed: &Result<(), Uncommitted>) {
+  let _ = crate::state::with_state(|state| match landed {
+    Ok(()) => {
+      state.count(LANDED, 1);
+      if single_message {
+        state.count(SINGLE_MESSAGE_LANDS, 1);
+      }
+    }
     Err(refused) => {
       slates_machine::log_line!(
         "slates-server: partition {}: the store refused a Subversion changeset {sequence} with its texts: \
@@ -165,7 +230,6 @@ pub(crate) async fn land_changeset(
       state.count(UNLANDED, 1);
     }
   });
-  landed
 }
 
 #[cfg(test)]
@@ -177,19 +241,823 @@ thread_local! {
 /// Shape: the sections of a changeset that brings texts besides its records: its `Payload` and its `Texts`.
 const SECTIONS_BESIDE_RECORDS: u16 = 2;
 
+/// Format: BLAKE3 leaf chunk width in bytes (`blake3::CHUNK_LEN = 1024`, BLAKE3 paper §2.1).
+const CHUNK_LEN_U64: u64 = 1024;
+
+/// Format: maximum BLAKE3 chaining-value stack depth for any input `< 2^64` bytes
+/// (`64 - log2(1024) + 1 = 55`, matching `blake3` `MAX_DEPTH + 1` with lazy equal-pair collapsing;
+/// BLAKE3 paper §2.1).
+const MAX_CV_STACK_DEPTH: usize = 55;
+
+/// Streaming cursor reading contiguous bytes across `texts` from the shard's content store in
+/// multi-MiB slabs (one `with_state` borrow per slab instead of one per 64 KiB piece).
+struct PayloadCursor<'a> {
+  texts: &'a [LandedText],
+  text_idx: usize,
+  text_offset: u64,
+  payload_offset: u64,
+}
+
+impl<'a> PayloadCursor<'a> {
+  fn new(texts: &'a [LandedText]) -> Self {
+    Self {
+      texts,
+      text_idx: 0,
+      text_offset: 0,
+      payload_offset: 0,
+    }
+  }
+
+  /// Fills `buffer` with exact `take` bytes starting at `self.payload_offset` from the shard's
+  /// content store in one `with_state` borrow.
+  fn fill_slab(&mut self, take: usize, buffer: &mut Vec<u8>) -> Result<(), Uncommitted> {
+    buffer.clear();
+    if take == 0 {
+      return Ok(());
+    }
+    if buffer.capacity() < take {
+      buffer
+        .try_reserve_exact(take)
+        .map_err(|_| Uncommitted::Unstored)?;
+    }
+    let filled = crate::state::with_state(|state| {
+      crate::vcs_store::within_budget(state, 0, |stores| {
+        let content = stores.content()?;
+        self.copy_from_content(content, take, buffer)
+      })
+    })
+    .flatten();
+    if filled != Some(()) || buffer.len() != take {
+      return Err(Uncommitted::NotHeld);
+    }
+    Ok(())
+  }
+
+  /// Copies exact `take` bytes from `content` across sequential `self.texts` entries into `buffer`.
+  fn copy_from_content(
+    &mut self,
+    content: &slates_vcs::ContentStore,
+    take: usize,
+    buffer: &mut Vec<u8>,
+  ) -> Option<()> {
+    while buffer.len() < take {
+      let text = self.texts.get(self.text_idx)?;
+      if self.text_offset >= text.len {
+        self.text_idx = self.text_idx.saturating_add(1);
+        self.text_offset = 0;
+        continue;
+      }
+      let run = content.run_at(
+        &slates_vcs::ContentId(text.identity),
+        text.len,
+        self.text_offset,
+      )?;
+      let want = take.saturating_sub(buffer.len());
+      let step = run.len().min(want);
+      if step == 0 {
+        return None;
+      }
+      buffer.extend_from_slice(run.get(..step)?);
+      let step_u64 = u64::try_from(step).ok()?;
+      self.text_offset = self.text_offset.saturating_add(step_u64);
+      self.payload_offset = self.payload_offset.saturating_add(step_u64);
+    }
+    Some(())
+  }
+}
+
+/// Collapses small text-carrying changesets (`payload_len + texts_len + records_len <= PIECE_BYTES`)
+/// into a single `StoreHandle::land` IPC message (`W13.2-D2`), writing byte-identical sections to
+/// [`land_sliced`].
+async fn land_single_message(
+  disk: &StoreHandle,
+  (repository, sequence): (RepositoryId, u64),
+  records: Vec<Vec<u8>>,
+  texts: &[LandedText],
+  (payload_len, texts_len, places): (u64, u64, &[(u64, u64)]),
+) -> Result<(), Uncommitted> {
+  let payload_cap = usize::try_from(payload_len).map_err(|_| Uncommitted::Unstored)?;
+  let texts_cap = usize::try_from(texts_len).map_err(|_| Uncommitted::Unstored)?;
+  let mut payload_bytes = Vec::new();
+  PayloadCursor::new(texts).fill_slab(payload_cap, &mut payload_bytes)?;
+  let payload_id = *blake3::hash(&payload_bytes).as_bytes();
+  let mut texts_bytes = Vec::new();
+  texts_bytes
+    .try_reserve_exact(texts_cap)
+    .map_err(|_| Uncommitted::Unstored)?;
+  slates_store::texts::put_count(&mut texts_bytes, texts.len());
+  for (text, &(offset, len)) in texts.iter().zip(places) {
+    slates_store::texts::put_entry(
+      &mut texts_bytes,
+      &text_entry(text, (payload_id, offset, len)),
+    );
+  }
+  let entries_u64 = u64::try_from(texts.len()).unwrap_or(u64::MAX);
+  let _ = crate::state::with_state(|state| {
+    let kept = state.refusals.entry(LANDING_TEXT_ENTRIES_MOST).or_insert(0);
+    *kept = (*kept).max(entries_u64);
+  });
+  let mut parts: Vec<Part> = Vec::with_capacity(
+    records
+      .len()
+      .saturating_add(usize::from(SECTIONS_BESIDE_RECORDS)),
+  );
+  parts.push((SectionKind::Payload, payload_bytes));
+  parts.push((SectionKind::Texts, texts_bytes));
+  for record in records {
+    parts.push((SectionKind::Record, record));
+  }
+  disk
+    .land(header(repository, sequence, disk.grant()), parts)
+    .await
+    .map(drop)
+    .map_err(|_| Uncommitted::Unstored)
+}
+
+/// Plain 256-bit BLAKE3 contribution computed off-owner for one [`PreDigestedSlab`] so Shard 0
+/// folds the whole `Payload` identity in O(log N) parent merges without touching payload bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PlainSlabDigest {
+  /// Whole section `[0..section_len]` covered by one slab (`slab_offset == 0 && is_final`).
+  WholeRoot(Identity),
+  /// Complete power-of-two subtree `(cv, level)` entries plus optional `< 1024 B` trailing CV.
+  Subtrees {
+    complete: Vec<(ChainingValue, u8)>,
+    tail_cv: Option<ChainingValue>,
+  },
+}
+
+/// Streaming plain BLAKE3 CV stack folding [`PlainSlabDigest`] outputs from parallel `BulkPool`
+/// slabs into the exact whole-payload digest matching `blake3::hash`.
+#[derive(Default)]
+struct PayloadCvStack {
+  stack: Vec<(ChainingValue, u8)>,
+  whole_root: Option<Identity>,
+  final_tail_cv: Option<ChainingValue>,
+}
+
+impl PayloadCvStack {
+  fn push_digest(&mut self, digest: &PlainSlabDigest) -> Result<(), StoreError> {
+    if self.whole_root.is_some() || self.final_tail_cv.is_some() {
+      return Err(StoreError::BadRow);
+    }
+    match digest {
+      PlainSlabDigest::WholeRoot(root) => {
+        if !self.stack.is_empty() {
+          return Err(StoreError::BadRow);
+        }
+        self.whole_root = Some(*root);
+        Ok(())
+      }
+      PlainSlabDigest::Subtrees { complete, tail_cv } => {
+        for &(cv, level) in complete {
+          self.push_complete_cv(cv, level)?;
+        }
+        if let Some(tail) = *tail_cv {
+          self.collapse_equal_pairs();
+          self.final_tail_cv = Some(tail);
+        }
+        Ok(())
+      }
+    }
+  }
+
+  fn push_complete_cv(&mut self, cv: ChainingValue, level: u8) -> Result<(), StoreError> {
+    self.collapse_equal_pairs();
+    if let Some(&(_, top_level)) = self.stack.last()
+      && level > top_level
+    {
+      return Err(StoreError::BadRow);
+    }
+    if self.stack.len() >= MAX_CV_STACK_DEPTH {
+      return Err(StoreError::BadRow);
+    }
+    self.stack.push((cv, level));
+    Ok(())
+  }
+
+  fn collapse_equal_pairs(&mut self) {
+    while let [.., (_, left_level), (_, right_level)] = self.stack.as_slice() {
+      if left_level != right_level {
+        break;
+      }
+      let Some((right_cv, _)) = self.stack.pop() else {
+        break;
+      };
+      let Some((left_cv, level)) = self.stack.pop() else {
+        break;
+      };
+      let parent = merge_subtrees_non_root(&left_cv, &right_cv, Mode::Hash);
+      self.stack.push((parent, level.saturating_add(1)));
+    }
+  }
+
+  fn finalize(mut self) -> Result<Identity, StoreError> {
+    if let Some(root) = self.whole_root {
+      return Ok(root);
+    }
+    let mut right = match self.final_tail_cv.take() {
+      Some(tail) => tail,
+      None => self
+        .stack
+        .pop()
+        .map(|(cv, _)| cv)
+        .ok_or(StoreError::BadRow)?,
+    };
+    while self.stack.len() > 1 {
+      let Some((left, _)) = self.stack.pop() else {
+        break;
+      };
+      right = merge_subtrees_non_root(&left, &right, Mode::Hash);
+    }
+    let (left, _) = self.stack.pop().ok_or(StoreError::BadRow)?;
+    Ok(*merge_subtrees_root(&left, &right, Mode::Hash).as_bytes())
+  }
+}
+
+/// Largest power of two `<= value`, or `0` when `value == 0`.
+fn prev_power_of_two_usize(value: usize) -> usize {
+  if value == 0 {
+    return 0;
+  }
+  let shift = usize::BITS
+    .saturating_sub(1)
+    .saturating_sub(value.leading_zeros());
+  1usize.checked_shl(shift).unwrap_or(1)
+}
+
+/// Checked `max_subtree_len` for `1024`-byte aligned `input_offset` (`Ok(None)` at offset 0).
+fn max_subtree_len_checked(input_offset: u64) -> Result<Option<u64>, StoreError> {
+  if input_offset == 0 {
+    return Ok(None);
+  }
+  if input_offset.checked_rem(CHUNK_LEN_U64) != Some(0) {
+    return Err(StoreError::BadRow);
+  }
+  let chunk_index = input_offset
+    .checked_div(CHUNK_LEN_U64)
+    .ok_or(StoreError::BadRow)?;
+  let max_chunks = 1u64
+    .checked_shl(chunk_index.trailing_zeros())
+    .ok_or(StoreError::BadRow)?;
+  max_chunks
+    .checked_mul(CHUNK_LEN_U64)
+    .map(Some)
+    .ok_or(StoreError::BadRow)
+}
+
+/// Returns `log2(len / CHUNK_LEN)` for power-of-two `CHUNK_LEN`-aligned `len`.
+fn subtree_level(len: usize) -> Result<u8, StoreError> {
+  if len < blake3::CHUNK_LEN || !len.is_power_of_two() {
+    return Err(StoreError::BadRow);
+  }
+  let chunks = len
+    .checked_div(blake3::CHUNK_LEN)
+    .ok_or(StoreError::BadRow)?;
+  u8::try_from(chunks.trailing_zeros()).map_err(|_| StoreError::BadRow)
+}
+
+/// Hashes one non-empty aligned subtree `[offset..offset + bytes.len())` into its non-root CV.
+fn hash_aligned_subtree_cv(offset: u64, bytes: &[u8]) -> Result<ChainingValue, StoreError> {
+  if bytes.is_empty() {
+    return Err(StoreError::BadRow);
+  }
+  let len_u64 = u64::try_from(bytes.len()).map_err(|_| StoreError::BadRow)?;
+  if let Some(max_len) = max_subtree_len_checked(offset)?
+    && len_u64 > max_len
+  {
+    return Err(StoreError::BadRow);
+  }
+  let mut hasher = blake3::Hasher::new();
+  if offset != 0 {
+    hasher.set_input_offset(offset);
+  }
+  hasher.update(bytes);
+  Ok(hasher.finalize_non_root())
+}
+
+/// Decomposes one `PIECE_BYTES` chunk of a non-offset-0 final tail slab into complete subtree CVs
+/// plus an optional `< 1024 B` trailing CV.
+fn decompose_tail_chunk(
+  pos: &mut u64,
+  mut rest: &[u8],
+  complete: &mut Vec<(ChainingValue, u8)>,
+  tail_cv: &mut Option<ChainingValue>,
+) -> Result<(), StoreError> {
+  while !rest.is_empty() {
+    if rest.len() < blake3::CHUNK_LEN {
+      *tail_cv = Some(hash_aligned_subtree_cv(*pos, rest)?);
+      let step_u64 = u64::try_from(rest.len()).map_err(|_| StoreError::BadRow)?;
+      *pos = pos.checked_add(step_u64).ok_or(StoreError::BadRow)?;
+      break;
+    }
+    let limit = match max_subtree_len_checked(*pos)? {
+      Some(max_len) => rest
+        .len()
+        .min(usize::try_from(max_len).unwrap_or(usize::MAX)),
+      None => rest.len(),
+    };
+    let take = prev_power_of_two_usize(limit);
+    let level = subtree_level(take)?;
+    let (head, next_rest) = rest.split_at_checked(take).ok_or(StoreError::BadRow)?;
+    let cv = hash_aligned_subtree_cv(*pos, head)?;
+    complete.push((cv, level));
+    let step_u64 = u64::try_from(take).map_err(|_| StoreError::BadRow)?;
+    *pos = pos.checked_add(step_u64).ok_or(StoreError::BadRow)?;
+    rest = next_rest;
+  }
+  Ok(())
+}
+
+/// Computes the plain BLAKE3 contribution for `bytes` covering `[slab_offset..slab_offset +
+/// bytes.len())` of a `section_len`-byte payload off-owner, polling `is_cancelled` per
+/// [`PIECE_BYTES`] chunk.
+fn compute_plain_slab_digest(
+  section_len: u64,
+  slab_offset: u64,
+  bytes: &[u8],
+  mut is_cancelled: impl FnMut() -> bool,
+) -> Result<Option<PlainSlabDigest>, StoreError> {
+  let len_u64 = u64::try_from(bytes.len()).map_err(|_| StoreError::BadRow)?;
+  let is_final = slab_offset.checked_add(len_u64) == Some(section_len);
+  if slab_offset == 0 && is_final {
+    let mut hasher = blake3::Hasher::new();
+    for chunk in bytes.chunks(PIECE_BYTES) {
+      if is_cancelled() {
+        return Ok(None);
+      }
+      hasher.update(chunk);
+    }
+    return Ok(Some(PlainSlabDigest::WholeRoot(
+      *hasher.finalize().as_bytes(),
+    )));
+  }
+  if !is_final {
+    let level = subtree_level(bytes.len())?;
+    let mut hasher = blake3::Hasher::new();
+    if slab_offset != 0 {
+      hasher.set_input_offset(slab_offset);
+    }
+    for chunk in bytes.chunks(PIECE_BYTES) {
+      if is_cancelled() {
+        return Ok(None);
+      }
+      hasher.update(chunk);
+    }
+    return Ok(Some(PlainSlabDigest::Subtrees {
+      complete: vec![(hasher.finalize_non_root(), level)],
+      tail_cv: None,
+    }));
+  }
+  let mut pos = slab_offset;
+  let mut complete = Vec::new();
+  let mut tail_cv = None;
+  for chunk in bytes.chunks(PIECE_BYTES) {
+    if is_cancelled() {
+      return Ok(None);
+    }
+    decompose_tail_chunk(&mut pos, chunk, &mut complete, &mut tail_cv)?;
+  }
+  Ok(Some(PlainSlabDigest::Subtrees { complete, tail_cv }))
+}
+
+/// Execution mode selected by [`plan_payload_slab_geometry`] (R3, R8, R9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PayloadWriteMode {
+  Inline,
+  Offload,
+}
+
+/// Pure R3/R8 sizing output for [`SectionKind::Payload`] `PreDigestedSlab` streaming.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PayloadSlabGeometry {
+  mode: PayloadWriteMode,
+  slab_bytes: usize,
+  wave_depth: usize,
+  total_charge: u64,
+}
+
+/// Budget-admitted `PreDigestedSlab` write plan backed by a live [`ShardBudgetGuard`].
+struct PayloadWritePlan {
+  guard: ShardBudgetGuard,
+  geometry: PayloadSlabGeometry,
+}
+
+/// Off-owner `BulkPool` task computing both [`PlainSlabDigest`] and [`PreDigestedSlab`].
+///
+/// Field declaration order is load-bearing for `Drop`: `buffer` frees its heap memory strictly
+/// before `cancel` decrements `in_flight`.
+struct SvnSlabTask {
+  ctx: PreDigestContext,
+  slab_offset: u64,
+  buffer: Vec<u8>,
+  cancel: HelperCancelGuard,
+}
+
+/// Output of one [`SvnSlabTask`] returned to the coordinator shard.
+///
+/// Field declaration order is load-bearing for `Drop`: `result` (holding `PreDigestedSlab` and its
+/// `Vec<u8>`) frees its heap memory strictly before `_cancel` decrements `in_flight`.
+struct SvnSlabOutput {
+  result: Result<Option<(PlainSlabDigest, PreDigestedSlab)>, StoreError>,
+  _cancel: HelperCancelGuard,
+}
+
+impl SvnSlabTask {
+  fn run(self) -> SvnSlabOutput {
+    let Self {
+      ctx,
+      slab_offset,
+      buffer,
+      cancel,
+    } = self;
+    let plain = match compute_plain_slab_digest(ctx.section_len(), slab_offset, &buffer, || {
+      cancel.is_cancelled()
+    }) {
+      Ok(Some(digest)) => digest,
+      Ok(None) => {
+        drop(buffer);
+        return SvnSlabOutput {
+          result: Ok(None),
+          _cancel: cancel,
+        };
+      }
+      Err(error) => {
+        drop(buffer);
+        return SvnSlabOutput {
+          result: Err(error),
+          _cancel: cancel,
+        };
+      }
+    };
+    let slab = ctx.digest_slab_cancellable(slab_offset, buffer, || cancel.is_cancelled());
+    let result = match slab {
+      Ok(Some(digested)) => Ok(Some((plain, digested))),
+      Ok(None) => Ok(None),
+      Err(error) => Err(error),
+    };
+    SvnSlabOutput {
+      result,
+      _cancel: cancel,
+    }
+  }
+}
+
+/// Computes worst-case RAM charge for one slab of `slab_bytes` bytes plus its per-[`PIECE_BYTES`]
+/// `B`-row digest vector.
+fn slab_memory_charge(slab_bytes: usize) -> Option<u64> {
+  let payload = u64::try_from(slab_bytes).ok()?;
+  let blocks = u64::try_from(slab_bytes.div_ceil(PIECE_BYTES)).ok()?;
+  let digest_width = u64::try_from(size_of::<Identity>()).ok()?;
+  payload.checked_add(blocks.checked_mul(digest_width)?)
+}
+
+/// Derived fair per-landing byte share of `admittable` `ShardBudget`: claims at most
+/// `admittable / bulk_pool::INBOX_SLOTS` when at least one [`PIECE_BYTES`] slab fits, else
+/// `admittable` (R3).
+fn derived_landing_budget(admittable: u64) -> Derived<u64> {
+  derived!(
+    {
+      let divisor = u64::try_from(crate::bulk_pool::INBOX_SLOTS)
+        .unwrap_or(1)
+        .max(1);
+      let share = admittable.checked_div(divisor).unwrap_or(0);
+      let min_slab = slab_memory_charge(PIECE_BYTES).unwrap_or(u64::MAX);
+      if share >= min_slab { share } else { admittable }
+    },
+    "admittable / bulk_pool::INBOX_SLOTS when >= slab_memory_charge(PIECE_BYTES), else admittable",
+    [
+      "state.store.admittable",
+      "bulk_pool::INBOX_SLOTS",
+      "slates_store::store::PIECE_BYTES",
+    ]
+  )
+}
+
+/// Largest power-of-two [`PIECE_BYTES`]-aligned slab length `<= cap` fitting within `budget`.
+fn fit_slab_bytes(cap: usize, budget: u64) -> Option<usize> {
+  let mut size = cap;
+  while size >= PIECE_BYTES {
+    if let Some(charge) = slab_memory_charge(size)
+      && charge <= budget
+    {
+      return Some(size);
+    }
+    size >>= 1;
+  }
+  None
+}
+
+/// Pure R3/R8 slab-size and wave-depth sizing for [`SectionKind::Payload`] pre-digesting.
+fn plan_payload_slab_geometry(
+  cap: usize,
+  len: u64,
+  workers: usize,
+  admittable: u64,
+) -> Option<PayloadSlabGeometry> {
+  let piece_u64 = u64::try_from(PIECE_BYTES).ok()?;
+  if len <= piece_u64 {
+    return None;
+  }
+  let fair_budget = derived_landing_budget(admittable).get();
+  if workers == 0 {
+    let charge = slab_memory_charge(PIECE_BYTES)?;
+    return (charge <= fair_budget).then_some(PayloadSlabGeometry {
+      mode: PayloadWriteMode::Inline,
+      slab_bytes: PIECE_BYTES,
+      wave_depth: 1,
+      total_charge: charge,
+    });
+  }
+  plan_offload_slab_geometry(cap, len, workers, fair_budget)
+}
+
+/// Sizes an offloaded (`workers >= 1 && len > PIECE_BYTES`) wave plan against `fair_budget`.
+fn plan_offload_slab_geometry(
+  cap: usize,
+  len: u64,
+  workers: usize,
+  fair_budget: u64,
+) -> Option<PayloadSlabGeometry> {
+  let cap_u64 = u64::try_from(cap).ok()?;
+  if len <= cap_u64 {
+    let single = usize::try_from(len).ok()?;
+    let charge = slab_memory_charge(single)?;
+    if charge <= fair_budget {
+      return Some(PayloadSlabGeometry {
+        mode: PayloadWriteMode::Offload,
+        slab_bytes: single,
+        wave_depth: 1,
+        total_charge: charge,
+      });
+    }
+  }
+  let slab_bytes = fit_slab_bytes(cap, fair_budget)?;
+  let slab_u64 = u64::try_from(slab_bytes).ok()?;
+  let one_charge = slab_memory_charge(slab_bytes)?;
+  let total_slabs = usize::try_from(len.div_ceil(slab_u64)).unwrap_or(usize::MAX);
+  let desired = workers.min(total_slabs).max(1);
+  let by_budget = usize::try_from(fair_budget.checked_div(one_charge)?).unwrap_or(usize::MAX);
+  let wave_depth = desired.min(by_budget).max(1);
+  let total_charge = one_charge.checked_mul(u64::try_from(wave_depth).ok()?)?;
+  Some(PayloadSlabGeometry {
+    mode: PayloadWriteMode::Offload,
+    slab_bytes,
+    wave_depth,
+    total_charge,
+  })
+}
+
+/// Reserves `ShardBudget` room under [`ShardBudgetGuard`] for [`SectionKind::Payload`]
+/// `PreDigestedSlab` streaming, returning `None` if `ShardBudget` cannot admit even one
+/// [`PIECE_BYTES`] slab (clean piecewise fallback).
+fn acquire_payload_write_plan(slab_cap: usize, len: u64) -> Option<PayloadWritePlan> {
+  let workers = crate::bulk_pool::batch_worker_slots();
+  crate::state::with_state(|state| {
+    let owner = crate::state::current_owner()?;
+    let admittable = state.store.admittable();
+    let geometry = plan_payload_slab_geometry(slab_cap, len, workers, admittable)?;
+    let reservation = state.store.reserve(geometry.total_charge).ok()?;
+    Some(PayloadWritePlan {
+      guard: ShardBudgetGuard::from_reservation(owner, reservation),
+      geometry,
+    })
+  })
+  .flatten()
+}
+
+/// A-783 adaptive pacing check inside the `landing.rs` payload streaming loop: yields immediately
+/// when another shard task waits (`others_waiting()`) or `STEP_QUANTUM_CEILING_NS` elapses (R9),
+/// otherwise skips the idle `yield_now()` and tallies `idle_skips` for
+/// [`LANDING_IDLE_YIELDS_SKIPPED`].
+async fn pace_payload_step(step_start: &mut u64, idle_skips: &mut u64) {
+  let elapsed = slates_rt::futures::now_ns().saturating_sub(*step_start);
+  if slates_rt::futures::others_waiting() || elapsed >= crate::config::STEP_QUANTUM_CEILING_NS {
+    slates_rt::futures::yield_now().await;
+    *step_start = slates_rt::futures::now_ns();
+  } else {
+    *idle_skips = idle_skips.saturating_add(1);
+  }
+}
+
+/// Records `predigested_bytes` and `idle_skips` onto shard counters once per payload section.
+fn record_payload_counters(predigested_bytes: u64, idle_skips: u64) {
+  if predigested_bytes == 0 && idle_skips == 0 {
+    return;
+  }
+  let _ = crate::state::with_state(|state| {
+    if predigested_bytes > 0 {
+      state.count(PREDIGESTED_PAYLOAD_BYTES, predigested_bytes);
+    }
+    if idle_skips > 0 {
+      state.count(LANDING_IDLE_YIELDS_SKIPPED, idle_skips);
+    }
+  });
+}
+
+/// Maps any store/owner/conversion refusal into [`Uncommitted::Unstored`].
+fn unstored<E>(_: E) -> Uncommitted {
+  Uncommitted::Unstored
+}
+
+/// Streams `texts` through `ctx` inline in R9-paced [`PIECE_BYTES`] slabs (`workers == 0` R8
+/// fallback), returning the exact plain BLAKE3 identity of the payload section.
+async fn stream_predigested_inline(
+  landing: &mut SlicedLanding,
+  ctx: PreDigestContext,
+  texts: &[LandedText],
+  payload_len: u64,
+  guard: ShardBudgetGuard,
+) -> Result<[u8; 32], Uncommitted> {
+  let _budget_guard = guard;
+  let piece_u64 = u64::try_from(PIECE_BYTES).unwrap_or(u64::MAX);
+  let mut cursor = PayloadCursor::new(texts);
+  let mut hasher = blake3::Hasher::new();
+  let mut buffer = Vec::new();
+  let mut step_start = slates_rt::futures::now_ns();
+  let mut predigested_bytes = 0u64;
+  let mut idle_skips = 0u64;
+  while cursor.payload_offset < payload_len {
+    if cursor.payload_offset > 0 {
+      pace_payload_step(&mut step_start, &mut idle_skips).await;
+    }
+    let slab_offset = cursor.payload_offset;
+    let take =
+      usize::try_from(payload_len.saturating_sub(slab_offset).min(piece_u64)).map_err(unstored)?;
+    cursor.fill_slab(take, &mut buffer)?;
+    hasher.update(&buffer);
+    let owned = core::mem::take(&mut buffer);
+    let slab = ctx.digest_slab(slab_offset, owned).map_err(unstored)?;
+    let poll_before = slates_rt::futures::polls_so_far();
+    buffer = landing.part_predigested(slab).await.map_err(unstored)?;
+    if slates_rt::futures::polls_so_far() != poll_before {
+      step_start = slates_rt::futures::now_ns();
+    }
+    predigested_bytes = predigested_bytes.saturating_add(u64::try_from(take).unwrap_or(u64::MAX));
+  }
+  drop(buffer);
+  record_payload_counters(predigested_bytes, idle_skips);
+  Ok(*hasher.finalize().as_bytes())
+}
+
+/// Fills up to `wave_depth` multi-MiB slabs from `cursor` (reusing `recycled` buffers), enforcing
+/// A-783 adaptive pacing between fills on Shard 0.
+async fn fill_payload_wave(
+  cursor: &mut PayloadCursor<'_>,
+  payload_len: u64,
+  (slab_u64, wave_depth): (u64, usize),
+  recycled: &mut Vec<Vec<u8>>,
+  (step_start, idle_skips): (&mut u64, &mut u64),
+) -> Result<Vec<(u64, Vec<u8>)>, Uncommitted> {
+  let mut raw = Vec::with_capacity(wave_depth);
+  while cursor.payload_offset < payload_len && raw.len() < wave_depth {
+    if !raw.is_empty() {
+      pace_payload_step(step_start, idle_skips).await;
+    }
+    let slab_offset = cursor.payload_offset;
+    let take = usize::try_from(payload_len.saturating_sub(slab_offset).min(slab_u64))
+      .map_err(|_| Uncommitted::Unstored)?;
+    let mut buffer = recycled.pop().unwrap_or_default();
+    cursor.fill_slab(take, &mut buffer)?;
+    raw.push((slab_offset, buffer));
+  }
+  Ok(raw)
+}
+
+/// Collects completed [`SvnSlabOutput`] wave results, dropping every [`HelperCancelGuard`]
+/// strictly before disarming `in_flight` and recovering its [`ShardBudgetGuard`].
+fn collect_predigested_wave(
+  outputs: Vec<SvnSlabOutput>,
+  in_flight: InFlightBatchGuard,
+) -> Result<
+  (
+    Vec<(PlainSlabDigest, PreDigestedSlab)>,
+    Option<ShardBudgetGuard>,
+  ),
+  Uncommitted,
+> {
+  let mut ready = Vec::with_capacity(outputs.len());
+  let mut failed = false;
+  for output in outputs {
+    let SvnSlabOutput { result, _cancel } = output;
+    match result {
+      Ok(Some(pair)) if !failed => ready.push(pair),
+      _ => failed = true,
+    }
+    drop(_cancel);
+  }
+  let budget_guard = in_flight.disarm().map_err(|_| Uncommitted::Unstored)?;
+  if failed {
+    drop(ready);
+    return Err(Uncommitted::Unstored);
+  }
+  Ok((ready, budget_guard))
+}
+
+/// Sends one wave of pre-digested slabs to `StoreOwner` via `part_predigested`, updating
+/// `cv_stack`, recycling returned buffers, and running A-783 pacing between unyielded sends.
+async fn send_predigested_wave(
+  landing: &mut SlicedLanding,
+  ready: Vec<(PlainSlabDigest, PreDigestedSlab)>,
+  cv_stack: &mut PayloadCvStack,
+  (recycled, wave_depth): (&mut Vec<Vec<u8>>, usize),
+  (step_start, predigested_bytes, idle_skips): (&mut u64, &mut u64, &mut u64),
+) -> Result<(), Uncommitted> {
+  let total = ready.len();
+  for (idx, (plain, slab)) in ready.into_iter().enumerate() {
+    cv_stack.push_digest(&plain).map_err(unstored)?;
+    let slab_len = u64::try_from(slab.len()).unwrap_or(u64::MAX);
+    let poll_before = slates_rt::futures::polls_so_far();
+    let returned = landing.part_predigested(slab).await.map_err(unstored)?;
+    *predigested_bytes = predigested_bytes.saturating_add(slab_len);
+    if recycled.len() < wave_depth {
+      recycled.push(returned);
+    }
+    if slates_rt::futures::polls_so_far() != poll_before {
+      *step_start = slates_rt::futures::now_ns();
+    } else if idx.saturating_add(1) < total {
+      pace_payload_step(step_start, idle_skips).await;
+    }
+  }
+  Ok(())
+}
+
+/// Streams `texts` through `ctx` in `BulkPool::run_batch` waves of [`PreDigestedSlab`]s with
+/// `ShardBudgetGuard` + `BatchCancelHandle` cancel safety and A-783 pacing.
+async fn stream_predigested_waves(
+  landing: &mut SlicedLanding,
+  ctx: PreDigestContext,
+  texts: &[LandedText],
+  payload_len: u64,
+  plan: PayloadWritePlan,
+) -> Result<[u8; 32], Uncommitted> {
+  let PayloadWritePlan { guard, geometry } = plan;
+  if geometry.mode == PayloadWriteMode::Inline {
+    return stream_predigested_inline(landing, ctx, texts, payload_len, guard).await;
+  }
+  let slab_u64 = u64::try_from(geometry.slab_bytes).map_err(unstored)?;
+  let wave_depth = geometry.wave_depth;
+  // Declared strictly BEFORE `recycled` so slab buffers always drop before `ShardBudgetGuard`.
+  let mut budget_guard = Some(guard);
+  let mut recycled: Vec<Vec<u8>> = Vec::with_capacity(wave_depth);
+  let mut cursor = PayloadCursor::new(texts);
+  let mut cv_stack = PayloadCvStack::default();
+  let mut step_start = slates_rt::futures::now_ns();
+  let mut predigested_bytes = 0u64;
+  let mut idle_skips = 0u64;
+
+  while cursor.payload_offset < payload_len {
+    let raw = fill_payload_wave(
+      &mut cursor,
+      payload_len,
+      (slab_u64, wave_depth),
+      &mut recycled,
+      (&mut step_start, &mut idle_skips),
+    )
+    .await?;
+    let (cancel_handle, mut cancel_guards) =
+      BatchCancelHandle::claim(raw.len()).map_err(unstored)?;
+    let wave_guard = budget_guard.take().ok_or(Uncommitted::Unstored)?;
+    let in_flight = InFlightBatchGuard::new(wave_guard, cancel_handle);
+    let mut tasks = Vec::with_capacity(raw.len());
+    for (slab_offset, buffer) in raw {
+      let cancel = cancel_guards.pop().ok_or(Uncommitted::Unstored)?;
+      tasks.push(SvnSlabTask {
+        ctx,
+        slab_offset,
+        buffer,
+        cancel,
+      });
+    }
+    let outputs = crate::bulk_pool::run_batch(tasks, SvnSlabTask::run).await;
+    let (ready, returned_guard) = collect_predigested_wave(outputs, in_flight)?;
+    budget_guard = returned_guard;
+    step_start = slates_rt::futures::now_ns();
+    send_predigested_wave(
+      landing,
+      ready,
+      &mut cv_stack,
+      (&mut recycled, wave_depth),
+      (&mut step_start, &mut predigested_bytes, &mut idle_skips),
+    )
+    .await?;
+  }
+  drop(recycled);
+  drop(budget_guard);
+  record_payload_counters(predigested_bytes, idle_skips);
+  cv_stack.finalize().map_err(unstored)
+}
+
 /// Every one of `texts` sent into `landing`'s `Payload` a content piece at a time, in order, through `buffer` (each
 /// part's buffer, given back by the landing to be filled again: P7's finding (2), one buffer a landing, not one a
-/// part): the payload's identity, each text's place in it, and the buffer.
+/// part): the payload's identity and the buffer. Used for `payload_len <= PIECE_BYTES` or tight-budget fallback.
 async fn sent_payload(
-  landing: &mut slates_store::owner::SlicedLanding,
+  landing: &mut SlicedLanding,
   texts: &[LandedText],
   mut buffer: Vec<u8>,
-) -> Result<([u8; 32], Vec<(u64, u64)>, Vec<u8>), Uncommitted> {
+) -> Result<([u8; 32], Vec<u8>), Uncommitted> {
   let mut hasher = blake3::Hasher::new();
-  let mut places = Vec::with_capacity(texts.len());
-  let mut at = 0u64;
   for text in texts {
-    places.push((at, text.len));
     let mut sent = 0u64;
     while sent < text.len {
       buffer.clear();
@@ -204,20 +1072,49 @@ async fn sent_payload(
         .await
         .map_err(|_| Uncommitted::Unstored)?;
     }
-    at = at.saturating_add(text.len);
   }
-  Ok((*hasher.finalize().as_bytes(), places, buffer))
+  Ok((*hasher.finalize().as_bytes(), buffer))
 }
 
-/// The bytes of `texts` as a changeset's `Payload` and as its `Texts` section, measured a text a unit, a slice of the
-/// shard's budget a step (A-920: never a walk of a landing's every text in one unit). None where the shard's state is
-/// gone.
-async fn measured(texts: &[LandedText]) -> Result<(u64, u64), Uncommitted> {
+/// Opens and streams `SectionKind::Payload` for [`land_sliced`], using off-owner
+/// [`PreDigestedSlab`] streaming when `payload_len > PIECE_BYTES` and `ShardBudget` admits at
+/// least one slab, or piecewise [`sent_payload`] for small payloads / tight budgets.
+async fn send_payload_section(
+  landing: &mut SlicedLanding,
+  texts: &[LandedText],
+  payload_len: u64,
+) -> Result<([u8; 32], Vec<u8>), Uncommitted> {
+  let unstored = |_| Uncommitted::Unstored;
+  let piece_u64 = u64::try_from(PIECE_BYTES).unwrap_or(u64::MAX);
+  if payload_len > piece_u64
+    && let Some(plan) = acquire_payload_write_plan(predigest_slab_cap().get(), payload_len)
+  {
+    let ctx = landing
+      .section_predigest(SectionKind::Payload, payload_len)
+      .await
+      .map_err(unstored)?;
+    let payload_id = stream_predigested_waves(landing, ctx, texts, payload_len, plan).await?;
+    return Ok((payload_id, Vec::with_capacity(PIECE_BYTES)));
+  }
+  landing
+    .section(SectionKind::Payload, payload_len)
+    .await
+    .map_err(unstored)?;
+  let buffer = Vec::with_capacity(PIECE_BYTES);
+  sent_payload(landing, texts, buffer).await
+}
+
+/// The bytes of `texts` as a changeset's `Payload` and as its `Texts` section, plus each text's
+/// `(offset, len)` place in the payload, measured a text a unit, a slice of the shard's budget a
+/// step (A-920: never a walk of a landing's every text in one unit).
+async fn measured(texts: &[LandedText]) -> Result<(u64, u64, Vec<(u64, u64)>), Uncommitted> {
   let (mut payload, mut section) = (0u64, slates_store::texts::COUNT_BYTES);
+  let mut places = Vec::with_capacity(texts.len());
   let mut at = 0usize;
   loop {
     let deadline = slice_deadline_ns();
     while let Some(text) = texts.get(at) {
+      places.push((payload, text.len));
       payload = payload.saturating_add(text.len);
       section = section.saturating_add(slates_store::texts::entry_len(&text_entry(
         text,
@@ -229,7 +1126,7 @@ async fn measured(texts: &[LandedText]) -> Result<(u64, u64), Uncommitted> {
       }
     }
     if at >= texts.len() {
-      return Ok((payload, u64::try_from(section).unwrap_or(u64::MAX)));
+      return Ok((payload, u64::try_from(section).unwrap_or(u64::MAX), places));
     }
     slates_rt::futures::yield_now().await;
   }
@@ -326,6 +1223,7 @@ async fn land_sliced(
   (repository, sequence): (RepositoryId, u64),
   records: Vec<Vec<u8>>,
   texts: &[LandedText],
+  (payload_len, texts_len, places): (u64, u64, Vec<(u64, u64)>),
 ) -> Result<(), Uncommitted> {
   let unstored = |_| Uncommitted::Unstored;
   let mut header = header(repository, sequence, disk.grant());
@@ -333,15 +1231,8 @@ async fn land_sliced(
     .ok()
     .and_then(|records| records.checked_add(SECTIONS_BESIDE_RECORDS))
     .ok_or(Uncommitted::Unstored)?;
-  let (payload_len, texts_len) = measured(texts).await?;
   let mut landing = disk.begin(header).await.map_err(unstored)?;
-  landing
-    .section(SectionKind::Payload, payload_len)
-    .await
-    .map_err(unstored)?;
-  // One buffer for the landing's every part, given back by each to be filled again (P7's finding (2)).
-  let buffer = Vec::with_capacity(slates_store::store::PIECE_BYTES);
-  let (payload, places, buffer) = sent_payload(&mut landing, texts, buffer).await?;
+  let (payload, buffer) = send_payload_section(&mut landing, texts, payload_len).await?;
   landing
     .section(SectionKind::Texts, texts_len)
     .await
@@ -771,5 +1662,469 @@ mod tests {
     assert_eq!(sections_len, 1);
     assert!(!is_inline);
     assert_eq!(read, Err(Unread::Store));
+  }
+
+  /// Generates deterministic test payload bytes seeded by `tag`.
+  fn landing_test_bytes(tag: u8, len: usize) -> Vec<u8> {
+    (0..len)
+      .map(|at| u8::try_from((at.wrapping_mul(29).wrapping_add(usize::from(tag))) % 251).unwrap())
+      .collect()
+  }
+
+  /// Inserts `bodies` into shard 0's `ContentStore` and returns matching [`LandedText`] entries.
+  fn stage_landed_texts(
+    state: &mut ShardState,
+    prefix: &str,
+    bodies: &[Vec<u8>],
+  ) -> Vec<LandedText> {
+    let window = state.store.content.chunk_bytes();
+    state
+      .vcs_stores
+      .content_made(window)
+      .expect("content store");
+    let needed: u64 = bodies.iter().map(|b| u64::try_from(b.len()).unwrap()).sum();
+    let grow = state.store.budget.deficit(needed.saturating_mul(4));
+    if grow > 0 {
+      state.store.budget.extend(grow);
+    }
+    crate::vcs_store::within_budget(state, needed, |stores| {
+      let content = stores.content_mut().expect("content");
+      bodies
+        .iter()
+        .enumerate()
+        .map(|(idx, body)| {
+          let cid = content.put_object(body).expect("put object");
+          LandedText {
+            path: format!("/trunk/{prefix}_{idx}.bin").into_bytes(),
+            identity: cid.0,
+            len: u64::try_from(body.len()).unwrap(),
+          }
+        })
+        .collect()
+    })
+  }
+
+  /// Reads shard counter `name` (`0` if absent).
+  fn shard_counter(state: &ShardState, name: &'static str) -> u64 {
+    state.refusals.get(name).copied().unwrap_or(0)
+  }
+
+  /// Verifies [`compute_plain_slab_digest`] + [`PayloadCvStack`] equals `blake3::hash` across
+  /// single-slab, exact-multiple, partial-tail, and `CHUNK_LEN`-boundary lengths.
+  fn assert_payload_cv_stack_bit_exact() {
+    let cap = predigest_slab_cap().get();
+    let cases = [
+      (PIECE_BYTES, PIECE_BYTES + 1),
+      (PIECE_BYTES, PIECE_BYTES + blake3::CHUNK_LEN - 1),
+      (PIECE_BYTES, PIECE_BYTES + blake3::CHUNK_LEN),
+      (PIECE_BYTES, PIECE_BYTES + blake3::CHUNK_LEN + 1),
+      (PIECE_BYTES, 2 * PIECE_BYTES),
+      (PIECE_BYTES, 3 * PIECE_BYTES + 777),
+      (cap, cap),
+      (cap, cap + 1),
+      (cap, 2 * cap),
+      (cap, 2 * cap + 513),
+    ];
+    for (idx, (slab_bytes, total_len)) in cases.into_iter().enumerate() {
+      let data = landing_test_bytes(u8::try_from(idx + 1).unwrap(), total_len);
+      let expected = *blake3::hash(&data).as_bytes();
+      let total_u64 = u64::try_from(total_len).unwrap();
+      let mut stack = PayloadCvStack::default();
+      let mut offset = 0usize;
+      while offset < total_len {
+        let end = offset.saturating_add(slab_bytes).min(total_len);
+        let digest = compute_plain_slab_digest(
+          total_u64,
+          u64::try_from(offset).unwrap(),
+          &data[offset..end],
+          || false,
+        )
+        .unwrap()
+        .unwrap();
+        stack.push_digest(&digest).unwrap();
+        offset = end;
+      }
+      assert_eq!(
+        stack.finalize().unwrap(),
+        expected,
+        "PayloadCvStack mismatch for slab={slab_bytes} len={total_len}"
+      );
+    }
+  }
+
+  /// Leg 1: idle multi-slab (`2 * slab_cap + 1_337`, 3 slabs) `BulkPool` offload + A-783 idle
+  /// yield skip non-vacuity.
+  async fn run_idle_multi_slab_leg(
+    disk: &StoreHandle,
+    repo_id: RepositoryId,
+    slab_cap: usize,
+  ) -> (Vec<LandedText>, Vec<Vec<u8>>, Vec<u8>, u64) {
+    let bodies_a = vec![
+      landing_test_bytes(11, slab_cap + 500),
+      landing_test_bytes(12, slab_cap + 837),
+    ];
+    let payload_a_len: u64 = bodies_a
+      .iter()
+      .map(|b| u64::try_from(b.len()).unwrap())
+      .sum();
+    let rec_a = b"svn-record-predigest-a".to_vec();
+    let texts_a = crate::state::with_state(|s| stage_landed_texts(s, "multi", &bodies_a)).unwrap();
+    let store_bytes_before = slates_store::digest::STORE_PREDIGESTED_SLAB_BYTES
+      .load(core::sync::atomic::Ordering::Relaxed);
+    land_changeset(disk, (repo_id, 1), vec![rec_a.clone()], &texts_a)
+      .await
+      .expect("multi-slab predigested land");
+    let store_bytes_after = slates_store::digest::STORE_PREDIGESTED_SLAB_BYTES
+      .load(core::sync::atomic::Ordering::Relaxed);
+    let (pred_a, skips_a, single_a) = crate::state::with_state(|s| {
+      (
+        shard_counter(s, PREDIGESTED_PAYLOAD_BYTES),
+        shard_counter(s, LANDING_IDLE_YIELDS_SKIPPED),
+        shard_counter(s, SINGLE_MESSAGE_LANDS),
+      )
+    })
+    .unwrap();
+    assert_eq!((pred_a, single_a), (payload_a_len, 0));
+    assert!(
+      skips_a > 0,
+      "expected idle_yields_skipped > 0 across 3 slabs"
+    );
+    assert!(store_bytes_after.saturating_sub(store_bytes_before) >= payload_a_len);
+    (texts_a, bodies_a, rec_a, payload_a_len)
+  }
+
+  /// Leg 2: R8 `workers == 0` inline `PreDigestedSlab` fallback + sibling `others_waiting()`
+  /// cooperative preemption (zero `Rc`/`Arc` per R2).
+  async fn run_inline_and_preemption_leg(
+    disk: &StoreHandle,
+    repo_id: RepositoryId,
+    prior_predigested: u64,
+  ) -> (Vec<LandedText>, Vec<Vec<u8>>, u64) {
+    thread_local! {
+      static SIBLING_RAN: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+      static STOP_SPINNER: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    }
+    SIBLING_RAN.with(|flag| flag.set(false));
+    STOP_SPINNER.with(|flag| flag.set(false));
+    let bodies_b = vec![landing_test_bytes(21, PIECE_BYTES * 2 + 333)];
+    let payload_b_len = u64::try_from(bodies_b[0].len()).unwrap();
+    let texts_b = crate::state::with_state(|s| stage_landed_texts(s, "inline", &bodies_b)).unwrap();
+    let sibling = slates_rt::futures::spawn(async move {
+      SIBLING_RAN.with(|flag| flag.set(true));
+      while !STOP_SPINNER.with(core::cell::Cell::get) {
+        slates_rt::futures::yield_now().await;
+      }
+    })
+    .expect("spawn sibling");
+    let no_pool = crate::bulk_pool::TestInlineGuard::disable();
+    let skips_before =
+      crate::state::with_state(|s| shard_counter(s, LANDING_IDLE_YIELDS_SKIPPED)).unwrap();
+    land_changeset(
+      disk,
+      (repo_id, 2),
+      vec![b"svn-record-inline-b".to_vec()],
+      &texts_b,
+    )
+    .await
+    .expect("R8 workers==0 predigested inline land");
+    drop(no_pool);
+    let ran_during = SIBLING_RAN.with(core::cell::Cell::get);
+    let (pred_b, skips_after) = crate::state::with_state(|s| {
+      (
+        shard_counter(s, PREDIGESTED_PAYLOAD_BYTES),
+        shard_counter(s, LANDING_IDLE_YIELDS_SKIPPED),
+      )
+    })
+    .unwrap();
+    STOP_SPINNER.with(|flag| flag.set(true));
+    let _ = slates_rt::futures::join(sibling).await;
+    assert!(
+      ran_during,
+      "sibling task must run cooperatively during landing under others_waiting()"
+    );
+    assert_eq!(
+      skips_after, skips_before,
+      "active sibling task must prevent idle yield skips while others_waiting() is true"
+    );
+    let next_total = prior_predigested + payload_b_len;
+    assert_eq!(pred_b, next_total);
+    (texts_b, bodies_b, next_total)
+  }
+
+  /// Leg 3: tight `ShardBudget` (`admittable() == 0`) clean piecewise fallback.
+  async fn run_tight_budget_leg(
+    disk: &StoreHandle,
+    repo_id: RepositoryId,
+    expected_predigested: u64,
+  ) -> (Vec<LandedText>, Vec<Vec<u8>>) {
+    let bodies_c = vec![landing_test_bytes(31, PIECE_BYTES + 777)];
+    let texts_c = crate::state::with_state(|s| stage_landed_texts(s, "tight", &bodies_c)).unwrap();
+    let prev_hold = crate::state::with_state(|s| {
+      let prev = s.store.budget.hold();
+      let room = s.store.admittable();
+      s.store.budget.set_hold(prev.saturating_add(room));
+      assert_eq!(s.store.admittable(), 0);
+      prev
+    })
+    .unwrap();
+    land_changeset(
+      disk,
+      (repo_id, 3),
+      vec![b"svn-record-tight-c".to_vec()],
+      &texts_c,
+    )
+    .await
+    .expect("tight-budget piecewise fallback land");
+    let pred_c = crate::state::with_state(|s| {
+      s.store.budget.set_hold(prev_hold);
+      shard_counter(s, PREDIGESTED_PAYLOAD_BYTES)
+    })
+    .unwrap();
+    assert_eq!(pred_c, expected_predigested);
+    (texts_c, bodies_c)
+  }
+
+  /// Bundled landed fixtures returned by [`run_predigested_payload_legs`] for post-restart replay.
+  #[derive(Clone)]
+  struct PredigestedLegsOutput {
+    texts_a: Vec<LandedText>,
+    bodies_a: Vec<Vec<u8>>,
+    rec_a: Vec<u8>,
+    texts_b: Vec<LandedText>,
+    bodies_b: Vec<Vec<u8>>,
+    texts_c: Vec<LandedText>,
+    bodies_c: Vec<Vec<u8>>,
+  }
+
+  /// Runs all three `PreDigestedSlab` payload legs on shard 0.
+  async fn run_predigested_payload_legs(
+    repo_id: RepositoryId,
+    slab_cap: usize,
+  ) -> PredigestedLegsOutput {
+    let disk = crate::state::with_state(|s| s.vcs_disk.clone())
+      .flatten()
+      .expect("disk");
+    let (texts_a, bodies_a, rec_a, payload_a_len) =
+      run_idle_multi_slab_leg(&disk, repo_id, slab_cap).await;
+    let (texts_b, bodies_b, total_pred) =
+      run_inline_and_preemption_leg(&disk, repo_id, payload_a_len).await;
+    let (texts_c, bodies_c) = run_tight_budget_leg(&disk, repo_id, total_pred).await;
+    PredigestedLegsOutput {
+      texts_a,
+      bodies_a,
+      rec_a,
+      texts_b,
+      bodies_b,
+      texts_c,
+      bodies_c,
+    }
+  }
+
+  /// W13.2-D2 (`svn_load` `PreDigestedSlab` payload + A-783 pacing + round-trip recovery oracle):
+  /// Do: (1) assert `PayloadCvStack` bit-exactness across slab & `CHUNK_LEN` boundaries; (2) land
+  /// a 3-slab payload on an idle shard via `PreDigestedSlab` (`BulkPool`), a `workers == 0` R8
+  /// inline payload with a sibling task waiting (`others_waiting()`), and a tight-budget piecewise
+  /// fallback payload; (3) stop and restart the `TestStore` owner and verify every text and record
+  /// recovers byte-for-byte via `svn_texts::read_planned_texts` and `changeset_records`.
+  #[test]
+  fn svn_load_predigested_payload_pacing_and_round_trip_oracle() {
+    assert_payload_cv_stack_bit_exact();
+    let mut store = crate::test_store::TestStore::start("svn-predigest-payload");
+    let handle = store.handle();
+    let daemon = crate::daemon::audit_daemon_configured(move |config| {
+      config.vcs_disk = Some(handle);
+    });
+    let repo_id = RepositoryId { bytes: [0x6B; 16] };
+    let slab_cap = predigest_slab_cap().get();
+    let patience = std::time::Duration::from_secs(20);
+
+    let out = crate::test_store::run_at(
+      &daemon,
+      0,
+      move || run_predigested_payload_legs(repo_id, slab_cap),
+      patience,
+    );
+    daemon.stop();
+
+    store.stop_owner();
+    store.restart_owner();
+    let restarted = store.handle();
+    let daemon2 = crate::daemon::audit_daemon_configured(move |config| {
+      config.vcs_disk = Some(restarted);
+    });
+    let repo_u128 = u128::from_be_bytes(repo_id.bytes);
+    crate::test_store::run_at(
+      &daemon2,
+      0,
+      move || async move {
+        let disk = crate::state::with_state(|s| s.vcs_disk.clone())
+          .flatten()
+          .expect("disk");
+        let got_rec_a = changeset_records(&disk, repo_id, 1).await.expect("rec 1");
+        assert_eq!(got_rec_a, vec![out.rec_a]);
+        let all_ids: Vec<[u8; 32]> = out
+          .texts_a
+          .iter()
+          .chain(out.texts_b.iter())
+          .chain(out.texts_c.iter())
+          .map(|t| t.identity)
+          .collect();
+        let all_expected: Vec<Vec<u8>> = out
+          .bodies_a
+          .into_iter()
+          .chain(out.bodies_b)
+          .chain(out.bodies_c)
+          .collect();
+        let total: u64 = all_expected
+          .iter()
+          .map(|b| u64::try_from(b.len()).unwrap())
+          .sum();
+        let planned =
+          crate::vcs_store::svn_texts::read_planned_texts(&disk, repo_u128, &all_ids, total, true)
+            .await
+            .expect("recovered round-trip read");
+        assert_eq!(planned.texts, all_expected);
+      },
+      patience,
+    );
+    daemon2.stop();
+  }
+
+  /// Bundled outputs for [`svn_commit_small_single_message_land_and_replay`].
+  #[derive(Clone)]
+  struct SingleMessageOutput {
+    small_texts: Vec<LandedText>,
+    small_bodies: Vec<Vec<u8>>,
+    small_rec: Vec<u8>,
+    over_texts: Vec<LandedText>,
+    over_bodies: Vec<Vec<u8>>,
+    over_rec: Vec<u8>,
+  }
+
+  /// Lands a small `<= PIECE_BYTES` commit (1 message), a missing-text refusal (`NotHeld`), and a
+  /// `> PIECE_BYTES` boundary commit on shard 0.
+  async fn run_single_message_land_legs(repo_id: RepositoryId) -> SingleMessageOutput {
+    let disk = crate::state::with_state(|s| s.vcs_disk.clone())
+      .flatten()
+      .expect("disk");
+    let small_bodies = vec![landing_test_bytes(41, 128), landing_test_bytes(42, 256)];
+    let small_rec = b"small-svn-commit-record-1".to_vec();
+    let small_texts =
+      crate::state::with_state(|s| stage_landed_texts(s, "small", &small_bodies)).unwrap();
+    land_changeset(&disk, (repo_id, 1), vec![small_rec.clone()], &small_texts)
+      .await
+      .expect("single-message small commit land");
+
+    let missing = vec![LandedText {
+      path: b"/trunk/not_held.bin".to_vec(),
+      identity: *blake3::hash(b"never-staged").as_bytes(),
+      len: 32,
+    }];
+    let not_held = land_changeset(&disk, (repo_id, 2), vec![b"rec".to_vec()], &missing).await;
+    assert_eq!(not_held, Err(Uncommitted::NotHeld));
+
+    let over_bodies = vec![landing_test_bytes(43, PIECE_BYTES + 1)];
+    let over_rec = b"over-piece-bytes-record-2".to_vec();
+    let over_texts =
+      crate::state::with_state(|s| stage_landed_texts(s, "over", &over_bodies)).unwrap();
+    land_changeset(&disk, (repo_id, 2), vec![over_rec.clone()], &over_texts)
+      .await
+      .expect("over-piece-bytes sliced land");
+
+    let counts = crate::state::with_state(|s| {
+      (
+        shard_counter(s, SINGLE_MESSAGE_LANDS),
+        shard_counter(s, LANDED),
+        shard_counter(s, PREDIGESTED_PAYLOAD_BYTES),
+      )
+    })
+    .unwrap();
+    assert_eq!(counts, (1, 2, u64::try_from(PIECE_BYTES + 1).unwrap()));
+    SingleMessageOutput {
+      small_texts,
+      small_bodies,
+      small_rec,
+      over_texts,
+      over_bodies,
+      over_rec,
+    }
+  }
+
+  /// Verifies cold-recovered `Record` and `Texts` bytes after restarting the `TestStore` owner.
+  async fn assert_single_message_replay(repo_id: RepositoryId, out: SingleMessageOutput) {
+    let disk = crate::state::with_state(|s| s.vcs_disk.clone())
+      .flatten()
+      .expect("disk");
+    let repo_u128 = u128::from_be_bytes(repo_id.bytes);
+    assert_eq!(
+      changeset_records(&disk, repo_id, 1).await.unwrap(),
+      vec![out.small_rec]
+    );
+    assert_eq!(
+      changeset_records(&disk, repo_id, 2).await.unwrap(),
+      vec![out.over_rec]
+    );
+    let ids = vec![
+      out.small_texts[0].identity,
+      out.small_texts[1].identity,
+      out.over_texts[0].identity,
+    ];
+    let planned = crate::vcs_store::svn_texts::read_planned_texts(
+      &disk,
+      repo_u128,
+      &ids,
+      u64::try_from(PIECE_BYTES + 4096).unwrap(),
+      true,
+    )
+    .await
+    .expect("replayed texts");
+    assert_eq!(
+      planned.texts,
+      vec![
+        out.small_bodies[0].clone(),
+        out.small_bodies[1].clone(),
+        out.over_bodies[0].clone()
+      ]
+    );
+  }
+
+  /// W13.2-D2 (1-message small `svn_commit` `disk.land` + replay & boundary oracle):
+  /// Do: (1) land a small text-carrying commit (`payload + texts + records <= PIECE_BYTES`),
+  /// verifying `vcs.svn.commit.single_message_lands == 1` and `predigested_payload_bytes == 0`;
+  /// (2) verify a missing content-store text returns `Err(Uncommitted::NotHeld)` without
+  /// incrementing `single_message_lands`; (3) land a changeset just over `PIECE_BYTES` and verify
+  /// `single_message_lands` stays `1`; (4) restart the `TestStore` owner and verify cold recovery
+  /// reads exact `Record` and `Texts` bytes.
+  #[test]
+  fn svn_commit_small_single_message_land_and_replay() {
+    let mut store = crate::test_store::TestStore::start("svn-single-msg-land");
+    let handle = store.handle();
+    let daemon = crate::daemon::audit_daemon_configured(move |config| {
+      config.vcs_disk = Some(handle);
+    });
+    let repo_id = RepositoryId { bytes: [0x7C; 16] };
+    let patience = std::time::Duration::from_secs(15);
+
+    let out = crate::test_store::run_at(
+      &daemon,
+      0,
+      move || run_single_message_land_legs(repo_id),
+      patience,
+    );
+    daemon.stop();
+
+    store.stop_owner();
+    store.restart_owner();
+    let restarted = store.handle();
+    let daemon2 = crate::daemon::audit_daemon_configured(move |config| {
+      config.vcs_disk = Some(restarted);
+    });
+    crate::test_store::run_at(
+      &daemon2,
+      0,
+      move || assert_single_message_replay(repo_id, out),
+      patience,
+    );
+    daemon2.stop();
   }
 }
