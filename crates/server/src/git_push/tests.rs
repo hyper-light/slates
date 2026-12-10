@@ -14030,8 +14030,9 @@ fn w13_2_c1_sliced_landing_hostile_predigest_refusals() {
       sections,
     };
 
-    // 1. Non-keyed and `SectionKind::Texts` refused by `section_predigest`.
-    for (idx, kind) in [SectionKind::Texts, SectionKind::Names, SectionKind::Work]
+    // 1. `SectionKind::Texts` and `SectionKind::Work` remain refused by `section_predigest`,
+    // while unkeyed `SectionKind::Names` is accepted (Wave 13.2 `W13.2-C2`).
+    for (idx, kind) in [SectionKind::Texts, SectionKind::Work]
       .into_iter()
       .enumerate()
     {
@@ -14048,6 +14049,7 @@ fn w13_2_c1_sliced_landing_hostile_predigest_refusals() {
         "expected OutOfOrder for {kind:?}, got {err:?}"
       );
     }
+    w13_2_c2_assert_names_predigest_accepted(&handle).await;
 
     // 2. Cross-section context reuse refused before writing to disk.
     let mut open = handle.begin(make_header(10, 2)).await.unwrap();
@@ -14100,6 +14102,22 @@ fn w13_2_c1_sliced_landing_hostile_predigest_refusals() {
     w13_2_c1_assert_abandoned_and_plain_section_refused(&handle).await;
   });
   ts.stop_owner();
+}
+
+/// Helper for `w13_2_c1_sliced_landing_hostile_predigest_refusals`: proves non-vacuously that
+/// unkeyed `SectionKind::Names` is accepted by `SlicedLanding::section_predigest` (`W13.2-C2`).
+async fn w13_2_c2_assert_names_predigest_accepted(handle: &slates_store::owner::StoreHandle) {
+  use slates_store::log::SectionKind;
+
+  let mut open = handle
+    .begin(w13_2_c1_hostile_header(handle, 3))
+    .await
+    .unwrap();
+  let res = open.section_predigest(SectionKind::Names, 1024).await;
+  assert!(
+    res.is_ok(),
+    "expected SectionKind::Names to be accepted by section_predigest, got {res:?}"
+  );
 }
 
 fn w13_2_c1_hostile_header(
