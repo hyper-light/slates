@@ -607,6 +607,120 @@ mod tests {
     );
   }
 
+  /// Line-ending offsets of the three-line test manifest used to check whole-line delta boundaries.
+  #[derive(Clone, Copy)]
+  struct ManifestLineBounds {
+    line_a_end: u32,
+    line_b_end: u32,
+    base_end: u32,
+  }
+
+  /// Encodes `(start, end, data)` test hunks into a raw Mercurial delta byte stream.
+  fn encode_test_hunks(hunks: &[(u32, u32, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &(start, end, data) in hunks {
+      crate::delta::encode_hunk(&crate::delta::Hunk { start, end, data }, &mut out).unwrap();
+    }
+    out
+  }
+
+  /// Runs [`super::rewrites_whole_lines`] over `base`, asserts monotonic byte lookups, and returns
+  /// `(accepted, lookup_count)`.
+  fn check_whole_line_lookups(base: &[u8], delta: &[u8]) -> (bool, usize) {
+    let mut reads = Vec::new();
+    let ok = super::rewrites_whole_lines(
+      |at| {
+        reads.push(at);
+        usize::try_from(at)
+          .ok()
+          .and_then(|index| base.get(index).copied())
+      },
+      delta,
+    );
+    assert!(reads.windows(2).all(|pair| pair[0] <= pair[1]));
+    (ok, reads.len())
+  }
+
+  /// Asserts valid whole-line deltas are accepted with bounded lookup counts (`0`/`1`/`2`).
+  fn assert_valid_whole_line_deltas(base: &[u8], bounds: ManifestLineBounds, one_line: &[u8]) {
+    assert_eq!(check_whole_line_lookups(base, &[]), (true, 0));
+    assert_eq!(
+      check_whole_line_lookups(base, &encode_test_hunks(&[(0, 0, one_line)])),
+      (true, 0)
+    );
+    assert_eq!(
+      check_whole_line_lookups(
+        base,
+        &encode_test_hunks(&[(bounds.line_a_end, bounds.line_a_end, one_line)])
+      ),
+      (true, 1)
+    );
+    assert_eq!(
+      check_whole_line_lookups(
+        base,
+        &encode_test_hunks(&[(bounds.line_a_end, bounds.line_b_end, one_line)])
+      ),
+      (true, 2)
+    );
+    assert_eq!(
+      check_whole_line_lookups(
+        base,
+        &encode_test_hunks(&[(bounds.line_a_end, bounds.line_b_end, b"")])
+      ),
+      (true, 2)
+    );
+    assert_eq!(
+      check_whole_line_lookups(
+        base,
+        &encode_test_hunks(&[(bounds.base_end, bounds.base_end, one_line)])
+      ),
+      (true, 1)
+    );
+  }
+
+  /// Asserts sub-line, unterminated, out-of-order, out-of-bounds, and malformed deltas are refused.
+  fn assert_invalid_whole_line_deltas(base: &[u8], bounds: ManifestLineBounds, one_line: &[u8]) {
+    assert!(
+      !check_whole_line_lookups(
+        base,
+        &encode_test_hunks(&[(1, bounds.line_a_end, one_line)])
+      )
+      .0
+    );
+    assert!(
+      !check_whole_line_lookups(
+        base,
+        &encode_test_hunks(&[(bounds.line_a_end, bounds.line_b_end - 1, one_line)])
+      )
+      .0
+    );
+    assert!(
+      !check_whole_line_lookups(
+        base,
+        &encode_test_hunks(&[(bounds.line_a_end, bounds.line_b_end, b"no-newline")])
+      )
+      .0
+    );
+    assert!(
+      !check_whole_line_lookups(
+        base,
+        &encode_test_hunks(&[
+          (bounds.line_b_end, bounds.base_end, one_line),
+          (bounds.line_a_end, bounds.line_b_end, one_line)
+        ])
+      )
+      .0
+    );
+    assert!(
+      !check_whole_line_lookups(
+        base,
+        &encode_test_hunks(&[(bounds.base_end + 1, bounds.base_end + 1, one_line)])
+      )
+      .0
+    );
+    assert!(!check_whole_line_lookups(base, &[0_u8; 4]).0);
+  }
+
   /// A-997: do check whole-line, empty, boundary-insert, sub-line, unterminated, out-of-order, and
   /// out-of-bounds deltas through the byte-lookup seam. Expect true only for ordered whole-line
   /// deltas, with monotonic queries and at most 0/1/2 lookups per start-insert/mid-insert/replace.
@@ -625,61 +739,19 @@ mod tests {
     )
     .unwrap();
     let base_end = u32::try_from(base.len()).unwrap();
+    let bounds = ManifestLineBounds {
+      line_a_end,
+      line_b_end,
+      base_end,
+    };
     let one_line = [b"x\0".as_slice(), NODE_HEX, b"\n"].concat();
-    let encode = |hunks: &[(u32, u32, &[u8])]| {
-      let mut out = Vec::new();
-      for &(start, end, data) in hunks {
-        crate::delta::encode_hunk(&crate::delta::Hunk { start, end, data }, &mut out).unwrap();
-      }
-      out
-    };
-    let check = |delta: &[u8]| {
-      let mut reads = Vec::new();
-      let ok = super::rewrites_whole_lines(
-        |at| {
-          reads.push(at);
-          usize::try_from(at)
-            .ok()
-            .and_then(|index| base.get(index).copied())
-        },
-        delta,
-      );
-      assert!(reads.windows(2).all(|pair| pair[0] <= pair[1]));
-      (ok, reads.len())
-    };
 
-    assert_eq!(check(&[]), (true, 0));
-    assert_eq!(check(&encode(&[(0, 0, &one_line)])), (true, 0));
-    assert_eq!(
-      check(&encode(&[(line_a_end, line_a_end, &one_line)])),
-      (true, 1)
-    );
-    assert_eq!(
-      check(&encode(&[(line_a_end, line_b_end, &one_line)])),
-      (true, 2)
-    );
-    assert_eq!(check(&encode(&[(line_a_end, line_b_end, b"")])), (true, 2));
-    assert_eq!(
-      check(&encode(&[(base_end, base_end, &one_line)])),
-      (true, 1)
-    );
+    assert_valid_whole_line_deltas(&base, bounds, &one_line);
     assert!(super::rewrites_whole_lines(
       |_| None,
-      &encode(&[(0, 0, &one_line)])
+      &encode_test_hunks(&[(0, 0, &one_line)])
     ));
-
-    assert!(!check(&encode(&[(1, line_a_end, &one_line)])).0);
-    assert!(!check(&encode(&[(line_a_end, line_b_end - 1, &one_line)])).0);
-    assert!(!check(&encode(&[(line_a_end, line_b_end, b"no-newline")])).0);
-    assert!(
-      !check(&encode(&[
-        (line_b_end, base_end, &one_line),
-        (line_a_end, line_b_end, &one_line)
-      ]))
-      .0
-    );
-    assert!(!check(&encode(&[(base_end + 1, base_end + 1, &one_line)])).0);
-    assert!(!check(&[0_u8; 4]).0);
+    assert_invalid_whole_line_deltas(&base, bounds, &one_line);
   }
 
   proptest! {

@@ -12676,6 +12676,169 @@ mod manifest_names_tests {
     }
   }
 
+  /// A pushed wide-hunk whole-line manifest delta fixture over a multi-link base chain.
+  struct WideManifestDeltaFixture {
+    landed: Landed,
+    parent: Made,
+    made: Made,
+    payload: Vec<u8>,
+    wide_delta: Vec<u8>,
+    canonical: Vec<u8>,
+  }
+
+  /// Builds a repository with a multi-link base chain and a push payload carrying a wide whole-line
+  /// manifest delta distinct from `by_lines`'s canonical diff.
+  fn build_wide_manifest_delta_fixture(let_go_base: bool) -> WideManifestDeltaFixture {
+    let mut landed = Landed::new();
+    let (first, tree) = landed.commit((None, &Tree::new()), &AIMED, |_| None);
+    let (parent, mut tree) = landed.commit(
+      (Some(&first), &tree),
+      &[("k0", Some("parent k0\n"))],
+      |text| Some(by_lines(&first, text)),
+    );
+    tree.insert("c", first_of("new c\n"));
+    let target = manifest_text(&tree);
+    let (_, canonical) = by_lines(&parent, &target);
+    let written = [
+      line("c", &first_of("new c\n")),
+      line("d/c", &first_of("another old one\n")),
+    ]
+    .concat();
+    let wide_delta = cut(&parent, &[(("c", 0), ("d/c", line_len("d/c")), written)]);
+    assert_ne!(
+      wide_delta, canonical,
+      "non-vacuity: distinct from Rule 2 diff"
+    );
+    let pushed = crafted(
+      (&parent, &tree),
+      &["c"],
+      &[("c", "new c\n")],
+      wide_delta.clone(),
+    );
+    tree.insert("later", first_of("later\n"));
+    let later_hunks = by_lines(&pushed.made, &manifest_text(&tree)).1;
+    let later_files = [("later", "later\n")];
+    let later = crafted((&pushed.made, &tree), &["later"], &later_files, later_hunks);
+    let payload = changegroup_of(&[&pushed, &later]);
+    let made = pushed.made;
+    if let_go_base {
+      landed.let_go();
+    }
+    WideManifestDeltaFixture {
+      landed,
+      parent,
+      made,
+      payload,
+      wide_delta,
+      canonical,
+    }
+  }
+
+  /// Asserts that letting go of the landed texts and pulling `made` over `parent` serves the
+  /// exact manifest and file revision by delta with zero rebuild.
+  fn assert_wide_manifest_pull_by_delta(
+    landed: &mut Landed,
+    parent: &Made,
+    made: &Made,
+    taken: Taken,
+  ) {
+    landed.let_go();
+    let pulled = landed.pull_of(&[made], &[parent]);
+    assert_eq!(
+      pulled.manifests,
+      [(made.manifest, made.text.clone())],
+      "{taken:?}"
+    );
+    assert_eq!(
+      pulled.files,
+      [(b"c".to_vec(), vec![(first_of("new c\n"), made.node)])],
+      "{taken:?}"
+    );
+    assert_eq!(
+      (pulled.by_delta, pulled.made_whole, pulled.rebuilt),
+      (1, 0, 0),
+      "{taken:?}"
+    );
+  }
+
+  /// Asserts that pushing the wide whole-line delta under `taken` keeps the client's delta verbatim
+  /// (Rule 1) and serves a subsequent let-go pull by delta with zero rebuild.
+  fn assert_manifest_kept_as_sent_on_push(taken: Taken) {
+    let mut fixture = build_wide_manifest_delta_fixture(false);
+    let batches = fixture.landed.push(&fixture.payload, taken);
+    assert_eq!(batches > 0, matches!(taken, Taken::Batched), "{taken:?}");
+    let parent_rev = fixture
+      .landed
+      .index
+      .rev(
+        &fixture.landed.store,
+        Log::Manifest,
+        &fixture.parent.manifest,
+      )
+      .unwrap();
+    let rev = fixture
+      .landed
+      .index
+      .rev(&fixture.landed.store, Log::Manifest, &fixture.made.manifest)
+      .unwrap();
+    let row = fixture
+      .landed
+      .index
+      .revision(&fixture.landed.store, Log::Manifest, rev)
+      .unwrap();
+    assert_eq!(row.base, parent_rev, "{taken:?}");
+    assert_eq!(row.bytes, ContentId::of(&fixture.wide_delta), "{taken:?}");
+    assert_eq!(
+      row.stored,
+      u64::try_from(fixture.wide_delta.len()).unwrap(),
+      "{taken:?}"
+    );
+    assert_wide_manifest_pull_by_delta(&mut fixture.landed, &fixture.parent, &fixture.made, taken);
+  }
+
+  /// Asserts that pushing stepped with the base manifest let go (`Base::Asked`) falls back to
+  /// Rule 2 (`canonical` diff) and still serves exact pulls.
+  fn assert_manifest_falls_back_to_rule2_when_base_let_go() {
+    let mut fixture = build_wide_manifest_delta_fixture(true);
+    let batches = fixture.landed.push(&fixture.payload, Taken::Stepped);
+    assert_eq!(batches, 0);
+    let parent_rev = fixture
+      .landed
+      .index
+      .rev(
+        &fixture.landed.store,
+        Log::Manifest,
+        &fixture.parent.manifest,
+      )
+      .unwrap();
+    let rev = fixture
+      .landed
+      .index
+      .rev(&fixture.landed.store, Log::Manifest, &fixture.made.manifest)
+      .unwrap();
+    let row = fixture
+      .landed
+      .index
+      .revision(&fixture.landed.store, Log::Manifest, rev)
+      .unwrap();
+    assert_eq!(row.base, parent_rev, "Base::Asked falls back to Rule 2");
+    assert_ne!(row.bytes, ContentId::of(&fixture.wide_delta));
+    assert_eq!(row.bytes, ContentId::of(&fixture.canonical));
+    fixture.landed.let_go();
+    let pulled = fixture.landed.pull_of(&[&fixture.made], &[&fixture.parent]);
+    assert_eq!(
+      pulled.manifests,
+      [(fixture.made.manifest, fixture.made.text.clone())]
+    );
+    assert_eq!(
+      pulled.files,
+      [(
+        b"c".to_vec(),
+        vec![(first_of("new c\n"), fixture.made.node)]
+      )]
+    );
+  }
+
   /// A-997 (non-vacuity for streaming Rule 1). Do: push a valid whole-line manifest delta whose
   /// hunk spans an unchanged neighbour line alongside the edited line (distinct from `manifest_diff`
   /// output) over a multi-link delta base chain, stepped and batched, and also stepped with its
@@ -12685,111 +12848,9 @@ mod manifest_names_tests {
   /// (`Diffing`, canonical diff) and still serves exact pulls.
   #[test]
   fn a_streamed_whole_line_manifest_delta_is_kept_as_sent() {
-    let build = |let_go_base: bool| {
-      let mut landed = Landed::new();
-      let (first, tree) = landed.commit((None, &Tree::new()), &AIMED, |_| None);
-      let (parent, mut tree) = landed.commit(
-        (Some(&first), &tree),
-        &[("k0", Some("parent k0\n"))],
-        |text| Some(by_lines(&first, text)),
-      );
-      tree.insert("c", first_of("new c\n"));
-      let target = manifest_text(&tree);
-      let (_, canonical) = by_lines(&parent, &target);
-      let written = [
-        line("c", &first_of("new c\n")),
-        line("d/c", &first_of("another old one\n")),
-      ]
-      .concat();
-      let wide_delta = cut(&parent, &[(("c", 0), ("d/c", line_len("d/c")), written)]);
-      assert_ne!(
-        wide_delta, canonical,
-        "non-vacuity: distinct from Rule 2 diff"
-      );
-      let pushed = crafted(
-        (&parent, &tree),
-        &["c"],
-        &[("c", "new c\n")],
-        wide_delta.clone(),
-      );
-      tree.insert("later", first_of("later\n"));
-      let later_hunks = by_lines(&pushed.made, &manifest_text(&tree)).1;
-      let later_files = [("later", "later\n")];
-      let later = crafted((&pushed.made, &tree), &["later"], &later_files, later_hunks);
-      let payload = changegroup_of(&[&pushed, &later]);
-      let made = pushed.made;
-      if let_go_base {
-        landed.let_go();
-      }
-      (landed, parent, made, payload, wide_delta, canonical)
-    };
-
     for taken in [Taken::Stepped, Taken::Batched] {
-      let (mut landed, parent, made, payload, wide_delta, _) = build(false);
-      let batches = landed.push(&payload, taken);
-      assert_eq!(batches > 0, matches!(taken, Taken::Batched), "{taken:?}");
-      let parent_rev = landed
-        .index
-        .rev(&landed.store, Log::Manifest, &parent.manifest)
-        .unwrap();
-      let rev = landed
-        .index
-        .rev(&landed.store, Log::Manifest, &made.manifest)
-        .unwrap();
-      let row = landed
-        .index
-        .revision(&landed.store, Log::Manifest, rev)
-        .unwrap();
-      assert_eq!(row.base, parent_rev, "{taken:?}");
-      assert_eq!(row.bytes, ContentId::of(&wide_delta), "{taken:?}");
-      assert_eq!(
-        row.stored,
-        u64::try_from(wide_delta.len()).unwrap(),
-        "{taken:?}"
-      );
-      landed.let_go();
-      let pulled = landed.pull_of(&[&made], &[&parent]);
-      assert_eq!(
-        pulled.manifests,
-        [(made.manifest, made.text.clone())],
-        "{taken:?}"
-      );
-      assert_eq!(
-        pulled.files,
-        [(b"c".to_vec(), vec![(first_of("new c\n"), made.node)])],
-        "{taken:?}"
-      );
-      assert_eq!(
-        (pulled.by_delta, pulled.made_whole, pulled.rebuilt),
-        (1, 0, 0),
-        "{taken:?}"
-      );
+      assert_manifest_kept_as_sent_on_push(taken);
     }
-
-    let (mut landed, parent, made, payload, wide_delta, canonical) = build(true);
-    let batches = landed.push(&payload, Taken::Stepped);
-    assert_eq!(batches, 0);
-    let parent_rev = landed
-      .index
-      .rev(&landed.store, Log::Manifest, &parent.manifest)
-      .unwrap();
-    let rev = landed
-      .index
-      .rev(&landed.store, Log::Manifest, &made.manifest)
-      .unwrap();
-    let row = landed
-      .index
-      .revision(&landed.store, Log::Manifest, rev)
-      .unwrap();
-    assert_eq!(row.base, parent_rev, "Base::Asked falls back to Rule 2");
-    assert_ne!(row.bytes, ContentId::of(&wide_delta));
-    assert_eq!(row.bytes, ContentId::of(&canonical));
-    landed.let_go();
-    let pulled = landed.pull_of(&[&made], &[&parent]);
-    assert_eq!(pulled.manifests, [(made.manifest, made.text.clone())]);
-    assert_eq!(
-      pulled.files,
-      [(b"c".to_vec(), vec![(first_of("new c\n"), made.node)])]
-    );
+    assert_manifest_falls_back_to_rule2_when_base_let_go();
   }
 }
