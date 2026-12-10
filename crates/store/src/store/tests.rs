@@ -17066,22 +17066,22 @@ fn assert_r1_blocker2_replace_and_corrupt_scan(store: &mut Store, staging: &Stag
   );
 }
 
+/// Fixture artifacts returned by [`land_raw_text_plan_fixture`].
+struct RawTextPlanFixture {
+  id_a: [u8; 32],
+  raw_a: Vec<u8>,
+  id_b: [u8; 32],
+  raw_b: Vec<u8>,
+  id_empty: [u8; 32],
+  id_delta: [u8; 32],
+  id_chunk: [u8; 32],
+  payload_id: [u8; 32],
+  payload: Vec<u8>,
+}
+
 /// Lands a mixed changeset containing two raw texts sharing one payload, an empty raw text, a
 /// delta text, and a chunk-form text for [`svn_plan_raw_texts_handles_empty_staged_delta_and_seal_checks`].
-fn land_raw_text_plan_fixture(
-  store: &mut Store,
-  repository: u128,
-) -> (
-  [u8; 32],
-  Vec<u8>,
-  [u8; 32],
-  Vec<u8>,
-  [u8; 32],
-  [u8; 32],
-  [u8; 32],
-  [u8; 32],
-  Vec<u8>,
-) {
+fn land_raw_text_plan_fixture(store: &mut Store, repository: u128) -> RawTextPlanFixture {
   let raw_a = pattern_bytes(11_317, 13, 5);
   let raw_b = pattern_bytes(7_919, 29, 9);
   let gap = vec![0xEEu8; 512];
@@ -17187,9 +17187,103 @@ fn land_raw_text_plan_fixture(
       &staging,
     )
     .unwrap();
-  (
-    id_a, raw_a, id_b, raw_b, id_empty, id_delta, id_chunk, payload_id, payload,
+  RawTextPlanFixture {
+    id_a,
+    raw_a,
+    id_b,
+    raw_b,
+    id_empty,
+    id_delta,
+    id_chunk,
+    payload_id,
+    payload,
+  }
+}
+
+/// Verifies `Store::plan_raw_texts` with `need_reader = false` skips FD duplication, matches
+/// `store.seal()`/`durable_end`, redacts `seal` in `Debug`, and classifies all row kinds.
+fn assert_plan_raw_no_reader(
+  store: &mut Store,
+  staging: &Staging,
+  repo: u128,
+  asked: &[[u8; 32]],
+  fixture: &RawTextPlanFixture,
+) {
+  let plan = store.plan_raw_texts(staging, repo, asked, false).unwrap();
+  assert!(plan.reader.is_none());
+  assert_eq!(plan.seal, store.seal());
+  assert_eq!(plan.durable_end, store.log().end());
+  assert!(format!("{plan:?}").contains("[redacted]"));
+  assert_plan_raw_classification(&plan, fixture);
+}
+
+/// Verifies exact raw-span indices/identities and empty/fallback/missing classification on `plan`.
+fn assert_plan_raw_classification(plan: &crate::verify::RawTextPlan, fixture: &RawTextPlanFixture) {
+  assert_eq!(plan.spans.len(), 2);
+  assert_eq!(
+    (plan.spans[0].idx, plan.spans[0].expected_id),
+    (0, fixture.id_a)
+  );
+  assert_eq!(
+    (plan.spans[1].idx, plan.spans[1].expected_id),
+    (5, fixture.id_b)
+  );
+  assert_eq!(plan.empty_indices, vec![1]);
+  assert_eq!(plan.fallback_indices, vec![2, 3]);
+  assert_eq!(plan.missing_indices, vec![4]);
+}
+
+/// Verifies `Store::plan_raw_texts` with `need_reader = true` clones a read-only reader and
+/// coalesced `pread` matches exact raw text bytes.
+fn assert_plan_raw_with_reader(
+  store: &mut Store,
+  staging: &Staging,
+  repo: u128,
+  asked: &[[u8; 32]],
+  fixture: &RawTextPlanFixture,
+) {
+  let plan = store.plan_raw_texts(staging, repo, asked, true).unwrap();
+  let reader = plan
+    .reader
+    .as_ref()
+    .expect("need_reader=true with non-empty spans must clone reader");
+  let runs = crate::verify::coalesce_raw_text_runs(
+    &plan.spans,
+    u64::try_from(PIECE_BYTES).unwrap(),
+    u64::try_from(PIECE_BYTES * 4).unwrap(),
   )
+  .unwrap();
+  assert_eq!(runs.len(), 1, "512 B gap must coalesce into 1 pread run");
+  let mut scratch = Vec::new();
+  crate::verify::read_coalesced_raw_run(reader, plan.durable_end, &runs[0], &mut scratch).unwrap();
+  let off_a_rel = usize::try_from(plan.spans[0].log_offset - runs[0].log_offset).unwrap();
+  let off_b_rel = usize::try_from(plan.spans[1].log_offset - runs[0].log_offset).unwrap();
+  assert_eq!(
+    &scratch[off_a_rel..off_a_rel + fixture.raw_a.len()],
+    fixture.raw_a.as_slice()
+  );
+  assert_eq!(
+    &scratch[off_b_rel..off_b_rel + fixture.raw_b.len()],
+    fixture.raw_b.as_slice()
+  );
+}
+
+/// Verifies staged payloads route raw texts to `fallback_indices` and suppress reader cloning.
+fn assert_plan_raw_staged(
+  store: &mut Store,
+  repo: u128,
+  asked: &[[u8; 32]],
+  fixture: &RawTextPlanFixture,
+) {
+  let mut staged = Staging::new(fixture.payload.len().saturating_mul(2));
+  let staged_id = staged.stage(fixture.payload.clone()).unwrap();
+  assert_eq!(staged_id, fixture.payload_id);
+  let plan_staged = store.plan_raw_texts(&staged, repo, asked, true).unwrap();
+  assert!(plan_staged.spans.is_empty());
+  assert!(plan_staged.reader.is_none());
+  assert!(plan_staged.empty_indices.is_empty());
+  assert_eq!(plan_staged.fallback_indices, vec![0, 1, 2, 3, 5]);
+  assert_eq!(plan_staged.missing_indices, vec![4]);
 }
 
 /// W13.2-D3a (`A-998`): Do: call `Store::plan_raw_texts` across two raw texts sharing one payload,
@@ -17206,78 +17300,27 @@ fn svn_plan_raw_texts_handles_empty_staged_delta_and_seal_checks() {
   let dir = ScratchDir::new("plan-raw-texts");
   let mut store = open_store(dir.path());
   let repo = 42u128;
-  let (id_a, raw_a, id_b, raw_b, id_empty, id_delta, id_chunk, payload_id, payload) =
-    land_raw_text_plan_fixture(&mut store, repo);
+  let fixture = land_raw_text_plan_fixture(&mut store, repo);
   let id_missing = [0xAAu8; 32];
-  let asked = [id_a, id_empty, id_delta, id_chunk, id_missing, id_b];
+  let asked = [
+    fixture.id_a,
+    fixture.id_empty,
+    fixture.id_delta,
+    fixture.id_chunk,
+    id_missing,
+    fixture.id_b,
+  ];
   let empty_staging = Staging::new(0);
-
-  // 1. need_reader = false: zero FD duplication; exact classification & seal match.
-  let plan_no_reader = store
-    .plan_raw_texts(&empty_staging, repo, &asked, false)
-    .unwrap();
-  assert!(plan_no_reader.reader.is_none());
-  assert_eq!(plan_no_reader.seal, store.seal());
-  assert_eq!(plan_no_reader.durable_end, store.log().end());
-  assert!(format!("{plan_no_reader:?}").contains("[redacted]"));
-  assert_eq!(plan_no_reader.spans.len(), 2);
-  assert_eq!(plan_no_reader.spans[0].idx, 0);
-  assert_eq!(plan_no_reader.spans[0].expected_id, id_a);
-  assert_eq!(plan_no_reader.spans[1].idx, 5);
-  assert_eq!(plan_no_reader.spans[1].expected_id, id_b);
-  assert_eq!(plan_no_reader.empty_indices, vec![1]);
-  assert_eq!(plan_no_reader.fallback_indices, vec![2, 3]);
-  assert_eq!(plan_no_reader.missing_indices, vec![4]);
-
-  // 2. need_reader = true: clones reader and coalesced pread verifies exact bytes.
-  let plan_with_reader = store
-    .plan_raw_texts(&empty_staging, repo, &asked, true)
-    .unwrap();
-  let reader = plan_with_reader
-    .reader
-    .as_ref()
-    .expect("need_reader=true with non-empty spans must clone reader");
-  let runs = crate::verify::coalesce_raw_text_runs(
-    &plan_with_reader.spans,
-    u64::try_from(PIECE_BYTES).unwrap(),
-    u64::try_from(PIECE_BYTES * 4).unwrap(),
-  )
-  .unwrap();
-  assert_eq!(runs.len(), 1, "512 B gap must coalesce into 1 pread run");
-  let mut scratch = Vec::new();
-  crate::verify::read_coalesced_raw_run(
-    reader,
-    plan_with_reader.durable_end,
-    &runs[0],
-    &mut scratch,
-  )
-  .unwrap();
-  let off_a_rel =
-    usize::try_from(plan_with_reader.spans[0].log_offset - runs[0].log_offset).unwrap();
-  let off_b_rel =
-    usize::try_from(plan_with_reader.spans[1].log_offset - runs[0].log_offset).unwrap();
-  assert_eq!(
-    &scratch[off_a_rel..off_a_rel + raw_a.len()],
-    raw_a.as_slice()
+  assert_plan_raw_no_reader(&mut store, &empty_staging, repo, &asked, &fixture);
+  assert_plan_raw_with_reader(&mut store, &empty_staging, repo, &asked, &fixture);
+  assert_plan_raw_staged(&mut store, repo, &asked, &fixture);
+  assert_plan_raw_texts_malformed_rows(
+    &mut store,
+    &empty_staging,
+    repo,
+    fixture.id_a,
+    fixture.id_empty,
   );
-  assert_eq!(
-    &scratch[off_b_rel..off_b_rel + raw_b.len()],
-    raw_b.as_slice()
-  );
-
-  // 3. Staged payload routes raw texts to fallback_indices (and reader stays None even when requested).
-  let mut staged = Staging::new(payload.len().saturating_mul(2));
-  let staged_id = staged.stage(payload).unwrap();
-  assert_eq!(staged_id, payload_id);
-  let plan_staged = store.plan_raw_texts(&staged, repo, &asked, true).unwrap();
-  assert!(plan_staged.spans.is_empty());
-  assert!(plan_staged.reader.is_none());
-  assert!(plan_staged.empty_indices.is_empty());
-  assert_eq!(plan_staged.fallback_indices, vec![0, 1, 2, 3, 5]);
-  assert_eq!(plan_staged.missing_indices, vec![4]);
-
-  // 4. Forged empty identity & place.len != row.len refuse cleanly.
-  assert_plan_raw_texts_malformed_rows(&mut store, &empty_staging, repo, id_a, id_empty);
 }
 
 /// Builds a 49-byte `T` row key `[b'T', repo_be_16, identity_32]` for test row tampering.
@@ -17340,4 +17383,157 @@ fn assert_plan_raw_texts_malformed_rows(
     ),
     "forged empty identity must return Corrupt, got {err_empty:?}"
   );
+}
+
+/// Lands one whole raw text at `sequence` on `path` and returns its BLAKE3 identity.
+fn land_whole_raw_text(
+  store: &mut Store,
+  repo: u128,
+  sequence: u64,
+  path: &[u8],
+  bytes: &[u8],
+) -> [u8; 32] {
+  let id = *blake3::hash(bytes).as_bytes();
+  let len = u64::try_from(bytes.len()).unwrap();
+  let sec = texts::encode(&[TextEntry {
+    path: path.to_vec(),
+    tool_id: Vec::new(),
+    text: id,
+    len,
+    base: None,
+    place: Place {
+      payload: id,
+      offset: 0,
+      len,
+    },
+    form: texts::Form::Raw,
+  }]);
+  let staging = Staging::new(0);
+  store
+    .land(
+      Header {
+        tool: Tool::Subversion,
+        repository: repo,
+        sequence,
+        judged_over: sequence.saturating_sub(1),
+        grant: store.grant().id,
+        work: sequence,
+        time_ns: sequence,
+        sections: 0,
+      },
+      &[
+        (SectionKind::Record, Contents::Bytes(b"svn-rev")),
+        (SectionKind::Payload, Contents::Bytes(bytes)),
+        (SectionKind::Texts, Contents::Bytes(&sec)),
+      ],
+      &staging,
+    )
+    .unwrap();
+  id
+}
+
+/// Reads each `(id, expected)` text via `Store::text_whole` and asserts exact byte parity.
+fn assert_whole_reads_match(
+  store: &mut Store,
+  staging: &Staging,
+  repo: u128,
+  items: &[(&[u8; 32], &[u8])],
+  cache: &mut TextCache,
+) {
+  for &(id, expected) in items {
+    let got = store.text_whole(staging, repo, id, cache).unwrap().unwrap();
+    assert_eq!(got, expected);
+  }
+}
+
+/// Asserts that `cache.reserved_bytes() <= cache.bound()`.
+fn assert_cache_within_bound(cache: &TextCache, context: &str) {
+  assert!(
+    cache.reserved_bytes() <= cache.bound(),
+    "{context}: reserved {} past bound {}",
+    cache.reserved_bytes(),
+    cache.bound()
+  );
+}
+
+/// C6 regression (`W13.2-D3a` blind review): Do: land a 2.6 MiB file (dedicated `whole` chunk
+/// `>= slates_mem::large::floor()`) plus small files that append newer chunks, walk the 2.6 MiB
+/// file with `Store::text_slice`, interleave reads of the small files so the dedicated chunk sits
+/// at the oldest slot (and behind multiple newer chunks), then read the final slice via
+/// `text_slice` and re-read via `text_whole`.
+/// Expect: every `text_slice` and `text_whole` call returns the exact bytes (never `Err(BadRow)`
+/// from `TextCache::read` self-evicting the dedicated chunk), and `cache.reserved_bytes() <=
+/// cache.bound()` holds after every finished read.
+#[test]
+fn text_cache_read_dedicated_chunk_does_not_self_evict_on_finish() {
+  let dir = ScratchDir::new("text-cache-dedicated-self-evict");
+  let mut store = open_store(dir.path());
+  let repo = 77u128;
+  let big_len = slates_mem::large::floor()
+    .saturating_mul(2)
+    .saturating_add(500_000);
+  let big = pattern_bytes(big_len, 41, 7);
+  let big_id = land_whole_raw_text(&mut store, repo, 1, b"big.bin", &big);
+  let small_len = slates_mem::large::floor() / 3 + 1;
+  let small_a = pattern_bytes(small_len, 17, 3);
+  let small_b = pattern_bytes(small_len, 19, 5);
+  let small_c = pattern_bytes(small_len, 23, 11);
+  let small_d = pattern_bytes(small_len, 29, 13);
+  let id_a = land_whole_raw_text(&mut store, repo, 2, b"s_a.bin", &small_a);
+  let id_b = land_whole_raw_text(&mut store, repo, 3, b"s_b.bin", &small_b);
+  let id_c = land_whole_raw_text(&mut store, repo, 4, b"s_c.bin", &small_c);
+  let id_d = land_whole_raw_text(&mut store, repo, 5, b"s_d.bin", &small_d);
+  let staging = Staging::new(0);
+  let mut cache = TextCache::for_reads(4);
+  let slice_len = 102_400u64;
+
+  // 1. Begin walk on `big`, then read second slice so `big` lives in a dedicated chunk.
+  let first = store
+    .text_slice(&staging, repo, (&big_id, 0, slice_len), &mut cache)
+    .unwrap()
+    .unwrap();
+  assert_eq!(first, &big[..102_400]);
+  let second = store
+    .text_slice(&staging, repo, (&big_id, slice_len, slice_len), &mut cache)
+    .unwrap()
+    .unwrap();
+  assert_eq!(second, &big[102_400..204_800]);
+  assert!(
+    cache.get(&big_id).is_some(),
+    "non-vacuity: big text must be cached in a dedicated chunk before small reads"
+  );
+
+  // 2. Append one newer small chunk behind `big`, then finish `big` via `text_slice`.
+  assert_whole_reads_match(&mut store, &staging, repo, &[(&id_a, &small_a)], &mut cache);
+  let tail_off = u64::try_from(big_len - 50_000).unwrap();
+  let tail = store
+    .text_slice(&staging, repo, (&big_id, tail_off, slice_len), &mut cache)
+    .expect("finishing a dedicated-chunk text_slice must never self-evict with BadRow")
+    .unwrap();
+  assert_eq!(tail, &big[big_len - 50_000..]);
+  assert_cache_within_bound(&cache, "after finishing text_slice walk");
+
+  // 3. Re-walk `big`, append multiple newer chunks behind it, then finish via `text_whole`.
+  let _ = store
+    .text_slice(&staging, repo, (&big_id, 0, slice_len), &mut cache)
+    .unwrap()
+    .unwrap();
+  assert_whole_reads_match(
+    &mut store,
+    &staging,
+    repo,
+    &[
+      (&id_a, &small_a),
+      (&id_b, &small_b),
+      (&id_c, &small_c),
+      (&id_d, &small_d),
+    ],
+    &mut cache,
+  );
+  let whole = store
+    .text_whole(&staging, repo, &big_id, &mut cache)
+    .expect("text_whole on dedicated chunk behind newer chunks must never self-evict")
+    .unwrap();
+  assert_eq!(whole, big.as_slice());
+  assert_cache_within_bound(&cache, "after text_whole");
 }

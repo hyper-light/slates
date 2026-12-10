@@ -51,9 +51,9 @@ use crate::vcs_store::parallel_read::{
   BatchCancelHandle, HelperCancelGuard, InFlightBatchGuard, ParallelReadBudget, ShardBudgetGuard,
 };
 use crate::vcs_store::svn_texts::{
-  self, ActiveWaveReaders, FusedPlanBudget, FusedWorkerError, FusedWorkerResult, FusedWorkerTask,
-  LoadBatchError, ParkedRawReader, PlannedFusedTexts, SVN_FUSED_RAW_BYTES, SVN_FUSED_WAVES,
-  SVN_OVERLAPPED_WAVES, SVN_READER_REUSES, SvnPrefetch, SvnView, WorkerRawSpan,
+  self, ActiveWaveReaders, FusedWorkerError, FusedWorkerResult, FusedWorkerTask, LoadBatchError,
+  ParkedRawReader, PlannedFusedTexts, SVN_FUSED_RAW_BYTES, SVN_FUSED_WAVES, SVN_OVERLAPPED_WAVES,
+  SVN_READER_REUSES, SvnPrefetch, SvnView, WorkerRawSpan,
 };
 use crate::vcs_store::svn_view::{FetchedPiece, SvnHold, hold_in, lend_in};
 
@@ -588,9 +588,8 @@ type FusedWaveFuture = Pin<Box<dyn Future<Output = Vec<FusedWorkerResult>>>>;
 enum PendingFusedState {
   /// Still running across `BulkPool` helper threads.
   InFlight(FusedWaveFuture),
-  /// Already completed while Wave `N` experienced TCP write backpressure; extra worker
-  /// `ParkedRawReader`s (`results[1..]`) were stripped immediately on transition so stalled
-  /// clients hold at most ONE base FD.
+  /// Already completed while Wave `N` was launched or stalled on TCP backpressure; readers are
+  /// stripped immediately (`0` FDs held on TCP stall).
   Ready(Vec<FusedWorkerResult>),
 }
 
@@ -620,8 +619,7 @@ struct FusedWaveMeta {
 struct PendingFusedWave {
   state: PendingFusedState,
   in_flight: InFlightBatchGuard,
-  _plan_budget: FusedPlanBudget,
-  meta: FusedWaveMeta,
+  meta: Box<FusedWaveMeta>,
 }
 
 /// Completed fused wave ready to stream to `TcpStream` while Wave `N+1` overlaps.
@@ -629,7 +627,7 @@ struct ReadyFusedWave {
   wire_slabs: Vec<Vec<u8>>,
   total_len: usize,
   wave_budget: ShardBudgetGuard,
-  meta: FusedWaveMeta,
+  meta: Box<FusedWaveMeta>,
 }
 
 /// Previously collected wave deferred without losing ops when Wave `N+1` overlap could not fit
@@ -653,7 +651,7 @@ struct FusedStreamState {
 /// Outcome of preparing and executing one fused wave before socket write.
 enum WaveStepOutcome {
   /// Fused wire slabs are ready to drain to `stream` (and overlap Wave `N+1`).
-  Ready(ReadyFusedWave),
+  Ready(Box<ReadyFusedWave>),
   /// Wave degraded cleanly to bounded piecewise streaming and already finished sending.
   PiecewiseSent(FusedControlTail),
   /// Terminal drive outcome (policy denial, store failure, I/O error, or client abort).
@@ -767,16 +765,16 @@ async fn stream_one_fused_turn(
     WaveStepOutcome::PiecewiseSent(tail) => tail,
     WaveStepOutcome::Ready(ready) => {
       let tail = control_tail_of(&ready.meta);
-      let wrote = overlap_and_drain_ready_wave(
+      if let Err(outcome) = overlap_and_drain_ready_wave(
         stream,
         conversation,
         (repo_id, target_path, drive, encoder),
-        ready,
+        *ready,
         (out, prefetch, state),
       )
-      .await;
-      if !wrote {
-        return Some(DriveOutcome::IoFailed);
+      .await
+      {
+        return Some(outcome);
       }
       tail
     }
@@ -812,9 +810,10 @@ fn can_overlap_next_wave(ready: &ReadyFusedWave, drive: &Drive, state: &FusedStr
     && crate::bulk_pool::worker_count() > 0
 }
 
-/// Launches Wave `N+1` strictly BEFORE draining `ready` (Wave `N`) to `stream`, immediately
-/// releasing extra worker `FdPermit`s whenever no next wave is launched (and releasing ALL permits
-/// on a final wave), then drains Wave `N`'s wire slabs while polling Wave `N+1` on TCP stall.
+/// Launches Wave `N+1` strictly BEFORE draining `ready` (Wave `N`) to `stream`, re-verifies Wave
+/// `N` live authz AFTER the async Wave `N+1` launch returns and BEFORE writing a single byte of
+/// Wave `N` (C1 / A-947), immediately releases extra worker `FdPermit`s (and ALL permits on a
+/// final wave or TCP backpressure stall, C2), then drains Wave `N`'s wire slabs.
 async fn overlap_and_drain_ready_wave(
   stream: &TcpStream,
   conversation: &mut Conversation,
@@ -825,7 +824,7 @@ async fn overlap_and_drain_ready_wave(
     &mut Option<SvnPrefetch>,
     &mut FusedStreamState,
   ),
-) -> bool {
+) -> Result<(), DriveOutcome> {
   let is_final = ready.meta.closed_edit || ready.meta.aborted.is_some() || drive.is_ended();
   if can_overlap_next_wave(&ready, drive, state) {
     try_launch_overlapped_next_wave(
@@ -835,6 +834,19 @@ async fn overlap_and_drain_ready_wave(
       state,
     )
     .await;
+  }
+  if !verify_batch_still_readable(
+    conversation,
+    (target_path, ready.meta.batch_version),
+    encoder,
+    &ready.meta.authz_paths,
+    prefetch,
+  ) {
+    state.pending_wave = None;
+    state.queued_batch = None;
+    state.active_readers.clear();
+    drop(ready);
+    return Err(send_abort_edit(stream, out, prefetch, Some(not_authorized_failure())).await);
   }
   if is_final {
     state.active_readers.clear();
@@ -846,11 +858,15 @@ async fn overlap_and_drain_ready_wave(
     ready.wire_slabs,
     ready.total_len,
     out,
-    (&mut state.pending_wave, prefetch),
+    (&mut state.pending_wave, &mut state.active_readers, prefetch),
   )
   .await;
   drop(ready.wave_budget);
-  wrote
+  if wrote {
+    Ok(())
+  } else {
+    Err(DriveOutcome::IoFailed)
+  }
 }
 
 /// Collects (or dequeues) Wave `N`, plans exact raw text spans, and executes ONE fused pass
@@ -976,9 +992,9 @@ async fn execute_sync_fused_batch(
     PreparedWave::StoreFailed => return WaveStepOutcome::Stop(DriveOutcome::StoreFailed),
   };
   let (tasks, in_flight, meta) = prepared;
+  drop(plan_budget);
   let results = run_fused_tasks_unified(tasks).await;
   count_since(ANSWER_NS, encoded_began);
-  drop(plan_budget);
   finalize_fused_results(
     stream,
     conversation,
@@ -1043,14 +1059,12 @@ async fn harvest_overlapped_wave(
   let PendingFusedWave {
     state,
     in_flight,
-    _plan_budget,
     meta,
   } = pending;
   let results = match state {
     PendingFusedState::Ready(results) => results,
     PendingFusedState::InFlight(fut) => fut.await,
   };
-  drop(_plan_budget);
   let early = check_early_client_bytes(stream, conversation);
   if matches!(early, EarlyClient::Closed) {
     return WaveStepOutcome::Stop(DriveOutcome::IoFailed);
@@ -1079,7 +1093,11 @@ async fn finalize_fused_results(
   stream: &TcpStream,
   conversation: &mut Conversation,
   (target_path, encoder): (&str, &RaSvnDriveEncoder),
-  (results, in_flight, meta): (Vec<FusedWorkerResult>, InFlightBatchGuard, FusedWaveMeta),
+  (results, in_flight, meta): (
+    Vec<FusedWorkerResult>,
+    InFlightBatchGuard,
+    Box<FusedWaveMeta>,
+  ),
   (out, prefetch, active_readers): (
     &mut Vec<u8>,
     &mut Option<SvnPrefetch>,
@@ -1117,7 +1135,6 @@ async fn finalize_fused_results(
   if excess > 0 {
     wave_budget.release_part(excess);
   }
-  record_fused_wave_counters(&meta, raw_bytes);
   if !verify_batch_still_readable(
     conversation,
     (target_path, meta.batch_version),
@@ -1132,12 +1149,13 @@ async fn finalize_fused_results(
       send_abort_edit(stream, out, prefetch, Some(not_authorized_failure())).await,
     );
   }
-  WaveStepOutcome::Ready(ReadyFusedWave {
+  record_fused_wave_counters(&meta, raw_bytes);
+  WaveStepOutcome::Ready(Box::new(ReadyFusedWave {
     wire_slabs: slabs,
     total_len,
     wave_budget,
     meta,
-  })
+  }))
 }
 
 /// Aggregates worker outputs in exact `0..N` order, extracting returned readers and first error.
@@ -1230,6 +1248,7 @@ async fn try_launch_overlapped_next_wave(
   let Some(mut next_batch) =
     collect_one_fused_batch(conversation, (repo_id, drive, encoder), false)
   else {
+    state.deferred_store_failed = true;
     return;
   };
   state.wave_index = state.wave_index.saturating_add(1);
@@ -1277,6 +1296,19 @@ async fn try_launch_overlapped_next_wave(
       return;
     }
   };
+  drop(plan_budget);
+  launch_and_poll_overlapped_wave(tasks, in_flight, meta, state).await;
+}
+
+/// Dispatches `tasks` onto `BulkPool`, polls once to start helpers immediately, strips extra
+/// worker readers if the wave already finished `Ready` on its first poll, and stores
+/// `PendingFusedWave` in `state`.
+async fn launch_and_poll_overlapped_wave(
+  tasks: Vec<FusedWorkerTask>,
+  in_flight: InFlightBatchGuard,
+  meta: Box<FusedWaveMeta>,
+  state: &mut FusedStreamState,
+) {
   let mut fut: FusedWaveFuture = Box::pin(crate::bulk_pool::run_batch(
     tasks,
     svn_texts::execute_fused_worker_chunk,
@@ -1289,13 +1321,17 @@ async fn try_launch_overlapped_next_wave(
   })
   .await;
   let pending_state = match immediate {
-    Some(results) => PendingFusedState::Ready(results),
+    Some(mut results) => {
+      for extra in results.iter_mut().skip(1) {
+        extra.reader = None;
+      }
+      PendingFusedState::Ready(results)
+    }
     None => PendingFusedState::InFlight(fut),
   };
   state.pending_wave = Some(PendingFusedWave {
     state: pending_state,
     in_flight,
-    _plan_budget: plan_budget,
     meta,
   });
   let _ = crate::state::with_state(|s| s.count(SVN_OVERLAPPED_WAVES, 1));
@@ -1303,7 +1339,7 @@ async fn try_launch_overlapped_next_wave(
 
 /// Result of partitioning and budget-charging one fused wave into [`FusedWorkerTask`]s.
 enum PreparedWave {
-  Tasks(Vec<FusedWorkerTask>, InFlightBatchGuard, FusedWaveMeta),
+  Tasks(Vec<FusedWorkerTask>, InFlightBatchGuard, Box<FusedWaveMeta>),
   Budget(BatchAuthzPaths),
   StoreFailed,
 }
@@ -1393,7 +1429,7 @@ fn prepare_fused_wave_tasks(
   PreparedWave::Tasks(
     tasks,
     InFlightBatchGuard::new(wave_budget, cancel_handle),
-    meta,
+    Box::new(meta),
   )
 }
 
@@ -1510,15 +1546,14 @@ fn build_one_chunk_layout(
     };
     if planned.raw_spans.contains_key(&id) {
       span_groups.entry(id).or_default().push(op_idx);
-    } else if let Some(bytes) = planned.inline_texts.get(&id).cloned() {
+    } else {
+      let bytes = planned.inline_texts.get(&id).cloned()?;
       inline_bytes = inline_bytes.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
       inline_op_texts.push((op_idx, bytes));
-    } else {
-      return None;
     }
   }
   let (raw_spans, target_ops, scratch_bound) =
-    flatten_chunk_raw_spans(span_groups, &planned.raw_spans, max_run_bytes);
+    flatten_chunk_raw_spans(span_groups, &planned.raw_spans, max_run_bytes)?;
   Some(ChunkLayout {
     ops,
     op_ranges,
@@ -1551,17 +1586,16 @@ fn compute_chunk_op_ranges(
   Some((ranges, cursor))
 }
 
-/// Flattens grouped raw span targets into contiguous `(raw_spans, target_ops)` vectors and
-/// computes the mathematically sound upper bound on worker coalesced `scratch` bytes.
+/// Flattens grouped raw span targets into offset-sorted `(raw_spans, target_ops)` vectors and
+/// computes the exact maximum coalesced `pread` scratch buffer length (`W13.2-D3a` C5, matching
+/// [`svn_texts::execute_fused_worker_chunk`]).
 fn flatten_chunk_raw_spans(
   span_groups: BTreeMap<ContentIdentity, Vec<usize>>,
   all_spans: &BTreeMap<ContentIdentity, slates_store::verify::RawTextSpan>,
   max_run_bytes: u64,
-) -> (Vec<WorkerRawSpan>, Vec<usize>, u64) {
+) -> Option<(Vec<WorkerRawSpan>, Vec<usize>, u64)> {
   let mut raw_spans = Vec::with_capacity(span_groups.len());
   let mut target_ops = Vec::new();
-  let mut max_single = 0u64;
-  let mut sum_lens = 0u64;
   for (id, ops_for_id) in span_groups {
     let Some(&span) = all_spans.get(&id) else {
       continue;
@@ -1569,24 +1603,24 @@ fn flatten_chunk_raw_spans(
     let start = target_ops.len();
     target_ops.extend(ops_for_id);
     let end = target_ops.len();
-    max_single = max_single.max(span.len);
-    sum_lens = sum_lens.saturating_add(span.len);
     raw_spans.push(WorkerRawSpan {
       span,
       targets_start: start,
       targets_end: end,
     });
   }
-  let piece = u64::try_from(slates_store::store::PIECE_BYTES).unwrap_or(u64::MAX);
-  let gap_slack = u64::try_from(raw_spans.len().saturating_sub(1))
-    .unwrap_or(u64::MAX)
-    .saturating_mul(piece);
-  let scratch_bound = if raw_spans.is_empty() {
-    0
-  } else {
-    max_single.max(max_run_bytes.min(sum_lens.saturating_add(gap_slack)))
-  };
-  (raw_spans, target_ops, scratch_bound)
+  if raw_spans.is_empty() {
+    return Some((raw_spans, target_ops, 0));
+  }
+  raw_spans.sort_unstable_by_key(|entry| (entry.span.log_offset, entry.span.len));
+  let plain_spans: Vec<slates_store::verify::RawTextSpan> =
+    raw_spans.iter().map(|entry| entry.span).collect();
+  let max_gap = u64::try_from(slates_store::store::PIECE_BYTES).unwrap_or(u64::MAX);
+  let runs =
+    slates_store::verify::coalesce_raw_text_runs(&plain_spans, max_gap, max_run_bytes).ok()?;
+  let max_scratch = runs.iter().map(|run| run.read_len).max().unwrap_or(0);
+  let scratch_bound = u64::try_from(max_scratch).unwrap_or(u64::MAX);
+  Some((raw_spans, target_ops, scratch_bound))
 }
 
 /// Pairs each [`ChunkLayout`] with its optional [`ParkedRawReader`] and [`HelperCancelGuard`].
@@ -2150,14 +2184,18 @@ fn encode_resident_window_step(
 }
 
 /// Streams encoded `wire_slabs` to `stream`, coalescing only tiny multi-slab batches within
-/// `copy_slice_bytes` and polling `pending_wave` on TCP write backpressure so finished Wave `N+1`
-/// extra worker `FdPermit`s drop immediately if a slow client stalls.
+/// `copy_slice_bytes` and releasing ALL `FdPermit`s (including the base permit, `0` FDs held)
+/// whenever TCP write backpressure parks `stream.write_all` (`W13.2-D3a` C2).
 async fn write_wire_slabs_overlapped(
   stream: &TcpStream,
   wire_slabs: Vec<Vec<u8>>,
   total_len: usize,
   out: &mut Vec<u8>,
-  (pending_wave, prefetch): (&mut Option<PendingFusedWave>, &mut Option<SvnPrefetch>),
+  (pending_wave, active_readers, prefetch): (
+    &mut Option<PendingFusedWave>,
+    &mut ActiveWaveReaders,
+    &mut Option<SvnPrefetch>,
+  ),
 ) -> bool {
   if total_len == 0 {
     return true;
@@ -2170,27 +2208,32 @@ async fn write_wire_slabs_overlapped(
     for slab in wire_slabs {
       out.extend_from_slice(&slab);
     }
-    let ok = write_bytes_overlapped(stream, out, pending_wave, prefetch).await;
+    let ok = write_bytes_overlapped(stream, out, (pending_wave, active_readers, prefetch)).await;
     out.clear();
     return ok;
   }
   for slab in wire_slabs {
-    if !slab.is_empty() && !write_bytes_overlapped(stream, &slab, pending_wave, prefetch).await {
+    if !slab.is_empty()
+      && !write_bytes_overlapped(stream, &slab, (pending_wave, active_readers, prefetch)).await
+    {
       return false;
     }
   }
   true
 }
 
-/// Writes `bytes` to `stream` (counting `WRITE_WAIT_NS`), polling `write_fut` first and polling
-/// `pending_wave` whenever `stream.write_all` parks (`Poll::Pending`). If Wave `N+1` completes
-/// during TCP backpressure, strips and drops all extra worker `ParkedRawReader`s (`results[1..]`)
-/// immediately so stalled clients never hold more than 1 base `FdPermit`.
+/// Writes `bytes` to `stream` (counting `WRITE_WAIT_NS`), polling `write_fut` first and releasing
+/// ALL `FdPermit`s (`active_readers.clear()` and every finished Wave `N+1` reader including the
+/// base reader) whenever `stream.write_all` parks (`Poll::Pending`), so stalled clients hold `0`
+/// FDs (`W13.2-D3a` C2).
 async fn write_bytes_overlapped(
   stream: &TcpStream,
   bytes: &[u8],
-  pending_wave: &mut Option<PendingFusedWave>,
-  prefetch: &mut Option<SvnPrefetch>,
+  (pending_wave, active_readers, prefetch): (
+    &mut Option<PendingFusedWave>,
+    &mut ActiveWaveReaders,
+    &mut Option<SvnPrefetch>,
+  ),
 ) -> bool {
   let writing = now_ns();
   let mut write_fut = std::pin::pin!(stream.write_all(bytes));
@@ -2203,7 +2246,7 @@ async fn write_bytes_overlapped(
     match write_fut.as_mut().poll(cx) {
       core::task::Poll::Ready(res) => core::task::Poll::Ready(res),
       core::task::Poll::Pending => {
-        poll_pending_wave_on_stall(pending_wave, cx);
+        poll_pending_wave_on_stall(pending_wave, active_readers, cx);
         core::task::Poll::Pending
       }
     }
@@ -2214,24 +2257,32 @@ async fn write_bytes_overlapped(
   wrote
 }
 
-/// Polls an in-flight overlapped Wave `N+1` while Wave `N` is stalled on TCP backpressure: if
-/// Wave `N+1` resolves, immediately drops all extra worker `ParkedRawReader`s (`results[1..]`) so
-/// stalled slow clients release extra `FdPermit`s back to the server pool right away.
+/// Releases ALL held `FdPermit`s (`active_readers.clear()` and every `ParkedRawReader` on
+/// `pending_wave` once Wave `N+1` finishes) while Wave `N` is stalled on TCP backpressure, so
+/// stalled slow clients hold `0` FDs (`W13.2-D3a` C2).
 fn poll_pending_wave_on_stall(
   pending_wave: &mut Option<PendingFusedWave>,
+  active_readers: &mut ActiveWaveReaders,
   cx: &mut core::task::Context<'_>,
 ) {
+  active_readers.clear();
   let Some(pending) = pending_wave.as_mut() else {
     return;
   };
-  let PendingFusedState::InFlight(fut) = &mut pending.state else {
-    return;
-  };
-  if let core::task::Poll::Ready(mut results) = fut.as_mut().poll(cx) {
-    for extra in results.iter_mut().skip(1) {
-      extra.reader = None;
+  match &mut pending.state {
+    PendingFusedState::Ready(results) => {
+      for res in results.iter_mut() {
+        res.reader = None;
+      }
     }
-    pending.state = PendingFusedState::Ready(results);
+    PendingFusedState::InFlight(fut) => {
+      if let core::task::Poll::Ready(mut results) = fut.as_mut().poll(cx) {
+        for res in &mut results {
+          res.reader = None;
+        }
+        pending.state = PendingFusedState::Ready(results);
+      }
+    }
   }
 }
 
@@ -3082,13 +3133,278 @@ mod tests {
     );
   }
 
-  /// W13.2-D3a (`A-998`) stalled-TCP & mid-wave cancel resource hygiene test.
-  /// Do: stream a multi-wave fused checkout across 4 `BulkPool` helpers to a stalled loopback
-  /// client (small socket buffer, client never reads), let Wave 2 finish on helpers while Wave 1
-  /// parks on TCP backpressure, verify extra worker `FdPermit`s drop immediately (`<= 1` FD held
-  /// while stalled!), then drop the future mid-flight and reclaim settled cancellations.
-  /// Expect: extra worker `FdPermit`s release while stalled (`<= 1`), and after cancel BOTH
-  /// `FdPermit` count (`== 0`) and `ShardBudget` (`== budget_before`) return to exact baseline.
+  /// Standard test `Limits` and `(ClientCapabilities, (Version, Compression))` tuple.
+  fn test_svn_caps() -> (Limits, ClientCapabilities, (Version, Compression)) {
+    (
+      Limits {
+        item_bytes: 64 * 1024,
+        report_room: 64 * 1024,
+        most_open: 256,
+      },
+      ClientCapabilities {
+        svndiff1: false,
+        accepts_svndiff2: false,
+        absent_entries: true,
+        depth: true,
+        mergeinfo: true,
+        log_revprops: true,
+      },
+      (Version::Zero, Compression::Stored),
+    )
+  }
+
+  /// Waits for background shard budget changes (committed-image cut) to settle.
+  async fn settle_shard_budget() -> u64 {
+    let mut prev = shard_unreserved_budget();
+    for _ in 0..50 {
+      let _ = slates_rt::futures::sleep(2_000_000).await;
+      let now = shard_unreserved_budget();
+      if now == prev {
+        break;
+      }
+      prev = now;
+    }
+    prev
+  }
+
+  /// Waits for cancelled helpers to settle and return all `FdPermit`s and `ShardBudget` bytes.
+  async fn wait_reclaimed(fds: &PaddedAtomicUsize, budget_before: u64) {
+    for _ in 0..200 {
+      let _ = reclaim_settled_cancellations();
+      if fds.load(Ordering::Acquire) == 0 && shard_unreserved_budget() >= budget_before {
+        break;
+      }
+      let _ = slates_rt::futures::sleep(1_000_000).await;
+    }
+  }
+
+  /// Drains any currently buffered bytes from loopback `client` without blocking.
+  fn drain_client_now(client: &TcpStream, out: &mut Vec<u8>) {
+    let mut buf = [0u8; 64 * 1024];
+    while let Ok(Some(n)) = client.read_now(&mut buf) {
+      if n == 0 {
+        break;
+      }
+      out.extend_from_slice(&buf[..n]);
+    }
+  }
+
+  /// Counts occurrences of `needle` inside `haystack`.
+  fn count_subslice(haystack: &[u8], needle: &[u8]) -> usize {
+    haystack
+      .windows(needle.len())
+      .filter(|w| *w == needle)
+      .count()
+  }
+
+  /// Revokes all read access on `repo` via live `SetRepositoryPolicy` (`Deny Read /`).
+  fn revoke_all_read(repo: &str) {
+    use slates_ipc::protocol::{
+      PolicyEffect, PolicyNames, PolicyRight, PolicyRule, PolicyWho, ReplyBody, RequestBody,
+    };
+    let reply = crate::state::with_state(|state| {
+      crate::verbs::dispatch(
+        state,
+        1,
+        &crate::test_store::svn_owner(),
+        RequestBody::SetRepositoryPolicy {
+          repository: repo.to_owned(),
+          read: 0,
+          rules: vec![PolicyRule {
+            names: PolicyNames::Paths,
+            pattern: "/".to_owned(),
+            right: PolicyRight::Read,
+            effect: PolicyEffect::Deny,
+            who: PolicyWho::Anyone,
+          }],
+          hooks: Vec::new(),
+          hooks_env: Vec::new(),
+          signers: Vec::new(),
+          hg_publishing: true,
+        },
+      )
+    })
+    .expect("on shard");
+    assert_eq!(reply, ReplyBody::Acknowledged);
+  }
+
+  /// Polls a pinned future once on the current shard, returning `Some(outcome)` if ready.
+  async fn poll_stream_once(
+    fut: &mut Pin<Box<dyn Future<Output = DriveOutcome> + '_>>,
+  ) -> Option<DriveOutcome> {
+    core::future::poll_fn(|cx| {
+      core::task::Poll::Ready(match fut.as_mut().poll(cx) {
+        core::task::Poll::Ready(done) => Some(done),
+        core::task::Poll::Pending => None,
+      })
+    })
+    .await
+  }
+
+  /// Builds a stalled loopback checkout future (16 KiB buffers, client never reads).
+  async fn start_stalled_checkout(
+    repo_id: RepositoryId,
+    repo_name: &str,
+  ) -> (Pin<Box<dyn Future<Output = DriveOutcome>>>, TcpStream) {
+    let (limits, caps, encoding) = test_svn_caps();
+    let (server, client) = open_loopback_pair().await;
+    let _ = server.reserve_buffers(16 * 1024);
+    let _ = client.reserve_buffers(16 * 1024);
+    let mut conv = make_test_conversation(repo_id, repo_name, limits);
+    let fut = Box::pin(async move {
+      let mut drive = Drive::new(checkout_report(1), FUSED_UUID)
+        .with_encoding(encoding.0, encoding.1)
+        .with_direct_updates(true);
+      let mut encoder = RaSvnDriveEncoder::new(&caps, limits.most_open, encoding);
+      let mut out = Vec::new();
+      let mut prefetch = None;
+      stream_batches(
+        &server,
+        &mut conv,
+        (repo_id, "/trunk", &mut drive, &mut encoder),
+        &mut out,
+        &mut prefetch,
+      )
+      .await
+    });
+    (fut, client)
+  }
+
+  /// Runs one complete checkout on the already-installed pool and returns `(outcome, wire)`.
+  async fn run_checkout_on_active_pool(
+    repo_id: RepositoryId,
+    repo_name: &str,
+  ) -> (DriveOutcome, Vec<u8>) {
+    let (limits, caps, encoding) = test_svn_caps();
+    let mut conv = make_test_conversation(repo_id, repo_name, limits);
+    let mut drive = Drive::new(checkout_report(1), FUSED_UUID)
+      .with_encoding(encoding.0, encoding.1)
+      .with_direct_updates(true);
+    let mut encoder = RaSvnDriveEncoder::new(&caps, limits.most_open, encoding);
+    let (server, client) = open_loopback_pair().await;
+    let (drain, rx) = spawn_drain(client);
+    let mut out = Vec::new();
+    let mut prefetch = None;
+    let outcome = stream_batches(
+      &server,
+      &mut conv,
+      (repo_id, "/trunk", &mut drive, &mut encoder),
+      &mut out,
+      &mut prefetch,
+    )
+    .await;
+    drop(server);
+    let _ = slates_rt::futures::join(drain).await;
+    drop(conv);
+    (outcome, rx.recv().expect("wire"))
+  }
+
+  /// Drives a single stalled checkout until Wave 2 has launched overlapped AND FDs drop to `0`
+  /// (or the bounded polling window expires), returning `(saw_overlapped, held_fds)`.
+  async fn poll_stalled_until_drained(
+    fut: &mut Pin<Box<dyn Future<Output = DriveOutcome>>>,
+    fds: &PaddedAtomicUsize,
+  ) -> (bool, usize) {
+    let mut saw_overlapped = false;
+    let mut held_fds = usize::MAX;
+    for _ in 0..400 {
+      assert!(
+        poll_stream_once(fut).await.is_none(),
+        "stalled client must keep stream_batches pending"
+      );
+      if read_counter(SVN_OVERLAPPED_WAVES) > 0 {
+        saw_overlapped = true;
+        held_fds = fds.load(Ordering::Acquire);
+        if held_fds == 0 {
+          break;
+        }
+      }
+      let _ = slates_rt::futures::sleep(1_000_000).await;
+    }
+    (saw_overlapped, held_fds)
+  }
+
+  /// Parks `count` stalled checkouts on the active pool and advances each past its stall.
+  async fn park_stalled_checkouts(
+    repo_id: RepositoryId,
+    repo_name: &str,
+    count: usize,
+  ) -> Vec<(Pin<Box<dyn Future<Output = DriveOutcome>>>, TcpStream)> {
+    let mut parked = Vec::with_capacity(count);
+    for _ in 0..count {
+      let (mut fut, client) = start_stalled_checkout(repo_id, repo_name).await;
+      for _ in 0..40 {
+        assert!(poll_stream_once(&mut fut).await.is_none());
+        let _ = slates_rt::futures::sleep(1_000_000).await;
+      }
+      parked.push((fut, client));
+    }
+    parked
+  }
+
+  /// Asserts that one stalled checkout launches Wave 2 overlapped and releases ALL FDs (`0` held)
+  /// once Wave 2 completes during the TCP stall, then cleans up with `0` leaked FDs.
+  async fn assert_single_stalled_releases_all_fds(
+    repo_id: RepositoryId,
+    repo_name: &str,
+    fds: &PaddedAtomicUsize,
+    budget_before: u64,
+  ) {
+    let pin = pin_admittable_to(2 * 1024 * 1024);
+    let (mut stalled_one, client_one) = start_stalled_checkout(repo_id, repo_name).await;
+    let (saw_overlapped, stalled_fds) = poll_stalled_until_drained(&mut stalled_one, fds).await;
+    assert!(
+      saw_overlapped,
+      "non-vacuity: Wave 2 must launch overlapped before Wave 1 stalls on TCP"
+    );
+    assert_eq!(
+      stalled_fds, 0,
+      "stalled TCP client must release ALL FdPermits including base (held {stalled_fds})"
+    );
+    drop(stalled_one);
+    drop(client_one);
+    release_pin(pin);
+    wait_reclaimed(fds, budget_before).await;
+    assert_eq!(fds.load(Ordering::Acquire), 0);
+  }
+
+  /// Parks `ceiling` stalled checkouts, verifies they hold `0` FDs, runs a healthy checkout
+  /// beside them verifying oracle parity and `0` piecewise flushes, then drops and reclaims all.
+  async fn assert_ceiling_stalled_spares_healthy_checkout(
+    repo_id: RepositoryId,
+    repo_name: &str,
+    expected_wire: &[u8],
+    fds: &PaddedAtomicUsize,
+    budget_before: u64,
+  ) {
+    let ceiling = crate::vcs_store::parallel_read::derived_parallel_fd_budget(4).get();
+    let parked = park_stalled_checkouts(repo_id, repo_name, ceiling).await;
+    assert_eq!(
+      fds.load(Ordering::Acquire),
+      0,
+      "{ceiling} stalled checkouts must hold 0 FDs"
+    );
+    let pw_before = read_counter(SVN_PIECEWISE_FLUSHES);
+    let waves_before = read_counter(SVN_FUSED_WAVES);
+    let (outcome, wire) = run_checkout_on_active_pool(repo_id, repo_name).await;
+    assert_eq!(outcome, DriveOutcome::Closed);
+    assert!(wire == expected_wire);
+    assert_eq!(
+      read_counter(SVN_PIECEWISE_FLUSHES) - pw_before,
+      0,
+      "healthy checkout beside {ceiling} stalled checkouts must use 0 piecewise flushes"
+    );
+    assert!(read_counter(SVN_FUSED_WAVES) > waves_before);
+    drop(parked);
+    wait_reclaimed(fds, budget_before).await;
+  }
+
+  /// W13.2-D3a (`A-998`) stalled-TCP & mid-wave cancel resource hygiene test (tightened for C2).
+  /// Do: (1) stall one checkout on 4 workers, verify ALL `FdPermit`s including the base permit
+  /// drop to `0` once overlapped Wave 2 finishes during the stall; (2) park `ceiling` (`8`)
+  /// stalled checkouts concurrently, assert `0` FDs held, and run a healthy checkout beside them
+  /// asserting byte-exact wire parity and `0` piecewise flushes; (3) drop all stalled futures and
+  /// assert `0` leaked FDs and exact `ShardBudget` restoration.
   #[test]
   fn svn_fused_cancel_and_stalled_wave_release_budget_and_fd_permits() {
     static TEST_FDS: PaddedAtomicUsize = PaddedAtomicUsize::new();
@@ -3110,94 +3426,26 @@ mod tests {
           .await
           .0
           .expect("import dump");
+        let (_, caps, encoding) = test_svn_caps();
+        let hold = crate::state::with_state(|s| hold_in(s, repo_id))
+          .flatten()
+          .expect("hold");
+        let expected_wire =
+          run_scalar_oracle(repo_id, &hold, checkout_report(1), &caps, encoding).await;
+        drop(hold);
         let _ = crate::state::with_state(svn_texts::reclaim_if_idle);
-        // Let the import's due committed-image cut settle before sampling exact `budget_before`
-        // so the post-cancel equality assertion checks exact 0-byte leakage with zero noise.
-        let mut prev_budget = shard_unreserved_budget();
-        for _ in 0..50 {
-          let _ = slates_rt::futures::sleep(2_000_000).await;
-          let now_budget = shard_unreserved_budget();
-          if now_budget == prev_budget {
-            break;
-          }
-          prev_budget = now_budget;
-        }
-        let budget_before = shard_unreserved_budget();
+        let budget_before = settle_shard_budget().await;
         assert_eq!(TEST_FDS.load(Ordering::Acquire), 0);
 
-        let limits = Limits {
-          item_bytes: 64 * 1024,
-          report_room: 64 * 1024,
-          most_open: 256,
-        };
-        let caps = ClientCapabilities {
-          svndiff1: false,
-          accepts_svndiff2: false,
-          absent_entries: true,
-          depth: true,
-          mergeinfo: true,
-          log_revprops: true,
-        };
-        let encoding = (Version::Zero, Compression::Stored);
-        let pin = pin_admittable_to(2 * 1024 * 1024);
-        let mut conv = make_test_conversation(repo_id, &name_run, limits);
-        let mut drive = Drive::new(checkout_report(1), FUSED_UUID)
-          .with_encoding(encoding.0, encoding.1)
-          .with_direct_updates(true);
-        let mut encoder = RaSvnDriveEncoder::new(&caps, limits.most_open, encoding);
-        let (server, client) = open_loopback_pair().await;
-        let _ = server.reserve_buffers(16 * 1024);
-        let _ = client.reserve_buffers(16 * 1024);
-        let mut out = Vec::new();
-        let mut prefetch = None;
-
-        // Drive `stream_batches` while `client` never reads: Wave 1 launches overlapped Wave 2
-        // then parks on TCP write_all; polling lets Wave 2 complete and strip extra FDs!
-        let mut fut = Box::pin(stream_batches(
-          &server,
-          &mut conv,
-          (repo_id, "/trunk", &mut drive, &mut encoder),
-          &mut out,
-          &mut prefetch,
-        ));
-        let mut saw_overlapped = false;
-        let mut stalled_fds = usize::MAX;
-        for _ in 0..400 {
-          let done =
-            core::future::poll_fn(|cx| core::task::Poll::Ready(fut.as_mut().poll(cx).is_ready()))
-              .await;
-          assert!(!done, "stalled client must keep stream_batches pending");
-          if read_counter(SVN_OVERLAPPED_WAVES) > 0 {
-            saw_overlapped = true;
-            stalled_fds = TEST_FDS.load(Ordering::Acquire);
-            if stalled_fds <= 1 {
-              break;
-            }
-          }
-          let _ = slates_rt::futures::sleep(1_000_000).await;
-        }
-        assert!(
-          saw_overlapped,
-          "non-vacuity: Wave 2 must launch overlapped before Wave 1 stalls on TCP"
-        );
-        assert!(
-          stalled_fds <= 1,
-          "stalled TCP client must immediately release extra worker FdPermits (held {stalled_fds})"
-        );
-
-        // Drop the in-flight stalled future mid-wave and release pin; verify 0 leaked FDs/budget.
-        drop(fut);
-        drop(server);
-        drop(client);
-        drop(conv);
-        release_pin(pin);
-        for _ in 0..200 {
-          let _ = reclaim_settled_cancellations();
-          if TEST_FDS.load(Ordering::Acquire) == 0 && shard_unreserved_budget() == budget_before {
-            break;
-          }
-          let _ = slates_rt::futures::sleep(1_000_000).await;
-        }
+        assert_single_stalled_releases_all_fds(repo_id, &name_run, &TEST_FDS, budget_before).await;
+        assert_ceiling_stalled_spares_healthy_checkout(
+          repo_id,
+          &name_run,
+          &expected_wire,
+          &TEST_FDS,
+          budget_before,
+        )
+        .await;
         crate::bulk_pool::install(None);
         pool.stop();
         assert_eq!(
@@ -3209,6 +3457,274 @@ mod tests {
           shard_unreserved_budget(),
           budget_before,
           "mid-wave cancel must release ALL ShardBudget bytes"
+        );
+      },
+      TEST_PATIENCE,
+    );
+  }
+
+  /// C1 regression (`W13.2-D3a` blind review): Do: stream a multi-wave checkout on 4 workers with
+  /// large socket buffers so Wave 1 fits without TCP stalling; the instant Wave 1 finishes
+  /// encoding and suspends inside `try_launch_overlapped_next_wave` (`SVN_PARALLEL_WIRE_FILES`
+  /// moves while 0 bytes are on the socket), revoke all read access (`Deny Read /`).
+  /// Expect: `stream_batches` aborts with `E170001` (`NOT_AUTHORIZED`), sends `0` bytes of Wave 1
+  /// (`0` `( close-file ( ` after revocation), and leaks `0` FDs and `0` `ShardBudget` bytes.
+  #[test]
+  fn svn_fused_mid_launch_revocation_sends_zero_bytes_of_wave() {
+    static TEST_FDS: PaddedAtomicUsize = PaddedAtomicUsize::new();
+    let (_store, daemon) = crate::test_store::audit_daemon_stored();
+    let dump = multi_wave_disk_dump(60, 28 * 1024);
+    let repo_name = format!("svn-fused-c1-revoke-{}", std::process::id());
+    let name_run = repo_name.clone();
+    crate::test_store::run_on_first(
+      &daemon,
+      move || async move {
+        let _fd_guard = ScopedTestFdCounter::install(&TEST_FDS);
+        let mut pool = BulkPool::start_with(
+          derived!(4usize, "test worker count", ["test"]),
+          derived!(32usize, "test waiter bound", ["test"]),
+        );
+        crate::bulk_pool::install(pool.end());
+        let (repo_id, _) = crate::vcs_store::svn_import::tests::subversion(&name_run).await;
+        let _ = crate::vcs_store::svn_import::tests::imported(repo_id, dump)
+          .await
+          .0
+          .expect("import dump");
+        let _ = crate::state::with_state(svn_texts::reclaim_if_idle);
+        let budget_before = settle_shard_budget().await;
+
+        let (limits, caps, encoding) = test_svn_caps();
+        let pin = pin_admittable_to(2 * 1024 * 1024);
+        let (server, client) = open_loopback_pair().await;
+        let _ = server.reserve_buffers(4 * 1024 * 1024);
+        let _ = client.reserve_buffers(4 * 1024 * 1024);
+        let mut conv = make_test_conversation(repo_id, &name_run, limits);
+        let mut drive = Drive::new(checkout_report(1), FUSED_UUID)
+          .with_encoding(encoding.0, encoding.1)
+          .with_direct_updates(true);
+        let mut encoder = RaSvnDriveEncoder::new(&caps, limits.most_open, encoding);
+        let mut out = Vec::new();
+        let mut prefetch = None;
+        let base_files = read_counter(SVN_PARALLEL_WIRE_FILES);
+        let (outcome, got, at_revocation) = drive_until_mid_launch_revoke(
+          Box::pin(stream_batches(
+            &server,
+            &mut conv,
+            (repo_id, "/trunk", &mut drive, &mut encoder),
+            &mut out,
+            &mut prefetch,
+          )),
+          &client,
+          &name_run,
+          base_files,
+        )
+        .await;
+        drop(server);
+        drop(client);
+        drop(conv);
+        release_pin(pin);
+        wait_reclaimed(&TEST_FDS, budget_before).await;
+        crate::bulk_pool::install(None);
+        pool.stop();
+
+        let split = at_revocation.expect("non-vacuity: revoked during mid-launch suspension");
+        let after = got.get(split..).unwrap_or_default();
+        assert_eq!(split, 0, "0 bytes must have left before Wave 1 revocation");
+        assert!(
+          matches!(
+            outcome,
+            Some(DriveOutcome::Aborted(Some(DriveFailure {
+              code: NOT_AUTHORIZED,
+              ..
+            })))
+          ),
+          "mid-launch revocation must abort with E170001, got {outcome:?}"
+        );
+        assert_eq!(
+          count_subslice(after, b"( close-file ( "),
+          0,
+          "0 files of Wave 1 may be written after revocation (sent {} B)",
+          after.len()
+        );
+        assert_eq!(
+          after, ABORT_EDIT_WIRE,
+          "only abort-edit may follow mid-launch revocation"
+        );
+        assert_eq!(TEST_FDS.load(Ordering::Acquire), 0);
+        assert_eq!(shard_unreserved_budget(), budget_before);
+      },
+      TEST_PATIENCE,
+    );
+  }
+
+  /// Polls `fut` step-by-step, revoking all reads the instant Wave 1 is verified before write.
+  async fn drive_until_mid_launch_revoke(
+    mut fut: Pin<Box<dyn Future<Output = DriveOutcome> + '_>>,
+    client: &TcpStream,
+    repo_name: &str,
+    base_files: u64,
+  ) -> (Option<DriveOutcome>, Vec<u8>, Option<usize>) {
+    let mut got = Vec::new();
+    let mut at_revocation = None;
+    let mut outcome = None;
+    for _ in 0..20_000 {
+      let polled = poll_stream_once(&mut fut).await;
+      drain_client_now(client, &mut got);
+      if polled.is_some() {
+        outcome = polled;
+        break;
+      }
+      if at_revocation.is_none() && read_counter(SVN_PARALLEL_WIRE_FILES) > base_files {
+        at_revocation = Some(got.len());
+        revoke_all_read(repo_name);
+      }
+      let _ = slates_rt::futures::sleep(100_000).await;
+    }
+    drop(fut);
+    drain_client_now(client, &mut got);
+    (outcome, got, at_revocation)
+  }
+
+  /// Asserts clean checkout parity, zero piecewise flushes, and zero leaked FDs/budget.
+  fn assert_clean_fused_checkout(
+    (outcome, wire, expected_wire): (DriveOutcome, &[u8], &[u8]),
+    (pw_delta, waves_delta, extra_delta): (u64, u64, u64),
+    (fds, budget_before): (&PaddedAtomicUsize, u64),
+    label: &str,
+  ) {
+    assert_eq!(outcome, DriveOutcome::Closed, "{label}: must close cleanly");
+    assert!(wire == expected_wire, "{label}: wire diverged from oracle");
+    assert_eq!(pw_delta, 0, "{label}: expected 0 piecewise flushes");
+    assert!(waves_delta > 0, "{label}: expected fused waves > 0");
+    assert!(extra_delta > 0, "{label}: expected non-vacuity counter > 0");
+    assert_eq!(fds.load(Ordering::Acquire), 0, "{label}: leaked FDs");
+    assert_eq!(
+      shard_unreserved_budget(),
+      budget_before,
+      "{label}: leaked ShardBudget"
+    );
+  }
+
+  /// C2-b regression (`W13.2-D3a` blind review): Do: saturate 100% of the daemon-wide `FdPermit`
+  /// ceiling externally, then stream an 80-file on-disk checkout on 4 workers.
+  /// Expect: falls back cleanly to batched `StoreHandle::texts` + parallel `BulkPool` wire
+  /// encoding (`0` piecewise flushes, `SVN_FUSED_WAVES > 0`, `SVN_PARALLEL_WIRE_FILES > 0`) with
+  /// byte-exact wire parity against the scalar oracle.
+  #[test]
+  fn svn_fused_fd_pool_saturated_uses_batched_texts_not_piecewise() {
+    static TEST_FDS: PaddedAtomicUsize = PaddedAtomicUsize::new();
+    let (_store, daemon) = crate::test_store::audit_daemon_stored();
+    let dump = multi_wave_disk_dump(80, 8 * 1024);
+    let repo_name = format!("svn-fused-c2b-fd-sat-{}", std::process::id());
+    let name_run = repo_name.clone();
+    crate::test_store::run_on_first(
+      &daemon,
+      move || async move {
+        let _fd_guard = ScopedTestFdCounter::install(&TEST_FDS);
+        let mut pool = BulkPool::start_with(
+          derived!(4usize, "test worker count", ["test"]),
+          derived!(32usize, "test waiter bound", ["test"]),
+        );
+        crate::bulk_pool::install(pool.end());
+        let (repo_id, _) = crate::vcs_store::svn_import::tests::subversion(&name_run).await;
+        let _ = crate::vcs_store::svn_import::tests::imported(repo_id, dump)
+          .await
+          .0
+          .expect("import dump");
+        let (_, caps, encoding) = test_svn_caps();
+        let hold = crate::state::with_state(|s| hold_in(s, repo_id))
+          .flatten()
+          .expect("hold");
+        let expected_wire =
+          run_scalar_oracle(repo_id, &hold, checkout_report(1), &caps, encoding).await;
+        drop(hold);
+        let _ = crate::state::with_state(svn_texts::reclaim_if_idle);
+        let budget_before = settle_shard_budget().await;
+
+        let ceiling = crate::vcs_store::parallel_read::derived_parallel_fd_budget(4).get();
+        let held_all =
+          crate::vcs_store::parallel_read::FdPermitBatch::try_acquire_up_to(ceiling, ceiling);
+        assert_eq!(TEST_FDS.load(Ordering::Acquire), ceiling);
+
+        let pw_before = read_counter(SVN_PIECEWISE_FLUSHES);
+        let waves_before = read_counter(SVN_FUSED_WAVES);
+        let par_before = read_counter(SVN_PARALLEL_WIRE_FILES);
+        let (outcome, wire) = run_checkout_on_active_pool(repo_id, &name_run).await;
+        drop(held_all);
+        wait_reclaimed(&TEST_FDS, budget_before).await;
+        crate::bulk_pool::install(None);
+        pool.stop();
+
+        assert_clean_fused_checkout(
+          (outcome, &wire, &expected_wire),
+          (
+            read_counter(SVN_PIECEWISE_FLUSHES) - pw_before,
+            read_counter(SVN_FUSED_WAVES) - waves_before,
+            read_counter(SVN_PARALLEL_WIRE_FILES) - par_before,
+          ),
+          (&TEST_FDS, budget_before),
+          "FD-pool saturation batched texts fallback",
+        );
+      },
+      TEST_PATIENCE,
+    );
+  }
+
+  /// C5 regression (`W13.2-D3a` blind review): Do: stream 200 × 4 KiB on-disk files on 13 workers
+  /// with shard budget pinned to 4 MiB (where charging 64 KiB phantom gap slack per extra file
+  /// previously over-charged > 4 MiB and forced piecewise fallback).
+  /// Expect: exact coalesced run charge fits within 4 MiB, achieving `0` piecewise flushes,
+  /// `SVN_FUSED_WAVES > 0`, `SVN_FUSED_RAW_BYTES > 0`, and byte-exact oracle parity.
+  #[test]
+  fn svn_fused_small_files_charge_exact_coalesced_run_under_tight_budget() {
+    static TEST_FDS: PaddedAtomicUsize = PaddedAtomicUsize::new();
+    let (_store, daemon) = crate::test_store::audit_daemon_stored();
+    let dump = multi_wave_disk_dump(200, 4 * 1024);
+    let repo_name = format!("svn-fused-c5-exact-run-{}", std::process::id());
+    let name_run = repo_name.clone();
+    crate::test_store::run_on_first(
+      &daemon,
+      move || async move {
+        let _fd_guard = ScopedTestFdCounter::install(&TEST_FDS);
+        let mut pool = BulkPool::start_with(
+          derived!(13usize, "test worker count", ["test"]),
+          derived!(32usize, "test waiter bound", ["test"]),
+        );
+        crate::bulk_pool::install(pool.end());
+        let (repo_id, _) = crate::vcs_store::svn_import::tests::subversion(&name_run).await;
+        let _ = crate::vcs_store::svn_import::tests::imported(repo_id, dump)
+          .await
+          .0
+          .expect("import dump");
+        let (_, caps, encoding) = test_svn_caps();
+        let hold = crate::state::with_state(|s| hold_in(s, repo_id))
+          .flatten()
+          .expect("hold");
+        let expected_wire =
+          run_scalar_oracle(repo_id, &hold, checkout_report(1), &caps, encoding).await;
+        drop(hold);
+        let _ = crate::state::with_state(svn_texts::reclaim_if_idle);
+        let budget_before = settle_shard_budget().await;
+
+        let pin = pin_admittable_to(4 * 1024 * 1024);
+        let pw_before = read_counter(SVN_PIECEWISE_FLUSHES);
+        let waves_before = read_counter(SVN_FUSED_WAVES);
+        let raw_before = read_counter(SVN_FUSED_RAW_BYTES);
+        let (outcome, wire) = run_checkout_on_active_pool(repo_id, &name_run).await;
+        release_pin(pin);
+        wait_reclaimed(&TEST_FDS, budget_before).await;
+        crate::bulk_pool::install(None);
+        pool.stop();
+
+        assert_clean_fused_checkout(
+          (outcome, &wire, &expected_wire),
+          (
+            read_counter(SVN_PIECEWISE_FLUSHES) - pw_before,
+            read_counter(SVN_FUSED_WAVES) - waves_before,
+            read_counter(SVN_FUSED_RAW_BYTES) - raw_before,
+          ),
+          (&TEST_FDS, budget_before),
+          "C5 exact coalesced run charge under 4 MiB budget",
         );
       },
       TEST_PATIENCE,

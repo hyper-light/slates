@@ -1006,7 +1006,7 @@ impl TextCache {
       self.bound = walked.saturating_add(len.max(chunk));
     }
     self.refresh(identity);
-    self.make_room(0, false);
+    self.make_room(0, false, Some(identity));
   }
 
   /// Moves `identity`'s text to the newest chunk where it lies in an older one and is shorter than a chunk.
@@ -1028,7 +1028,7 @@ impl TextCache {
     }
     self.texts.remove(&identity);
     self.bytes = self.bytes.saturating_sub(to_u64(lent.len));
-    self.keep(identity, &moved);
+    self.keep(identity, &moved, None);
     self.next = moved;
   }
 
@@ -1042,18 +1042,17 @@ impl TextCache {
 
   /// Keeps a copy of `text` under `identity`: laid in the newest chunk, or a chunk of its own when it is a chunk long or
   /// more, the oldest chunks given back until it fits. None kept where it alone passes the bound, or it is held already.
-  fn keep(&mut self, identity: Identity, text: &[u8]) {
+  fn keep(&mut self, identity: Identity, text: &[u8], protect: Option<Identity>) {
     if to_u64(text.len()) > self.bound || self.texts.contains_key(&identity) {
       return;
     }
     let cost = text.len().saturating_add(INDEX_ENTRY_BYTES);
     if text.len() >= self.chunk_len() {
-      self.make_room(text.len(), false);
+      self.make_room(text.len(), false, protect);
       let mut whole = Vec::new();
       if whole.try_reserve_exact(text.len()).is_err() {
         return;
       }
-      whole.extend_from_slice(text);
       self.push_chunk(whole, true);
     } else {
       let room = self
@@ -1067,7 +1066,7 @@ impl TextCache {
         let len = self.chunk_len();
         // The chunk the room was made from, when it was an ordinary one of this length, laid again: no fresh mapping
         // faulted in and none unmapped (goal 93, main's churn ruling of 2026-11-25).
-        let fresh = match self.make_room(len, true) {
+        let fresh = match self.make_room(len, true, protect) {
           Some(mut kept) => {
             kept.clear();
             kept
@@ -1117,14 +1116,14 @@ impl TextCache {
   }
 
   /// Gives back the oldest chunks, whole, until `len` bytes more fit the bound, forgetting the texts laid in them; a text
-  /// whose walk is in flight is laid again in the newest chunk first, so the walk finds it at its next piece (the bound
-  /// counts it). Where `reusing` (the room is for a fresh chunk of `len` bytes, laid at once), the first ordinary chunk
-  /// of that length given back is answered rather than unmapped, for the caller to lay again: kept for no longer than
-  /// that call, so the bound holds whatever the cache does next.
-  fn make_room(&mut self, len: usize, reusing: bool) -> Option<Vec<u8>> {
+  /// whose walk is in flight (or that matches `protect`, the text currently being lent by [`Self::read`]) is kept at the
+  /// newest chunk so the caller's read and active walks never self-evict. Where `reusing` (the room is for a fresh chunk
+  /// of `len` bytes, laid at once), the first ordinary chunk of that length given back is answered rather than unmapped,
+  /// for the caller to lay again.
+  fn make_room(&mut self, len: usize, reusing: bool, protect: Option<Identity>) -> Option<Vec<u8>> {
     let mut kept: Option<Vec<u8>> = None;
-    // At most every chunk held now is given back: a walked text laid again lies in a chunk laid after them, so a bound
-    // that cannot hold the walks ends here, never in a loop.
+    // At most every chunk held now is visited: kept entries move to the back so a bound that cannot hold all walks ends
+    // cleanly without looping.
     let mut passes = self.chunks.len();
     while self.reserved.saturating_add(to_u64(len)) > self.bound && passes > 0 {
       passes = passes.saturating_sub(1);
@@ -1136,43 +1135,123 @@ impl TextCache {
       self.reserved = self
         .reserved
         .saturating_sub(to_u64(oldest.bytes.capacity()));
-      let mut walked: Vec<(Identity, Lent)> = Vec::new();
-      while let Some(&(identity, chunk)) = self.order.front()
-        && chunk == number
+      let kept_entries = self.take_chunk_kept_entries(number, protect);
+      if let Some(evicted) = self.preserve_chunk_entries(oldest, kept_entries, protect)
+        && reusing
+        && kept.is_none()
+        && is_reusable_ordinary_chunk(&evicted, len)
       {
-        self.order.pop_front();
-        if let Some(lent) = self.texts.get(&identity).copied()
-          && lent.chunk == number
-        {
-          self.bytes = self.bytes.saturating_sub(to_u64(lent.len));
-          self.texts.remove(&identity);
-          if !self.relaying && self.walks.contains_key(&identity) {
-            walked.push((identity, lent));
-          } else {
-            self.let_go = self.let_go.saturating_add(1);
-          }
-        }
-      }
-      if !walked.is_empty() {
-        self.relaying = true;
-        for (identity, lent) in walked {
-          match lent
-            .at
-            .checked_add(lent.len)
-            .and_then(|end| oldest.bytes.get(lent.at..end))
-          {
-            Some(bytes) => self.keep(identity, bytes),
-            None => self.let_go = self.let_go.saturating_add(1),
-          }
-        }
-        self.relaying = false;
-      }
-      if reusing && kept.is_none() && !oldest.whole && oldest.bytes.capacity() == len {
-        kept = Some(oldest.bytes);
+        kept = Some(evicted.bytes);
       }
     }
     self.shrink_index();
     kept
+  }
+
+  /// Drains `order` entries belonging to popped chunk `number`, removing live entries from `texts`
+  /// and returning those that must survive eviction (`protect` or active walks).
+  fn take_chunk_kept_entries(
+    &mut self,
+    number: u64,
+    protect: Option<Identity>,
+  ) -> Vec<(Identity, Lent)> {
+    let mut kept_entries = Vec::new();
+    while let Some(&(identity, chunk)) = self.order.front()
+      && chunk == number
+    {
+      self.order.pop_front();
+      if let Some(lent) = self.texts.get(&identity).copied()
+        && lent.chunk == number
+      {
+        self.bytes = self.bytes.saturating_sub(to_u64(lent.len));
+        self.texts.remove(&identity);
+        let keep_entry =
+          protect == Some(identity) || (!self.relaying && self.walks.contains_key(&identity));
+        if keep_entry {
+          kept_entries.push((identity, lent));
+        } else {
+          self.let_go = self.let_go.saturating_add(1);
+        }
+      }
+    }
+    kept_entries
+  }
+
+  /// Rotates a kept dedicated (`whole`) chunk to the newest slot with zero copy, or relays kept
+  /// entries from an ordinary chunk into the newest chunk, returning `Some(oldest)` when `oldest`'s
+  /// buffer is freed for optional reuse.
+  fn preserve_chunk_entries(
+    &mut self,
+    oldest: Chunk,
+    kept_entries: Vec<(Identity, Lent)>,
+    protect: Option<Identity>,
+  ) -> Option<Chunk> {
+    if kept_entries.is_empty() {
+      return Some(oldest);
+    }
+    if oldest.whole {
+      if let Some(&(identity, lent)) = kept_entries.first() {
+        let charged = oldest.charged;
+        self.push_chunk(oldest.bytes, true);
+        let new_number = self
+          .first
+          .saturating_add(to_u64(self.chunks.len()))
+          .saturating_sub(1);
+        if let Some(back) = self.chunks.back_mut() {
+          back.charged = charged;
+        }
+        self.order.push_back((identity, new_number));
+        self.bytes = self.bytes.saturating_add(to_u64(lent.len));
+        self.texts.insert(
+          identity,
+          Lent {
+            chunk: new_number,
+            at: lent.at,
+            len: lent.len,
+          },
+        );
+      }
+      return None;
+    }
+    self.relay_ordinary_chunk_entries(&oldest.bytes, kept_entries, protect);
+    Some(oldest)
+  }
+
+  /// Re-lays kept entries from an evicted ordinary chunk into the newest chunk (or rescues
+  /// `protect` into `self.base` if already inside a relay pass).
+  fn relay_ordinary_chunk_entries(
+    &mut self,
+    chunk_bytes: &[u8],
+    kept_entries: Vec<(Identity, Lent)>,
+    protect: Option<Identity>,
+  ) {
+    if self.relaying {
+      for (identity, lent) in kept_entries {
+        if protect == Some(identity)
+          && let Some(bytes) = lent
+            .at
+            .checked_add(lent.len)
+            .and_then(|end| chunk_bytes.get(lent.at..end))
+        {
+          self.base.clear();
+          self.base.extend_from_slice(bytes);
+          self.last_made = Some(identity);
+        }
+      }
+      return;
+    }
+    self.relaying = true;
+    for (identity, lent) in kept_entries {
+      match lent
+        .at
+        .checked_add(lent.len)
+        .and_then(|end| chunk_bytes.get(lent.at..end))
+      {
+        Some(bytes) => self.keep(identity, bytes, protect),
+        None => self.let_go = self.let_go.saturating_add(1),
+      }
+    }
+    self.relaying = false;
   }
 
   /// Shrinks the index, the texts map and the order queue, where either stands [`INDEX_SLACK`] times past what it
@@ -1199,6 +1278,11 @@ impl TextCache {
       }
     }
   }
+}
+
+/// Whether an evicted chunk is an ordinary (non-`whole`) buffer matching `len` bytes of capacity.
+fn is_reusable_ordinary_chunk(chunk: &Chunk, len: usize) -> bool {
+  !chunk.whole && chunk.bytes.capacity() == len
 }
 
 /// Result of updating or inspecting one `I` (tool-id) row during [`put_entries`].
@@ -5968,7 +6052,7 @@ fn apply_and_verify_chain_step(
     )));
   }
   cache.made = cache.made.saturating_add(1);
-  cache.keep(*identity, next);
+  cache.keep(*identity, next, None);
   Ok(())
 }
 

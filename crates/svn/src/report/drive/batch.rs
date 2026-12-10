@@ -522,6 +522,15 @@ impl CollectedWireBatch {
   }
 }
 
+/// Cached `(svn:date, svn:author)` revprop values for one revision.
+pub type CachedRevprops = (Option<Vec<u8>>, Option<Vec<u8>>);
+
+/// Property action for one entry revprop (`Some(Some(v))` set, `Some(None)` delete, `None` omit).
+pub type RevpropAction<'a> = Option<Option<&'a [u8]>>;
+
+/// Pair of `(svn:entry:committed-date, svn:entry:last-author)` entry revprop actions.
+pub type EntryRevpropActions<'a> = (RevpropAction<'a>, RevpropAction<'a>);
+
 /// Interned per-wave repository UUID and per-revision `(committed_date, last_author)` revprop
 /// table eliminating per-file heap clones across multi-thousand-file checkout/update waves
 /// (`W13.2-D3a`, `A-998`).
@@ -530,7 +539,7 @@ pub struct BatchSharedMeta {
   /// Repository `svn:entry:uuid` interned once per wave.
   pub uuid: Vec<u8>,
   /// Cached `(svn:date, svn:author)` revprop values indexed by `Revision`.
-  pub revprops: BTreeMap<Revision, (Option<Vec<u8>>, Option<Vec<u8>>)>,
+  pub revprops: BTreeMap<Revision, CachedRevprops>,
 }
 
 impl BatchSharedMeta {
@@ -544,11 +553,7 @@ impl BatchSharedMeta {
 
   /// Resolves `svn:entry:committed-date` and `svn:entry:last-author` prop actions for `created`
   /// matching `super::entry_revprops` exactly (`Some(Some)` set, `Some(None)` delete, `None` omit).
-  pub fn entry_revprops(
-    &self,
-    created: Revision,
-    has_source: bool,
-  ) -> (Option<Option<&[u8]>>, Option<Option<&[u8]>>) {
+  pub fn entry_revprops(&self, created: Revision, has_source: bool) -> EntryRevpropActions<'_> {
     let (date, author) = self
       .revprops
       .get(&created)
