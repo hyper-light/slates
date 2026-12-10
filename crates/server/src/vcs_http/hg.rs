@@ -3463,6 +3463,88 @@ fn run_fast_subcall(
   }
 }
 
+/// Counter: `heads` and `branchmap` replies the owner shard rendered as a push landed, so the next
+/// pull's discovery hits the cache on any shard (non-vacuity). Format: a counter name in the status
+/// report.
+pub(crate) const HG_DISCOVERY_REPUBLISHED: &str = "vcs_http.hg_discovery_republished";
+
+/// A repository's discovery replies over one served view ([`rendered_discovery`]), with what their
+/// cache entries are keyed and judged by.
+struct Discovery {
+  namespace: u64,
+  repository: RepositoryRecord,
+  epoch: u64,
+  cap_bytes: usize,
+  room: u64,
+  replies: Vec<(WireCmd, Vec<u8>)>,
+}
+
+/// Renders repository `id`'s `heads` and `branchmap` replies over the view its store holds now, as
+/// [`HgSite::finish_read`] answers them. `None` where the store is not served here, and where a
+/// changeset is secret: whether one is served then turns on more than this push.
+fn rendered_discovery(state: &mut crate::state::ShardState, id: RepositoryId) -> Option<Discovery> {
+  if state.yielded_repositories.contains(&id) || hg_cache::has_secret_roots(state, id) {
+    return None;
+  }
+  let repository = state.db.partition().repositories().repository(id)?.clone();
+  let epoch = hg_cache::current_epoch(id);
+  let room = crate::vcs_share::room(state, id).bytes;
+  let heads = crate::vcs_store::hg_view::fast_topological_heads_in(state, id)
+    .map(|nodes| encode_heads_body(&nodes));
+  let mut compressor = ScopedCompressor::new(PeerLocality::Loopback);
+  let replies = crate::vcs_store::hg_view::lend_in(
+    state,
+    id,
+    &mut Admission::new(room),
+    |store, room| {
+      let heads =
+        heads.or_else(|| run_fast_subcall(store, b"heads", &[], &mut compressor, room));
+      let branchmap = run_fast_subcall(store, b"branchmap", &[], &mut compressor, room);
+      [(WireCmd::Heads, heads), (WireCmd::Branchmap, branchmap)]
+        .into_iter()
+        .filter_map(|(cmd, body)| body.map(|body| (cmd, body)))
+        .collect::<Vec<_>>()
+    },
+  )?;
+  state.count(HG_DISCOVERY_REPUBLISHED, to_u64(replies.len()));
+  Some(Discovery {
+    namespace: hg_cache::daemon_namespace(state),
+    repository,
+    epoch,
+    cap_bytes: hg_cache::small_cache_cap_bytes(state),
+    room,
+    replies,
+  })
+}
+
+/// Publishes repository `id`'s `heads` and `branchmap` replies at the data epoch its push just
+/// opened ([`rendered_discovery`]). Publishing refuses a reply whose epoch moved on meanwhile.
+pub(crate) fn republish_discovery(id: RepositoryId) {
+  let Some(discovery) =
+    crate::state::with_state(|state| rendered_discovery(state, id)).flatten()
+  else {
+    return;
+  };
+  let max_shared = usize::try_from(discovery.room).unwrap_or(usize::MAX);
+  for (cmd, body) in discovery.replies {
+    let key = WireKey {
+      namespace: discovery.namespace,
+      repo_name: discovery.repository.name.clone(),
+      cmd,
+      args: Vec::new(),
+    };
+    let entry = SmallEntry::new(
+      &key,
+      id,
+      discovery.epoch,
+      discovery.repository.clone(),
+      hg_wire::MEDIA_TYPE_V1,
+      body,
+    );
+    hg_cache::publish_small(key, entry, discovery.cap_bytes, max_shared);
+  }
+}
+
 /// Builds a [`BulkKey`] for cacheable full-clone streams (`stream_out`, `stream2`, or full-history
 /// `getbundle`), encoding canonical sorted request arguments and `X-HgProto-*` capability headers
 /// so cached bytes are bit-identical for matching clients without running `hg_http::begin` on hit.

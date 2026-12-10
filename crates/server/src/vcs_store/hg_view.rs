@@ -286,6 +286,8 @@ impl HgStores for ServedViews {
     let outcome = hg_push::unbundle(id, pushing, room).await;
     if matches!(outcome, Some(Outcome::Accepted(_))) {
       crate::vcs_http::hg_cache::invalidate_repo(id);
+      slates_rt::futures::yield_now().await;
+      crate::vcs_http::hg::republish_discovery(id);
     }
     if outcome.is_none() {
       crate::state::with_state(|state| {

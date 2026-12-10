@@ -292,9 +292,71 @@ fn current_epoch_by_kind(repo_id: RepositoryId, epoch_kind: u64) -> u64 {
 /// secret changesets (`slates_hg::serve::session::STREAMREQS`).
 const CAP_STREAMREQS_TOKEN: &[u8] = b"streamreqs";
 
-/// Checks whether repository `id` is live, unyielded, store-held, secret-free, and keeps the same
-/// policy version as any locally cached `capabilities` entry so a revlog-only push can preserve
-/// `WireCmd::Capabilities` across all shards with zero stale-policy or stale-streamreqs window.
+/// What a cache holds of a repository's `capabilities` reply, judged against its live policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CachedCapabilities {
+  /// No copy is held.
+  Absent,
+  /// Every copy held is the reply a request would be answered now.
+  Live,
+  /// A copy held was made under another policy, or while a secret changeset hid `streamreqs`.
+  Stale,
+}
+
+impl CachedCapabilities {
+  /// Judges one copy of `body` made at `(epoch, policy_version)` against the live ones.
+  fn of(body: &[u8], made_at: (u64, u64), live: (u64, u64)) -> Self {
+    let has_streamreqs = body
+      .windows(CAP_STREAMREQS_TOKEN.len())
+      .any(|window| window == CAP_STREAMREQS_TOKEN);
+    if made_at == live && has_streamreqs {
+      Self::Live
+    } else {
+      Self::Stale
+    }
+  }
+}
+
+/// [`SHARED_SMALL`]'s copy of `repo`'s `capabilities` reply, asked where the owner shard holds none
+/// of its own. Every other shard's copy names the shared slot it was decoded from and dies with it
+/// ([`shared_slot_seq_matches`]), so this one look answers for all of them.
+fn shared_capabilities(
+  namespace: u64,
+  repo: &RepositoryRecord,
+  live: (u64, u64),
+) -> CachedCapabilities {
+  let key = WireKeyRef {
+    namespace,
+    repo_name: &repo.name,
+    cmd: WireCmd::Capabilities,
+    args: &[],
+  };
+  match lookup_shared_small_with_origin(&key) {
+    Some(hit) if hit.repository.id == repo.id => {
+      CachedCapabilities::of(&hit.body, (hit.epoch, hit.policy_version), live)
+    }
+    Some(_) => CachedCapabilities::Stale,
+    None => CachedCapabilities::Absent,
+  }
+}
+
+/// Whether repository `id` holds a secret changeset, which no served view shows.
+pub(crate) fn has_secret_roots(state: &ShardState, id: RepositoryId) -> bool {
+  state
+    .db
+    .partition()
+    .repositories()
+    .phase_roots(id)
+    .any(|(phase, _)| {
+      slates_hg::phases::Phase::from_number(i32::from(phase))
+        == Some(slates_hg::phases::Phase::Secret)
+    })
+}
+
+/// Checks whether repository `id` is live, unyielded, store-held and secret-free, and whether every
+/// cached `capabilities` copy (the owner shard's, or [`SHARED_SMALL`]'s where it holds none) was
+/// made under its live policy, so a revlog-only push can preserve `WireCmd::Capabilities` across all
+/// shards with zero stale-policy or stale-streamreqs window.
 fn repo_preserves_capabilities_in(state: &ShardState, id: RepositoryId) -> bool {
   let repos = state.db.partition().repositories();
   let Some(repo) = repos.repository(id) else {
@@ -308,20 +370,22 @@ fn repo_preserves_capabilities_in(state: &ShardState, id: RepositoryId) -> bool 
   {
     return false;
   }
-  let has_secret = repos.phase_roots(id).any(|(phase, _)| {
-    slates_hg::phases::Phase::from_number(i32::from(phase))
-      == Some(slates_hg::phases::Phase::Secret)
-  });
-  if has_secret {
+  if has_secret_roots(state, id) {
     return false;
   }
-  let live_policy_epoch = current_policy_epoch(id);
-  HG_SMALL_CACHE.with(|cell| {
-    let Ok(cache) = cell.try_borrow() else {
-      return false;
-    };
-    cache.capabilities_match_live(id, repo.policy.version, live_policy_epoch)
-  })
+  let live = (current_policy_epoch(id), repo.policy.version);
+  let held = HG_SMALL_CACHE.with(|cell| {
+    cell
+      .try_borrow()
+      .map_or(CachedCapabilities::Stale, |cache| {
+        cache.capabilities_held(id, live)
+      })
+  });
+  let cached = match held {
+    CachedCapabilities::Absent => shared_capabilities(daemon_namespace(state), repo, live),
+    judged => judged,
+  };
+  cached != CachedCapabilities::Stale
 }
 
 /// Invalidates revlog-dependent small wire entries and bulk entries for repository `id` across
@@ -371,9 +435,9 @@ pub(crate) fn invalidate_repo_policy(id: RepositoryId) {
 
 /// Invalidates cached wire and bulk entries for repository `id` across every shard: preserves
 /// `WireCmd::Capabilities` on its policy-only epoch when live shard state proves a pure revlog
-/// push (unchanged policy, unyielded, store-held, zero secret roots), and bumps both data and
-/// policy epochs otherwise so policy edits, secret roots, destroys, or off-shard calls have zero
-/// stale window.
+/// push (unchanged policy, unyielded, store-held, zero secret roots, no stale copy cached on any
+/// shard), and bumps both data and policy epochs otherwise so policy edits, secret roots, destroys,
+/// or off-shard calls have zero stale window.
 pub(crate) fn invalidate_repo(id: RepositoryId) {
   let preserve_caps =
     crate::state::with_state(|state| repo_preserves_capabilities_in(state, id)).unwrap_or(false);
@@ -1166,39 +1230,23 @@ impl ShardSmallCache {
     }
   }
 
-  /// Returns `true` only when this owner shard's local cache holds at least one live
-  /// `WireCmd::Capabilities` entry for `repo_id` and every such entry matches `live_policy_epoch`,
-  /// `live_policy_version`, and already advertises `streamreqs`. Fails closed (`false`) when 0
-  /// local `Capabilities` entries exist so stale entries in `SHARED_SMALL` or off-owner shards can
-  /// never survive a secret-phase or policy transition after local LRU eviction.
-  fn capabilities_match_live(
-    &self,
-    repo_id: RepositoryId,
-    live_policy_version: u64,
-    live_policy_epoch: u64,
-  ) -> bool {
-    let mut saw_caps = false;
-    for &(_, slot) in self.by_repo.range((repo_id, 0)..=(repo_id, usize::MAX)) {
-      let Some(node) = self.nodes.get(slot).and_then(Option::as_ref) else {
-        continue;
-      };
-      if node.key.cmd != WireCmd::Capabilities {
-        continue;
-      }
-      saw_caps = true;
-      let has_streamreqs = node
-        .entry
-        .body
-        .windows(CAP_STREAMREQS_TOKEN.len())
-        .any(|window| window == CAP_STREAMREQS_TOKEN);
-      if node.entry.epoch != live_policy_epoch
-        || node.entry.policy_version != live_policy_version
-        || !has_streamreqs
-      {
-        return false;
+  /// This shard's own copies of `repo_id`'s `WireCmd::Capabilities` reply against the live
+  /// `(policy epoch, policy version)`: stale where any one is.
+  fn capabilities_held(&self, repo_id: RepositoryId, live: (u64, u64)) -> CachedCapabilities {
+    let copies = self
+      .by_repo
+      .range((repo_id, 0)..=(repo_id, usize::MAX))
+      .filter_map(|&(_, slot)| self.nodes.get(slot).and_then(Option::as_ref))
+      .filter(|node| node.key.cmd == WireCmd::Capabilities);
+    let mut held = CachedCapabilities::Absent;
+    for node in copies {
+      let entry = &node.entry;
+      held = CachedCapabilities::of(&entry.body, (entry.epoch, entry.policy_version), live);
+      if held == CachedCapabilities::Stale {
+        break;
       }
     }
-    saw_caps
+    held
   }
 
   /// Effective byte cap after applying any test override.
