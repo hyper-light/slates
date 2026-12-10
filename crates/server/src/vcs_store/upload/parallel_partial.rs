@@ -6329,26 +6329,21 @@ mod tests {
     }
   }
 
-  /// W13.2-A2 P2 regression (`rev_v3_g`): Do push a multi-wave tree history followed by a second
-  /// pack holding a single `4 MiB` blob, let every window go to disk, and run full clones under
-  /// `6 MiB` steady free room (serial and parallel) and `64 MiB` free room (parallel).
-  /// Expect: under `6 MiB` free room where the `4 MiB` slice's peak exceeds free room, the
-  /// parallel path falls back cleanly BEFORE latching `Content-Length` (never aborting mid-body),
-  /// delivering the whole repository; under `64 MiB` free room it assembles in parallel with exact
-  /// `Content-Length`, zero budget leak.
-  #[test]
-  fn late_large_object_under_tight_room_falls_back_pre_emit_and_never_aborts_mid_body() {
-    /// Shape: 4 MiB blob pushed in Pack 2 whose single-slice peak exceeds 6 MiB free room.
-    const LATE_BLOB_BYTES: usize = 4 << 20;
-    /// Shape: 6 MiB steady free room where serial completes and parallel must never mid-body abort.
-    const TIGHT_ROOM: u64 = 6 << 20;
-    /// Shape: 64 MiB ample room where parallel must assemble all slices.
-    const AMPLE_ROOM: u64 = 64 << 20;
+  /// Two-pack fixture whose Pack 1 and late-blob Pack 2 windows are all `Away` on disk.
+  struct AwayLateBlobFixture {
+    daemon: crate::Daemon,
+    repository: slates_db::catalog::RepositoryId,
+    tip: ObjectId,
+    _store: crate::test_store::TestStore,
+  }
 
+  /// Pushes a multi-wave tree history plus a second pack holding one `blob_bytes`-byte blob and
+  /// evicts every window of both packs to disk (`Away`).
+  fn push_away_late_large_blob_fixture(blob_bytes: usize) -> AwayLateBlobFixture {
     let (first, tip, _) =
       build_multi_wave_tree_history(24, 256 << 10, DeltaLinkVariant::CanonicalOfs);
-    let (_store, daemon, repository) = push_raw_pack_on_daemon("w13-2-a2-rev-g", &first, tip);
-    let big = vec![b'B'; LATE_BLOB_BYTES];
+    let (store, daemon, repository) = push_raw_pack_on_daemon("w13-2-a2-rev-g", &first, tip);
+    let big = vec![b'B'; blob_bytes];
     let tree = tree_row("big", &big);
     let tree_id = name_of(ObjectFormat::Sha1, Kind::Tree, &tree).unwrap();
     let commit = format!(
@@ -6368,13 +6363,70 @@ mod tests {
     );
     assert_eq!(away.0.0, away.0.1, "Pack 1 windows must be Away");
     assert_eq!(away.1.0, away.1.1, "Pack 2 windows must be Away");
+    AwayLateBlobFixture {
+      daemon,
+      repository,
+      tip: next,
+      _store: store,
+    }
+  }
 
+  /// Verifies the `6 MiB` serial control and `64 MiB` parallel control runs for the late-blob test.
+  fn assert_late_large_object_controls(serial_control: &CloneRun, ample_control: &CloneRun) {
+    assert!(serial_control.ok, "serial control at 6 MiB must succeed");
+    assert!(
+      ample_control.ok
+        && ample_control.slices > 0
+        && ample_control.fixed_len == Some(to_u64(ample_control.sent)),
+      "parallel control at 64 MiB must assemble whole: {:?}",
+      ample_control
+    );
+  }
+
+  /// Verifies one tight-room parallel clone completed with the serial object set and never emitted
+  /// a mismatched latched `Content-Length`.
+  fn assert_tight_room_parallel_fallback_run(
+    idx: usize,
+    run: &CloneRun,
+    serial_control: &CloneRun,
+  ) {
+    assert!(
+      run.ok && run.ids == serial_control.ids,
+      "parallel clone #{idx} at 6 MiB must complete whole without mid-body abort: {run:?}"
+    );
+    if let Some(fixed) = run.fixed_len {
+      assert_eq!(
+        fixed,
+        to_u64(run.sent),
+        "latched Content-Length must match sent bytes"
+      );
+    }
+  }
+
+  /// W13.2-A2 P2 regression (`rev_v3_g`): Do push a multi-wave tree history followed by a second
+  /// pack holding a single `4 MiB` blob, let every window go to disk, and run full clones under
+  /// `6 MiB` steady free room (serial and parallel) and `64 MiB` free room (parallel).
+  /// Expect: under `6 MiB` free room where the `4 MiB` slice's peak exceeds free room, the
+  /// parallel path falls back cleanly BEFORE latching `Content-Length` (never aborting mid-body),
+  /// delivering the whole repository; under `64 MiB` free room it assembles in parallel with exact
+  /// `Content-Length`, zero budget leak.
+  #[test]
+  fn late_large_object_under_tight_room_falls_back_pre_emit_and_never_aborts_mid_body() {
+    /// Shape: 4 MiB blob pushed in Pack 2 whose single-slice peak exceeds 6 MiB free room.
+    const LATE_BLOB_BYTES: usize = 4 << 20;
+    /// Shape: 6 MiB steady free room where serial completes and parallel must never mid-body abort.
+    const TIGHT_ROOM: u64 = 6 << 20;
+    /// Shape: 64 MiB ample room where parallel must assemble all slices.
+    const AMPLE_ROOM: u64 = 64 << 20;
+
+    let fixture = push_away_late_large_blob_fixture(LATE_BLOB_BYTES);
+    let repository = fixture.repository;
     let (parallel, serial) = (
-      v2_fetch_req(next, true, None),
-      v2_fetch_req(next, false, None),
+      v2_fetch_req(fixture.tip, true, None),
+      v2_fetch_req(fixture.tip, false, None),
     );
     let (runs, budget_leak) = crate::test_store::run_on_first(
-      &daemon,
+      &fixture.daemon,
       move || async move {
         let _ = pack_table::evict_all();
         let before = shard_unreserved_budget_now();
@@ -6396,27 +6448,12 @@ mod tests {
       },
       std::time::Duration::from_secs(100),
     );
-    let wave_room_refusals = times_refused(&daemon, PartialRefused::WaveRoom);
-    daemon.stop();
+    let wave_room_refusals = times_refused(&fixture.daemon, PartialRefused::WaveRoom);
+    fixture.daemon.stop();
 
-    assert!(runs[0].ok, "serial control at 6 MiB must succeed");
-    assert!(
-      runs[3].ok && runs[3].slices > 0 && runs[3].fixed_len == Some(to_u64(runs[3].sent)),
-      "parallel control at 64 MiB must assemble whole: {:?}",
-      runs[3]
-    );
+    assert_late_large_object_controls(&runs[0], &runs[3]);
     for (idx, run) in runs[1..=2].iter().enumerate() {
-      assert!(
-        run.ok && run.ids == runs[0].ids,
-        "parallel clone #{idx} at 6 MiB must complete whole without mid-body abort: {run:?}"
-      );
-      if let Some(fixed) = run.fixed_len {
-        assert_eq!(
-          fixed,
-          to_u64(run.sent),
-          "latched Content-Length must match sent bytes"
-        );
-      }
+      assert_tight_room_parallel_fallback_run(idx, run, &runs[0]);
     }
     assert!(
       wave_room_refusals >= 2,
@@ -6425,6 +6462,58 @@ mod tests {
     assert!(
       budget_leak <= 0,
       "must not leak ShardBudget bytes across tight-room fallback and parallel runs: leak={budget_leak}"
+    );
+  }
+
+  /// Verifies one steady-squeeze `HttpExchange` parallel run completed with exact `Content-Length`,
+  /// matched the serial oracle object set, used parallel slices, and leaked zero `ShardBudget`.
+  fn assert_steady_room_parallel_exchange_run(
+    room_left: u64,
+    label: &str,
+    run: &SteadyRoomCloneResult,
+    expected_ids: &BTreeSet<ObjectId>,
+  ) {
+    assert!(
+      run.ended.is_ok(),
+      "{label} at room_left={room_left} must never abort mid-body: {:?}",
+      run.ended
+    );
+    assert!(
+      run.slices > 0,
+      "{label} at room_left={room_left} must run parallel slices"
+    );
+    assert_eq!(
+      run.fixed_len,
+      Some(to_u64(run.sent)),
+      "{label} at room_left={room_left} Content-Length must equal delivered bytes"
+    );
+    assert_eq!(
+      &run.ids, expected_ids,
+      "{label} at room_left={room_left} objects"
+    );
+    assert_eq!(
+      run.budget_leak, 0,
+      "{label} at room_left={room_left} zero budget leak"
+    );
+  }
+
+  /// Verifies one direct `PartialPackParallel` drain under zero free room finished without error,
+  /// delivered at least the promised byte count, and leaked zero `ShardBudget`.
+  fn assert_squeezed_direct_partial_outcome(inside_wave: bool, outcome: &SqueezedPartialOutcome) {
+    assert!(
+      outcome.ended.is_ok(),
+      "direct PartialPackParallel inside_wave={inside_wave} under 0 free room failed: {:?}",
+      outcome.ended
+    );
+    assert!(
+      to_u64(outcome.sent_wire) >= outcome.promised,
+      "direct stream inside_wave={inside_wave} sent {} < promised {}",
+      outcome.sent_wire,
+      outcome.promised
+    );
+    assert_eq!(
+      outcome.budget_leak, 0,
+      "direct stream inside_wave={inside_wave} zero budget leak"
     );
   }
 
@@ -6474,45 +6563,10 @@ mod tests {
       "serial oracle must succeed"
     );
     for (room_left, label, run) in &exchange_rows[1..] {
-      assert!(
-        run.ended.is_ok(),
-        "{label} at room_left={room_left} must never abort mid-body: {:?}",
-        run.ended
-      );
-      assert!(
-        run.slices > 0,
-        "{label} at room_left={room_left} must run parallel slices"
-      );
-      assert_eq!(
-        run.fixed_len,
-        Some(to_u64(run.sent)),
-        "{label} at room_left={room_left} Content-Length must equal delivered bytes"
-      );
-      assert_eq!(
-        &run.ids, expected_ids,
-        "{label} at room_left={room_left} objects"
-      );
-      assert_eq!(
-        run.budget_leak, 0,
-        "{label} at room_left={room_left} zero budget leak"
-      );
+      assert_steady_room_parallel_exchange_run(*room_left, label, run, expected_ids);
     }
-    for (inside_wave, outcome) in direct_rows {
-      assert!(
-        outcome.ended.is_ok(),
-        "direct PartialPackParallel inside_wave={inside_wave} under 0 free room failed: {:?}",
-        outcome.ended
-      );
-      assert!(
-        to_u64(outcome.sent_wire) >= outcome.promised,
-        "direct stream inside_wave={inside_wave} sent {} < promised {}",
-        outcome.sent_wire,
-        outcome.promised
-      );
-      assert_eq!(
-        outcome.budget_leak, 0,
-        "direct stream inside_wave={inside_wave} zero budget leak"
-      );
+    for (inside_wave, outcome) in &direct_rows {
+      assert_squeezed_direct_partial_outcome(*inside_wave, outcome);
     }
   }
 
