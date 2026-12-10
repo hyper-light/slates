@@ -292,14 +292,16 @@ fn current_epoch_by_kind(repo_id: RepositoryId, epoch_kind: u64) -> u64 {
 /// secret changesets (`slates_hg::serve::session::STREAMREQS`).
 const CAP_STREAMREQS_TOKEN: &[u8] = b"streamreqs";
 
-/// What a cache holds of a repository's `capabilities` reply, judged against its live policy.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a cache holds of a repository's `capabilities` reply, judged against its live policy. In the order their looks are
+/// joined by: the greatest of several is what the places looked in hold together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum CachedCapabilities {
   /// No copy is held.
   Absent,
-  /// Every copy held is the reply a request would be answered now.
+  /// A copy is held, and every one is the reply a request would be answered now.
   Live,
-  /// A copy held was made under another policy, or while a secret changeset hid `streamreqs`.
+  /// A copy held was made under another policy or while a secret changeset hid `streamreqs`, or could not be judged: a
+  /// writer held its slot.
   Stale,
 }
 
@@ -317,27 +319,44 @@ impl CachedCapabilities {
   }
 }
 
-/// [`SHARED_SMALL`]'s copy of `repo`'s `capabilities` reply, asked where the owner shard holds none
-/// of its own. Every other shard's copy names the shared slot it was decoded from and dies with it
-/// ([`shared_slot_seq_matches`]), so this one look answers for all of them.
+/// What [`SHARED_SMALL`] holds of `repo`'s `capabilities` reply, every way of its set judged. Every shard's copy but the
+/// owner's names the shared slot it was decoded from and dies with it ([`shared_slot_seq_matches`]), so this one look
+/// answers for all of them.
 fn shared_capabilities(
   namespace: u64,
   repo: &RepositoryRecord,
   live: (u64, u64),
 ) -> CachedCapabilities {
+  let Some(table) = SHARED_SMALL.get() else {
+    return CachedCapabilities::Absent;
+  };
   let key = WireKeyRef {
     namespace,
     repo_name: &repo.name,
     cmd: WireCmd::Capabilities,
     args: &[],
   };
-  match lookup_shared_small_with_origin(&key) {
-    Some(hit) if hit.repository.id == repo.id => {
-      CachedCapabilities::of(&hit.body, (hit.epoch, hit.policy_version), live)
+  let key_hash = shared_key_hash(&key);
+  let start = shared_set_start(key_hash, table.sets);
+  let ways = table.slots.get(start..start.saturating_add(SHARED_WAYS));
+  let judged = |(way, slot): (usize, &SharedSmallSlot)| {
+    let read = || read_shared_slot(slot, start.saturating_add(way), &key, key_hash);
+    match read_undisturbed(slot, read) {
+      Some(None) => CachedCapabilities::Absent,
+      Some(Some(hit)) if hit.repository.id == repo.id => {
+        CachedCapabilities::of(&hit.body, (hit.epoch, hit.policy_version), live)
+      }
+      Some(Some(_)) | None => CachedCapabilities::Stale,
     }
-    Some(_) => CachedCapabilities::Stale,
-    None => CachedCapabilities::Absent,
-  }
+  };
+  ways.map_or(CachedCapabilities::Stale, |ways| {
+    ways
+      .iter()
+      .enumerate()
+      .map(judged)
+      .max()
+      .unwrap_or(CachedCapabilities::Absent)
+  })
 }
 
 /// Whether repository `id` holds a secret changeset, which no served view shows.
@@ -353,10 +372,11 @@ pub(crate) fn has_secret_roots(state: &ShardState, id: RepositoryId) -> bool {
     })
 }
 
-/// Checks whether repository `id` is live, unyielded, store-held and secret-free, and whether every
-/// cached `capabilities` copy (the owner shard's, or [`SHARED_SMALL`]'s where it holds none) was
-/// made under its live policy, so a revlog-only push can preserve `WireCmd::Capabilities` across all
-/// shards with zero stale-policy or stale-streamreqs window.
+/// Checks whether repository `id` is live, unyielded, store-held and secret-free, and whether a
+/// `capabilities` copy is cached and every one (the owner shard's and [`SHARED_SMALL`]'s) was made
+/// under its live policy, so a revlog-only push can preserve `WireCmd::Capabilities` across all
+/// shards with zero stale-policy or stale-streamreqs window. With no copy found there is none to
+/// preserve, and the epoch moves on past any this shard could not see.
 fn repo_preserves_capabilities_in(state: &ShardState, id: RepositoryId) -> bool {
   let repos = state.db.partition().repositories();
   let Some(repo) = repos.repository(id) else {
@@ -374,24 +394,20 @@ fn repo_preserves_capabilities_in(state: &ShardState, id: RepositoryId) -> bool 
     return false;
   }
   let live = (current_policy_epoch(id), repo.policy.version);
-  let held = HG_SMALL_CACHE.with(|cell| {
+  let own = HG_SMALL_CACHE.with(|cell| {
     cell
       .try_borrow()
       .map_or(CachedCapabilities::Stale, |cache| {
         cache.capabilities_held(id, live)
       })
   });
-  let cached = match held {
-    CachedCapabilities::Absent => shared_capabilities(daemon_namespace(state), repo, live),
-    judged => judged,
-  };
-  cached != CachedCapabilities::Stale
+  own.max(shared_capabilities(daemon_namespace(state), repo, live)) == CachedCapabilities::Live
 }
 
 /// Invalidates revlog-dependent small wire entries and bulk entries for repository `id` across
 /// every shard by bumping [`REPO_EPOCHS`] ONLY while keeping `WireCmd::Capabilities` warm on its
 /// independent [`POLICY_EPOCHS`] generation.
-pub(crate) fn invalidate_repo_data(id: RepositoryId) {
+fn invalidate_repo_data_in(state: &mut ShardState, id: RepositoryId) {
   if let Some(slot) = REPO_EPOCHS.get(epoch_slot(id)) {
     slot.0.fetch_add(1, Ordering::AcqRel);
   }
@@ -404,7 +420,7 @@ pub(crate) fn invalidate_repo_data(id: RepositoryId) {
     if let Ok(mut cache) = cell.try_borrow_mut() {
       cache.reconcile_owner(crate::state::current_owner());
       cache.retire_repo(id);
-      cache.flush_shard_releases();
+      cache.flush_shard_releases_in(state);
     }
   });
 }
@@ -433,18 +449,26 @@ pub(crate) fn invalidate_repo_policy(id: RepositoryId) {
   });
 }
 
-/// Invalidates cached wire and bulk entries for repository `id` across every shard: preserves
-/// `WireCmd::Capabilities` on its policy-only epoch when live shard state proves a pure revlog
-/// push (unchanged policy, unyielded, store-held, zero secret roots, no stale copy cached on any
-/// shard), and bumps both data and policy epochs otherwise so policy edits, secret roots, destroys,
-/// or off-shard calls have zero stale window.
+/// Invalidates cached wire and bulk entries for repository `id` across every shard, as
+/// [`invalidate_revlogs_in`] does where this shard's state is to be had; both epochs bumped where it
+/// is not.
 pub(crate) fn invalidate_repo(id: RepositoryId) {
-  let preserve_caps =
-    crate::state::with_state(|state| repo_preserves_capabilities_in(state, id)).unwrap_or(false);
-  if preserve_caps {
-    invalidate_repo_data(id);
-  } else {
+  if crate::state::with_state(|state| invalidate_revlogs_in(state, id)).is_none() {
     invalidate_repo_policy(id);
+  }
+}
+
+/// Invalidates cached wire and bulk entries for repository `id` across every shard for a caller that
+/// holds its shard's state (a push's commit, in the step that put its index in place): preserves
+/// `WireCmd::Capabilities` on its policy-only epoch when that state proves a pure revlog push
+/// (unchanged policy, unyielded, store-held, zero secret roots, a live copy cached and no other),
+/// and bumps both data and policy epochs otherwise so policy edits, secret roots or destroys have
+/// zero stale window.
+pub(crate) fn invalidate_revlogs_in(state: &mut ShardState, id: RepositoryId) {
+  if repo_preserves_capabilities_in(state, id) {
+    invalidate_repo_data_in(state, id);
+  } else {
+    invalidate_repo_in(state, id);
   }
 }
 
@@ -1233,20 +1257,17 @@ impl ShardSmallCache {
   /// This shard's own copies of `repo_id`'s `WireCmd::Capabilities` reply against the live
   /// `(policy epoch, policy version)`: stale where any one is.
   fn capabilities_held(&self, repo_id: RepositoryId, live: (u64, u64)) -> CachedCapabilities {
-    let copies = self
+    self
       .by_repo
       .range((repo_id, 0)..=(repo_id, usize::MAX))
       .filter_map(|&(_, slot)| self.nodes.get(slot).and_then(Option::as_ref))
-      .filter(|node| node.key.cmd == WireCmd::Capabilities);
-    let mut held = CachedCapabilities::Absent;
-    for node in copies {
-      let entry = &node.entry;
-      held = CachedCapabilities::of(&entry.body, (entry.epoch, entry.policy_version), live);
-      if held == CachedCapabilities::Stale {
-        break;
-      }
-    }
-    held
+      .filter(|node| node.key.cmd == WireCmd::Capabilities)
+      .map(|node| {
+        let entry = &node.entry;
+        CachedCapabilities::of(&entry.body, (entry.epoch, entry.policy_version), live)
+      })
+      .max()
+      .unwrap_or(CachedCapabilities::Absent)
   }
 
   /// Effective byte cap after applying any test override.
@@ -1779,6 +1800,18 @@ fn read_shared_slot(
     slot_idx,
     seq: s1,
   })
+}
+
+/// What `read` makes of `slot`, where no writer held it or took it meanwhile; none where one did, so
+/// that a read which found nothing is never taken for a slot that holds nothing.
+fn read_undisturbed<T>(slot: &SharedSmallSlot, read: impl FnOnce() -> T) -> Option<T> {
+  let before = slot.seq.load(Ordering::Acquire);
+  if (before & 1) != 0 {
+    return None;
+  }
+  let read = read();
+  core::sync::atomic::fence(Ordering::Acquire);
+  (slot.seq.load(Ordering::Relaxed) == before).then_some(read)
 }
 
 /// Wait-free header-only check verifying `slot` holds a consistent snapshot matching
@@ -3541,14 +3574,16 @@ fn ensure_shared_small_like(key: &dyn WireKeyLike) {
 /// For `WireCmd::Capabilities`, verifies `entry.epoch == current_epoch(repo_id)` before
 /// re-stamping `entry.epoch` onto [`POLICY_EPOCHS`] (retaining `entry.data_epoch`) so subsequent
 /// revlog-only pushes preserve cached `capabilities` across all shards.
+///
+/// Whether it was stored: not where its epoch moved on since it was made, or the cache has no room.
 pub(crate) fn publish_small(
   key: WireKey,
   mut entry: SmallEntry,
   cap_bytes: usize,
   max_shared_bytes: usize,
-) {
+) -> bool {
   if current_epoch(entry.repo_id) != entry.epoch {
-    return;
+    return false;
   }
   entry.data_epoch = entry.epoch;
   if key.cmd == WireCmd::Capabilities {
@@ -3563,7 +3598,7 @@ pub(crate) fn publish_small(
     })
   });
   if !stored {
-    return;
+    return false;
   }
   if let Some((shared_key, shared_entry)) = shared_payload
     && (newly_stored
@@ -3581,6 +3616,7 @@ pub(crate) fn publish_small(
       }
     });
   }
+  true
 }
 
 /// Starts a budgeted [`BulkRecorder`] for `key` on this owner shard when no other concurrent
@@ -6342,6 +6378,116 @@ mod tests {
       !stale_still_live,
       "stale Capabilities entry in SHARED_SMALL must be invalidated (lookup_small must return None)"
     );
+  }
+
+  /// Where a repository's `capabilities` reply is cached as [`invalidate_repo`] judges it
+  /// ([`capabilities_outlive_a_push_only_where_a_live_copy_is_proved`]).
+  #[derive(Clone, Copy, Debug)]
+  enum Cached {
+    /// A reply made now, on the owner shard and in the shared table.
+    Everywhere,
+    /// The same, the owner shard's copy evicted.
+    SharedAlone,
+    /// None.
+    Nowhere,
+    /// A reply made now on the owner shard, and in the shared table one a secret changeset hid `streamreqs` from.
+    StaleShared,
+    /// [`Cached::Everywhere`], a writer holding the shared slot.
+    SharedHeld,
+    /// [`Cached::SharedAlone`], a writer holding the slot.
+    SharedAloneHeld,
+  }
+
+  /// The shared slot holding `key`.
+  fn shared_slot_of(key: &WireKey) -> &'static super::SharedSmallSlot {
+    let table = super::SHARED_SMALL.get().expect("the shared table");
+    let hash = super::shared_key_hash(key);
+    let start = super::shared_set_start(hash, table.sets);
+    table.slots[start..start + super::SHARED_WAYS]
+      .iter()
+      .find(|slot| slot.key_hash.load(core::sync::atomic::Ordering::Relaxed) == hash)
+      .expect("the key's slot")
+  }
+
+  /// R1 blocker 5: a push keeps `capabilities` cached only where what is cached is proved live. Do: cache a repository's
+  /// reply as each of [`Cached`] has it, and invalidate it as a push does. Expect: its policy epoch kept, and the reply
+  /// still served, where a live copy was found and no other; moved on, and nothing served, where none was found, a copy
+  /// was stale, or a writer held its slot. Red for the last four: a slot a writer held read as no copy, no copy was
+  /// taken for one that was live, and an owner holding a live copy never looked at the shared table.
+  #[test]
+  fn capabilities_outlive_a_push_only_where_a_live_copy_is_proved() {
+    let judged = crate::test_store::run_on_stored_shard(|| async move {
+      let owner = Principal::Uid {
+        host: slates_db::HostId(0),
+        uid: 1234,
+      };
+      let asked = (
+        "hg-capabilities-judged",
+        slates_ipc::protocol::VcsTool::Mercurial,
+        slates_ipc::protocol::ObjectFormat::Sha1,
+        "branch:default:0",
+      );
+      let id = crate::test_store::created(&owner, asked).await.0;
+      let (record, namespace) = crate::state::with_state(|state| {
+        let record = state.db.partition().repositories().repository(id).cloned();
+        (record.expect("the record"), super::daemon_namespace(state))
+      })
+      .expect("the shard's state");
+      let key = WireKey {
+        namespace,
+        repo_name: record.name.clone(),
+        cmd: WireCmd::Capabilities,
+        args: Vec::new(),
+      };
+      let cache = |body: &[u8], shared: usize| {
+        let media = slates_hg::http::MEDIA_TYPE_V1;
+        let made = (current_epoch(id), record.clone());
+        let entry = SmallEntry::new(&key, id, made.0, made.1, media, body.to_vec());
+        assert!(publish_small(key.clone(), entry, 1 << 20, shared));
+      };
+      let mut judged = Vec::new();
+      for cached in [
+        Cached::Everywhere,
+        Cached::SharedAlone,
+        Cached::Nowhere,
+        Cached::StaleShared,
+        Cached::SharedHeld,
+        Cached::SharedAloneHeld,
+      ] {
+        super::invalidate_repo_policy(id);
+        let live = b"batch getbundle streamreqs=generaldelta".as_slice();
+        match cached {
+          Cached::Nowhere => {}
+          Cached::StaleShared => {
+            cache(b"batch getbundle", usize::MAX);
+            cache(live, 0);
+          }
+          _ => cache(live, usize::MAX),
+        }
+        if matches!(cached, Cached::SharedAlone | Cached::SharedAloneHeld) {
+          clear_local_for_test();
+        }
+        let written = matches!(cached, Cached::SharedHeld | Cached::SharedAloneHeld)
+          .then(|| super::try_claim_slot(shared_slot_of(&key)).expect("the slot claimed"));
+        let before = super::current_policy_epoch(id);
+        invalidate_repo(id);
+        drop(written);
+        let kept = super::current_policy_epoch(id) == before;
+        clear_local_for_test();
+        judged.push((format!("{cached:?}"), kept, lookup_small(&key).is_some()));
+      }
+      judged
+    });
+    let expected = [
+      ("Everywhere", true),
+      ("SharedAlone", true),
+      ("Nowhere", false),
+      ("StaleShared", false),
+      ("SharedHeld", false),
+      ("SharedAloneHeld", false),
+    ]
+    .map(|(cached, kept)| (cached.to_owned(), kept, kept));
+    assert_eq!(judged, expected);
   }
 
   /// Probes `with_chunk_slice` across arbitrary `(start, max_len)` pairs near slab `boundary`.

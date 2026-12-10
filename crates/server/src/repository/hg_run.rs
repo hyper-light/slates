@@ -27,8 +27,9 @@
 //! too, not derived where it lands: it is the intake's index (each revision's text identity, base and chunk's place),
 //! which the `Record` alone does not give, so one producer makes it and a holder lands the owner's segment verbatim
 //! (`vcs_store::homed_run_on_store`). At the entry, the segment list (each segment's sequence and its three sections by
-//! identity and length) is homed and landed as a changeset of its own, then let go the same way ([`list_landed`]), and
-//! the register's record names the list alone, O(1) whatever the history. A homing short of `f + 1` within its budget
+//! identity and length) is held, homed and landed as a section is, in a changeset of its own, and let go the same way
+//! once that changeset is durable here and every home has published what it kept ([`finish_list_landed`]); the register's
+//! record names the list alone, O(1) whatever the history. A homing short of `f + 1` within its budget
 //! refuses the push in slates' words that it was not made durable (`hg_push`'s `HOMED_SHORT`), nothing of it recorded,
 //! its attempt's holds let go at every home (A-727 (d1a)); committed, they move to the repository's records. Readers see only what an entry names: the
 //! served view is the index the entries made, and a landed segment's texts are reached only through it. The push takes
@@ -424,6 +425,15 @@ impl Run {
     }
   }
 
+  /// A barrier of its own for each of `count` objects homed side by side ([`homed_together`]), each keeping its homes'
+  /// latest tickets with those of the objects homed on it before.
+  fn barriers(&mut self, count: usize) -> &mut [homes::Barrier] {
+    if self.tickets.len() < count {
+      self.tickets.resize_with(count, homes::Barrier::default);
+    }
+    self.tickets.get_mut(..count).unwrap_or_default()
+  }
+
   /// Its attempt as its register record names it (record v13: the node, the process and the number its holds in the
   /// region are for), once its homing began.
   pub(crate) fn attempt(&self) -> Option<(u64, u64, u64)> {
@@ -523,16 +533,21 @@ fn abandoned(state: &mut ShardState, repository: RepositoryId, ranges: Vec<(u64,
   let key = u128::from_be_bytes(repository.bytes);
   let forgetting = async move {
     for sequence in ranges.iter().flat_map(|(first, last)| *first..=*last) {
-      let forgot = disk.forget(key, sequence).await;
-      let _ = crate::state::with_state(|state| match forgot {
-        Ok(rows) => state.count(RUN_ROWS_FORGOTTEN, rows),
-        Err(_) => state.count(RUN_ROWS_UNFORGOTTEN, 1),
-      });
+      forgotten(&disk, (key, sequence)).await;
     }
   };
   if slates_rt::futures::spawn_detached(forgetting).is_err() {
     state.count(RUN_ROWS_UNFORGOTTEN, 1);
   }
+}
+
+/// Forgets changeset `sequence` of the repository keyed `key` on `disk`, one no entry names, counted.
+async fn forgotten(disk: &StoreHandle, (key, sequence): (u128, u64)) {
+  let forgot = disk.forget(key, sequence).await;
+  let _ = crate::state::with_state(|state| match forgot {
+    Ok(rows) => state.count(RUN_ROWS_FORGOTTEN, rows),
+    Err(_) => state.count(RUN_ROWS_UNFORGOTTEN, 1),
+  });
 }
 
 /// Counter: the bytes of pushes' file texts let go of the content store once the segment carrying them was durable
@@ -1715,21 +1730,23 @@ impl HeldSegment {
     }
   }
 
-  /// Homes its sections side by side for `run`'s attempt ([`homed_together`]), `sections` the bytes the segment was made
-  /// of: the parts its landing hands the store. No parts where a home kept a section's bytes: the landing reads them from
-  /// the content store then.
+  /// Homes its sections side by side for `run`'s attempt ([`sections_homed`]), `sections` the bytes the segment was made
+  /// of: the parts its landing hands the store.
   pub(crate) async fn homed(
     &self,
     run: &mut Run,
     sections: [PrehashedSection; 3],
-  ) -> Option<Result<Option<Vec<Part>>, HomeRefused>> {
-    let sources = crate::state::with_state(|state| section_sources(state, sections))?;
-    sections_homed(run, &self.section_lens(), sources).await
+  ) -> Option<Result<Vec<Part>, HomeRefused>> {
+    sections_homed(run, self.parts(sections).collect()).await
   }
 
-  /// Its three sections, each by kind and length, in the order it lands them.
-  fn section_lens(&self) -> [(SectionKind, u64); 3] {
-    self.sections().map(|(kind, (_, len))| (kind, len))
+  /// `sections`, the bytes it was made of, each by its kind in the order it lands them.
+  fn parts(
+    &self,
+    sections: [PrehashedSection; 3],
+  ) -> impl Iterator<Item = (SectionKind, PrehashedSection)> + use<> {
+    let kinds = self.sections().map(|(kind, _)| kind);
+    kinds.into_iter().zip(sections)
   }
 
   /// Lands it on the node's store through the store's sliced landing: each section a piece at a time
@@ -1752,9 +1769,8 @@ impl HeldSegment {
   }
 
   /// Lands it buffered as `header`'s changeset, flushed with the run's list: from `parts`, its sections' own bytes, or
-  /// from the content store where there are none. A keyed section longer than a piece is digested off the store's owner
-  /// ([`digested_section`]); sections that all fit one go to the owner in one message, as they do where the daemon has
-  /// no bulk helper to digest them.
+  /// from the content store where there are none ([`section_landed`]). Sections that all fit a piece go to the owner in
+  /// one message, as they do where the daemon has no bulk helper to digest them.
   pub(crate) async fn landed_buffered(
     &self,
     disk: &StoreHandle,
@@ -1773,16 +1789,8 @@ impl HeldSegment {
     const SEGMENT_SECTIONS: u16 = 3;
     header.sections = SEGMENT_SECTIONS;
     let mut open = disk.begin(header).await?;
-    for ((kind, held), bytes) in self.sections().into_iter().zip(parts) {
-      match bytes {
-        Some(bytes) if kind != SectionKind::Texts && bytes.len() > PIECE_BYTES => {
-          digested_section(&mut open, (kind, held), bytes).await?;
-        }
-        _ => {
-          open.section(kind, held.1).await?;
-          held_streamed(&mut open, held).await?;
-        }
-      }
+    for (section, bytes) in self.sections().into_iter().zip(parts) {
+      section_landed(&mut open, section, bytes).await?;
     }
     open.commit_buffered().await
   }
@@ -1829,6 +1837,24 @@ impl Drop for HeldSegment {
   fn drop(&mut self) {
     if self.pinned {
       let _ = crate::state::with_state(|state| self.given_back(state, false));
+    }
+  }
+}
+
+/// Lands the section `kind` the content store holds as `held` into `open`: a keyed one longer than a piece from `bytes`
+/// with its digests made off the store's owner ([`digested_section`]), any other from the content store.
+async fn section_landed(
+  open: &mut SlicedLanding,
+  (kind, held): (SectionKind, (ContentId, u64)),
+  bytes: Option<Vec<u8>>,
+) -> Result<(), OwnerError> {
+  match bytes {
+    Some(bytes) if kind != SectionKind::Texts && bytes.len() > PIECE_BYTES => {
+      digested_section(open, (kind, held), bytes).await
+    }
+    _ => {
+      open.section(kind, held.1).await?;
+      held_streamed(open, held).await
     }
   }
 }
@@ -1883,7 +1909,8 @@ struct DigestedSection {
 
 impl SectionDigest {
   /// Cuts the section into slabs from its end and digests each: a cut copies only the slab it takes off, and the first
-  /// slab keeps the section's own buffer.
+  /// slab keeps the section's own buffer, the room the others left given back. So the slabs hold the section's bytes
+  /// once, whatever waits for them to be written.
   fn run(self) -> DigestedSection {
     let Self {
       context,
@@ -1900,6 +1927,7 @@ impl SectionDigest {
         break Ok(Some(digested));
       };
       let slab = if start == 0 {
+        bytes.shrink_to_fit();
         core::mem::take(&mut bytes)
       } else {
         bytes.split_off(start)
@@ -1918,13 +1946,14 @@ impl SectionDigest {
   }
 }
 
-/// `bytes`, the section `context` was opened for, cut into slabs digested on a bulk helper; none where no helper is
-/// free: run here it would hold the shard for the whole section's hashing. `budget` is held until the helper is done.
+/// `bytes`, the section `context` was opened for, cut into slabs digested on a bulk helper, beside `budget`, the room
+/// they are charged to until they are written; none where no helper is free: run here it would hold the shard for the
+/// whole section's hashing.
 async fn digested_slabs(
   context: PreDigestContext,
   bytes: Vec<u8>,
   budget: ShardBudgetGuard,
-) -> Result<Option<Vec<PreDigestedSlab>>, StoreError> {
+) -> Result<Option<(Vec<PreDigestedSlab>, ShardBudgetGuard)>, StoreError> {
   let cancel = BatchCancelHandle::new()
     .map_err(|_| StoreError::Sizing("section digest cancel slots exhausted"))?;
   let in_flight = InFlightBatchGuard::new(budget, cancel);
@@ -1939,17 +1968,18 @@ async fn digested_slabs(
   }
   let DigestedSection { slabs, _cancel } = job.join().await.ok_or(StoreError::BadRow)?;
   drop(_cancel);
-  in_flight
-    .disarm()
-    .map(drop)
-    .map_err(|_| StoreError::BadRow)?;
-  slabs?.ok_or(StoreError::BadRow).map(Some)
+  let charged = in_flight.disarm().map_err(|_| StoreError::BadRow)?;
+  let slabs = slabs?.ok_or(StoreError::BadRow)?;
+  Ok(Some((
+    slabs,
+    charged.unwrap_or_else(ShardBudgetGuard::empty),
+  )))
 }
 
 /// Lands `bytes`, the keyed section `kind` the content store holds as `held`, with its digests made on a bulk helper: the
-/// store's owner writes the slabs and hashes none of them again, and this shard copies none of them. Where the shard's
-/// budget cannot hold the slabs beside the section, or no helper is free, the section is streamed from the content store
-/// and the owner hashes it.
+/// store's owner writes the slabs and hashes none of them again, and this shard copies none of them. Each slab stays
+/// charged to the shard's budget until the owner has written it. Where the budget cannot hold the slabs beside the
+/// section, or no helper is free, the section is streamed from the content store and the owner hashes it.
 async fn digested_section(
   open: &mut SlicedLanding,
   (kind, held): (SectionKind, (ContentId, u64)),
@@ -1961,12 +1991,14 @@ async fn digested_section(
   };
   let context = open.section_predigest(kind, held.1).await?;
   let digested = digested_slabs(context, bytes, budget).await;
-  let Some(slabs) = digested.map_err(OwnerError::Store)? else {
+  let Some((slabs, mut charged)) = digested.map_err(OwnerError::Store)? else {
     return held_streamed(open, held).await;
   };
   let count = u64::try_from(slabs.len()).unwrap_or(u64::MAX);
   for slab in slabs {
+    let written = u64::try_from(slab.len()).unwrap_or(u64::MAX);
     drop(open.part_predigested(slab).await?);
+    charged.release_part(written);
   }
   let _ = crate::state::with_state(|state| state.count(PREDIGESTED_SEGMENT_SLABS, count));
   Ok(())
@@ -2115,63 +2147,67 @@ impl PrehashedSection {
       Self::Windows(hw) => hw.into_bytes(),
     }
   }
-
-  /// The section as a homing takes it, its bytes given back once homed.
-  fn into_source(self) -> HomeSource {
-    match self {
-      Self::Single(hashed) => HomeSource::Hashed(hashed),
-      Self::Windows(hw) => HomeSource::Windows(hw),
-    }
-  }
 }
 
-/// How `section`, held in this shard's content store, goes to its homes, with its bytes where they stay here. They are
-/// moved to another shard's home and come back, never read from the content store again. Named by identity instead where
-/// its home is this shard, which copies none, or where a home is another node: one that dies takes the bytes it was sent
-/// with it, and the homing that ranks its homes again reads them from the content store.
-fn section_source(state: &ShardState, section: PrehashedSection) -> (HomeSource, Option<Vec<u8>>) {
-  let identity = section.identity();
-  let homed_here = homes::home_of(&state.shards, &identity) == Some(state.shard);
-  if homed_here || state.fleet.members().len() > 1 {
-    let source = HomeSource::Held(identity, section.len());
-    return (source, Some(section.into_bytes()));
-  }
-  (section.into_source(), None)
-}
-
-/// Sections as their homings take them, each beside its bytes where they stay here.
-type Sources = (Vec<HomeSource>, Vec<Option<Vec<u8>>>);
-
-/// [`section_source`] of each of `sections`.
-fn section_sources(state: &ShardState, sections: [PrehashedSection; 3]) -> Sources {
-  sections
-    .into_iter()
-    .map(|section| section_source(state, section))
-    .unzip()
-}
-
-/// Homes `sections`, a changeset's by kind and length, side by side for `run`'s attempt ([`homed_together`]): the parts
-/// they land as, or the first homing's refusal where one fell short. No parts where a section's bytes did not come
-/// back. None when the shard's state is gone.
+/// Homes `sections`, a changeset's, each held whole in this shard's content store, side by side for `run`'s attempt
+/// ([`homed_together`]): the parts they land as, or the first homing's refusal where one fell short. None when the
+/// shard's state is gone.
+///
+/// Each homing is given its section by identity, whatever the region's size, and the bytes stay here for the landing: a
+/// home that dies with the bytes it was sent costs the landing nothing.
 async fn sections_homed(
   run: &mut Run,
-  sections: &[(SectionKind, u64)],
-  (sources, kept): Sources,
-) -> Option<Result<Option<Vec<Part>>, HomeRefused>> {
-  let homed = homed_together(run, sources).await?;
-  let parts: Result<Vec<Part>, HomeRefused> = sections
+  sections: Vec<(SectionKind, PrehashedSection)>,
+) -> Option<Result<Vec<Part>, HomeRefused>> {
+  let sources = sections
     .iter()
-    .zip(homed.into_iter().zip(kept))
-    .map(|((kind, _), ((outcome, back), kept))| outcome.map(|_| (*kind, kept.unwrap_or(back))))
+    .map(|(_, section)| HomeSource::Held(section.identity(), section.len()))
     .collect();
-  Some(parts.map(|parts| {
-    let whole = parts.len() == sections.len()
-      && sections
-        .iter()
-        .zip(&parts)
-        .all(|((_, len), (_, bytes))| u64::try_from(bytes.len()) == Ok(*len));
-    whole.then_some(parts)
+  let homed = homed_together(run, sources).await?;
+  Some(homed.map(|()| {
+    sections
+      .into_iter()
+      .map(|(kind, section)| (kind, section.into_bytes()))
+      .collect()
   }))
+}
+
+/// A run's segment list held whole in the origin's content store, pinned there as a segment's sections are
+/// ([`HeldSegment`]), until it is given back or dropped.
+#[derive(Debug)]
+struct HeldList {
+  identity: ContentId,
+  len: u64,
+  pinned: bool,
+}
+
+impl HeldList {
+  /// Holds `list`; none where the content store refused it.
+  fn hold(state: &mut ShardState, list: &PrehashedSection) -> Option<HeldList> {
+    let identity = put_held_section_prehashed(state, list)?;
+    Some(HeldList {
+      identity,
+      len: list.len(),
+      pinned: true,
+    })
+  }
+
+  /// Gives back its hold, as [`HeldSegment::given_back`] gives back a segment's.
+  fn given_back(&mut self, state: &mut ShardState, landed: bool) {
+    if !core::mem::take(&mut self.pinned) {
+      return;
+    }
+    unpin_sections(state, [self.identity]);
+    give_back_sections(state, [self.identity], landed);
+  }
+}
+
+impl Drop for HeldList {
+  fn drop(&mut self) {
+    if self.pinned {
+      let _ = crate::state::with_state(|state| self.given_back(state, false));
+    }
+  }
 }
 
 /// A push's one segment kept back to land with its list (module docs, "One changeset for a small push").
@@ -2354,10 +2390,6 @@ pub(crate) const HOMED_SHORT: &str = "vcs.hg.push_homed_short";
 /// name in the status report.
 pub(crate) const CONCURRENT_SECTION_HOMES: &str = "vcs.hg.push.concurrent_section_homes";
 
-/// What one homing of [`homed_together`] came to: the object's identity once `f + 1` homes kept it, or its refusal, and
-/// the bytes it was handed, given back (none for content held whole).
-type HomedObject = (Result<ContentId, HomeRefused>, Vec<u8>);
-
 /// A future run beside others by [`joined`].
 type Joining<'a, T> = core::pin::Pin<Box<dyn core::future::Future<Output = T> + 'a>>;
 
@@ -2387,36 +2419,32 @@ async fn joined<T>(mut futures: Vec<Joining<'_, T>>) -> Vec<T> {
 
 /// `sources`, objects of one push, homed in the region side by side for `run`'s attempt (ruling R, git's path:
 /// `homes::home_in_region` within the fleet's homing budget, each home answering once its image holding it is
-/// published): each refusal logged and counted, the attempt's hold of that object let go. None when the shard's state is
-/// gone.
+/// published): each refusal logged and counted, the first answered. None when the shard's state is gone.
 ///
-/// No home's keep is waited for here: each home shard's ticket is kept, a barrier a source, and the push waits for them
-/// all once before its entry names what they kept ([`finish_list_landed`]).
-async fn homed_together(run: &mut Run, sources: Vec<HomeSource>) -> Option<Vec<HomedObject>> {
+/// The attempt names every object before any is homed, so a push dropped here lets go of each at every home that kept it,
+/// whichever of them had ended.
+///
+/// No home's keep is waited for here: each home shard's ticket is kept, and the push waits for them all once before its
+/// entry names what they kept ([`tickets_published`]).
+async fn homed_together(
+  run: &mut Run,
+  sources: Vec<HomeSource>,
+) -> Option<Result<(), HomeRefused>> {
   let (origin, shards, owner) =
     crate::state::with_state(|state| (state.shard, state.shards.clone(), run.owner(state)))?;
   let owner = match owner {
     Ok(owner) => owner,
-    Err(refused) => {
-      return Some(
-        sources
-          .into_iter()
-          .map(|source| (Err(refused.clone()), source.into_given_back()))
-          .collect(),
-      );
-    }
+    Err(refused) => return Some(Err(refused)),
   };
   let identities: Vec<ContentId> = sources.iter().map(HomeSource::identity).collect();
-  if run.tickets.len() < sources.len() {
-    run
-      .tickets
-      .resize_with(sources.len(), homes::Barrier::default);
+  for identity in &identities {
+    run.attempt.homed(*identity);
   }
   let budget = crate::fleet::homing_budget();
   let shards = shards.as_slice();
   let homings = sources
     .into_iter()
-    .zip(run.tickets.iter_mut())
+    .zip(run.barriers(identities.len()))
     .map(|(source, barrier)| -> Joining<'_, homes::Homed> {
       Box::pin(homes::home_in_region_deferred(
         origin,
@@ -2435,33 +2463,25 @@ async fn homed_together(run: &mut Run, sources: Vec<HomeSource>) -> Option<Vec<H
         u64::try_from(ended.len()).unwrap_or(u64::MAX),
       );
     }
-    identities
+    let noted: Vec<Result<(), HomeRefused>> = identities
       .into_iter()
       .zip(ended)
-      .map(|(identity, homed)| {
-        (
-          homing_noted(state, run, identity, homed.outcome),
-          homed.bytes,
-        )
-      })
-      .collect()
+      .map(|(identity, homed)| homing_noted(state, identity, homed.outcome))
+      .collect();
+    noted.into_iter().collect()
   })
 }
 
-/// Notes how the homing of `identity` for `run`'s attempt ended: held by the attempt, or its hold let go, the shortfall
-/// logged and counted.
+/// Counts how the homing of `identity` ended, a shortfall logged: whether it was homed as itself.
 fn homing_noted(
   state: &mut ShardState,
-  run: &mut Run,
   identity: ContentId,
   outcome: Result<ContentId, HomeRefused>,
-) -> Result<ContentId, HomeRefused> {
+) -> Result<(), HomeRefused> {
   if outcome == Ok(identity) {
-    run.attempt.homed(identity);
     state.count(OBJECTS_HOMED, 1);
-    return Ok(identity);
+    return Ok(());
   }
-  run.attempt.release_one(identity);
   state.count(HOMED_SHORT, 1);
   slates_machine::log_line!(
     "slates-server: partition {}: a Mercurial push's object {identity:?} homed short of f + 1 homes: {outcome:?}",
@@ -2470,21 +2490,35 @@ fn homing_noted(
   Err(outcome.err().unwrap_or(HomeRefused::Unanswered))
 }
 
+/// Waits once for every ticket of `barriers`, a push's homings' ([`homed_together`]), to be published at its home
+/// (`homes::barrier_published`, each side by side), from shard `origin` of `shards`: whether every one was.
+async fn tickets_published(
+  (origin, shards): (u16, &[u16]),
+  mut barriers: Vec<homes::Barrier>,
+) -> bool {
+  let budget = crate::fleet::homing_budget();
+  let waits = barriers
+    .iter_mut()
+    .map(|barrier| -> Joining<'_, bool> {
+      Box::pin(homes::barrier_published((origin, shards), barrier, budget))
+    })
+    .collect();
+  joined(waits).await.into_iter().all(|published| published)
+}
+
 /// One segment-list landing in flight on `slates-store` (`disk.land` executing the single `SLSF`
 /// durability barrier and buffered-segment drain concurrently with shard-0 worktree building), the
 /// push's one segment landing with it where it was kept back.
-/// Dropping before [`finish_list_landed`] cleanly lets go of the homed list object and forgets the
-/// landed sequence whether `disk.land` finishes before or after drop, so no orphaned row or
-/// content hold remains.
+/// Dropping before [`finish_list_landed`] forgets the landed sequence whether `disk.land` finishes
+/// before or after drop, and releases the list and the segment as they are held: let go as landed,
+/// a home would look for them by rows the forgetting drops (another owner's content there with them).
 pub(crate) struct PendingListLand {
   /// The node's changeset store (for cancel-safe cleanup when `disk.land` finished before drop).
   disk: StoreHandle,
   /// The repository key (`u128::from_be_bytes`).
   repository: u128,
-  /// Homed identity of the segment-list record.
-  identity: slates_vcs::ContentId,
-  /// Serialized byte length of the segment-list record.
-  len: u64,
+  /// The segment-list record, held on the origin.
+  list: HeldList,
   /// The sequence the register's record names for the list.
   sequence: u64,
   /// The sequence the changeset holding the list lands at: the list's own, or its sole segment's.
@@ -2504,66 +2538,51 @@ impl Drop for PendingListLand {
     }
     #[cfg(test)]
     release_list_land(self.landed_at);
-    // Only let go as landed and forget when `disk.land` wrote the list (`true`); when it returned
-    // `false`, no store row exists and `run.abandon` / `AttemptHolds::drop` releases the homed
-    // list object.
+    // Forgotten only where `disk.land` wrote it (`true`): refused, no store row exists.
     if let Ok(Some(true)) = self.outcome.try_recv() {
-      let identity = self.identity;
-      let _ = crate::state::with_state(|state| {
-        let shards = state.shards.clone();
-        crate::vcs_store::let_go_landed_pack_among(state, &identity, &shards);
-      });
       let disk = self.disk.clone();
-      let (repository, sequence) = (self.repository, self.landed_at);
-      let _ = slates_rt::futures::spawn_detached(async move {
-        let _ = disk.forget(repository, sequence).await;
-      });
+      let landed = (self.repository, self.landed_at);
+      let forgetting = async move { forgotten(&disk, landed).await };
+      if slates_rt::futures::spawn_detached(forgetting).is_err() {
+        let _ = crate::state::with_state(|state| state.count(RUN_ROWS_UNFORGOTTEN, 1));
+      }
     }
   }
 }
 
-/// A run's segment list written ([`listed`]): its identity and length, the segment landing with it, and the sections of
-/// their changeset, each by kind and length, as a homing takes it and with its bytes where they stay here.
+/// A run's segment list written and held ([`listed`]), the segment landing with it, and the sections of their changeset.
 struct Listed {
-  identity: ContentId,
-  len: u64,
+  list: HeldList,
   sole: Option<(HeldSegment, Vec<FileContents>)>,
-  sections: Vec<(SectionKind, u64)>,
-  sources: Sources,
+  sections: Vec<(SectionKind, PrehashedSection)>,
 }
 
-/// What `run`'s list lands as: its segments', or that of the one kept back, whose sections go before it.
-fn listed(state: &ShardState, run: &mut Run) -> Result<Listed, ListUnlanded> {
+/// What `run`'s list lands as: its segments', or that of the one kept back, whose sections go before it. Refused, `run`
+/// keeps that segment, whose hold its end gives back.
+fn listed(state: &mut ShardState, run: &mut Run) -> Result<Listed, ListUnlanded> {
   let window = state.vcs_stores.content().map_or(0, ContentStore::window);
-  let sole = run.sole.take();
-  let list = match sole.as_ref() {
+  let written = match run.sole.as_ref() {
     Some(sole) => record::write_segment_list(&[sole.held.entry()]),
     None => record::write_segment_list(&run.entries),
-  }
-  .ok_or(ListUnlanded::NoSegment)?;
-  let list = PrehashedSection::hash_vec(list, window).ok_or(ListUnlanded::StoreRefused)?;
-  let (identity, len) = (list.identity(), list.len());
-  let (mut sections, mut sources, mut held) = (Vec::new(), Sources::default(), None);
-  if let Some(sole) = sole {
+  };
+  let written = written.ok_or(ListUnlanded::NoSegment)?;
+  let section = PrehashedSection::hash_vec(written, window).ok_or(ListUnlanded::StoreRefused)?;
+  let list = HeldList::hold(state, &section).ok_or(ListUnlanded::StoreRefused)?;
+  let mut sections = Vec::new();
+  let sole = run.sole.take().map(|sole| {
     let SoleSegment {
-      held: segment,
+      held,
       sections: bytes,
       contents,
     } = *sole;
-    sections.extend(segment.section_lens());
-    sources = section_sources(state, bytes);
-    held = Some((segment, contents));
-  }
-  sections.push((SectionKind::Record, len));
-  // The list is held in no content store, so its bytes themselves are what its homes are sent.
-  sources.0.push(list.into_source());
-  sources.1.push(None);
+    sections.extend(held.parts(bytes));
+    (held, contents)
+  });
+  sections.push((SectionKind::Record, section));
   Ok(Listed {
-    identity,
-    len,
-    sole: held,
+    list,
+    sole,
     sections,
-    sources,
   })
 }
 
@@ -2576,18 +2595,15 @@ pub(crate) async fn start_list_landed(
   repository: RepositoryId,
 ) -> Option<Result<PendingListLand, ListUnlanded>> {
   let Listed {
-    identity,
-    len,
+    list,
     sole,
     sections,
-    sources,
   } = match crate::state::with_state(|state| listed(state, run))? {
     Ok(listed) => listed,
     Err(unlanded) => return Some(Err(unlanded)),
   };
-  let parts = match sections_homed(run, &sections, sources).await? {
-    Ok(Some(parts)) => parts,
-    Ok(None) => return Some(Err(ListUnlanded::StoreRefused)),
+  let parts = match sections_homed(run, sections).await? {
+    Ok(parts) => parts,
     Err(refused) => return Some(Err(ListUnlanded::Unhomed(refused))),
   };
   let taken = crate::state::with_state(|state| {
@@ -2626,14 +2642,9 @@ pub(crate) async fn start_list_landed(
     #[cfg(test)]
     parked_for_list_land(landed_at).await;
     let ok = disk_for_task.land(header, parts).await.is_ok();
-    // When `disk.land` returned `false`, no store row exists and `run.abandon` /
-    // `AttemptHolds::drop` releases the homed list object.
+    // Its push is gone: forgotten where it landed, since no entry will name it.
     if out_tx.try_send(ok).is_err() && ok {
-      let _ = crate::state::with_state(|state| {
-        let shards = state.shards.clone();
-        crate::vcs_store::let_go_landed_pack_among(state, &identity, &shards);
-      });
-      let _ = disk_for_task.forget(repo_u128, landed_at).await;
+      forgotten(&disk_for_task, (repo_u128, landed_at)).await;
     }
   });
   if spawned.is_err() {
@@ -2644,8 +2655,7 @@ pub(crate) async fn start_list_landed(
   Some(Ok(PendingListLand {
     disk,
     repository: repo_u128,
-    identity,
-    len,
+    list,
     sequence,
     landed_at,
     sole,
@@ -2658,43 +2668,64 @@ pub(crate) async fn start_list_landed(
 /// push"; non-vacuity). Format: a counter name in the status report.
 pub(crate) const SINGLE_CHANGESET_INC_PUSHES: &str = "vcs.hg.push.single_changeset_inc_pushes";
 
-/// Notes a [`PendingListLand`]'s changeset landed: its sequence in `run`, the list's home told to let its copy go, and
-/// the segment that landed with it counted and given back as a segment's landing does.
-fn list_noted(state: &mut ShardState, run: &mut Run, pending: &mut PendingListLand) {
-  state.count(LIST_RECORD_BYTES, pending.len);
-  let shards = state.shards.clone();
-  crate::vcs_store::let_go_landed_pack_among(state, &pending.identity, &shards);
-  let Some((mut held, contents)) = pending.sole.take() else {
-    run.landed_at(pending.landed_at);
-    return;
-  };
-  run.landed(held.entry(), &contents);
-  held.given_back(state, true);
-  count_landed(state, held.section_bytes());
-  state.count(SEGMENTS_LANDED, 1);
-  state.count(SINGLE_CHANGESET_INC_PUSHES, 1);
-  let resident = contents_bytes(state, &contents);
-  run.texts_noted(state, (resident, 0));
-}
-
-/// Awaits `pending`'s changeset: whether it landed, noted in `run` the moment it has ([`list_noted`]), so a push dropped
-/// while its homes' barriers are still awaited forgets it with the run.
+/// Awaits `pending`'s changeset: whether it landed, its sequence noted in `run` the moment it has, so a push dropped while
+/// its homes' barriers are still awaited forgets it with the run. Nothing is let go yet ([`list_ended`]).
 async fn list_settled(run: &mut Run, pending: &mut PendingListLand) -> bool {
   let landed = pending.outcome.recv().await.unwrap_or(false);
   pending.settled = true;
-  crate::state::with_state(|state| {
-    if landed {
-      list_noted(state, run, pending);
-    } else if pending.sole.is_some() {
-      state.count(SEGMENTS_UNLANDED, 1);
-    }
-    landed
-  })
-  .unwrap_or(false)
+  if landed {
+    run.landed_at(pending.landed_at);
+  }
+  landed
+}
+
+/// Ends `pending`'s landing, whether it `landed` here and every home's keep was `homed` durably: both, and its objects are
+/// let go where they lie on the store, the segment that landed with the list noted as a segment's landing is; either
+/// short, and they are released as they are held. The run's forgetting drops the changeset's rows then, so a home told
+/// they landed would look for its windows, another owner's with them, where nothing is.
+fn list_ended(
+  state: &mut ShardState,
+  run: &mut Run,
+  pending: &mut PendingListLand,
+  (landed, homed): (bool, bool),
+) -> Result<(), ListUnlanded> {
+  let complete = landed && homed;
+  pending.list.given_back(state, complete);
+  let sole = pending.sole.take().map(|(mut held, contents)| {
+    held.given_back(state, complete);
+    (held, contents)
+  });
+  if !complete {
+    return Err(list_short(state, landed, sole.is_some()));
+  }
+  state.count(LIST_RECORD_BYTES, pending.list.len);
+  if let Some((held, contents)) = sole {
+    run.revisions_landed(&contents);
+    run.entries.push(held.entry());
+    count_landed(state, held.section_bytes());
+    state.count(SEGMENTS_LANDED, 1);
+    state.count(SINGLE_CHANGESET_INC_PUSHES, 1);
+    let resident = contents_bytes(state, &contents);
+    run.texts_noted(state, (resident, 0));
+  }
+  Ok(())
+}
+
+/// Why a list's landing ended short, counted: refused by the store (with a segment `beside` it, that one too), or landed
+/// and its homes' keeps not all durable.
+fn list_short(state: &mut ShardState, landed: bool, beside: bool) -> ListUnlanded {
+  if landed {
+    state.count(HOMED_SHORT, 1);
+    return ListUnlanded::Unhomed(HomeRefused::Unanswered);
+  }
+  if beside {
+    state.count(SEGMENTS_UNLANDED, 1);
+  }
+  ListUnlanded::StoreRefused
 }
 
 /// Awaits a [`PendingListLand`] launched by [`start_list_landed`] beside the region homes' durability
-/// barriers (`barrier_published`): both hold before any register entry may name the run.
+/// barriers ([`tickets_published`]): both hold before any register entry may name the run.
 pub(crate) async fn finish_list_landed(
   run: &mut Run,
   mut pending: PendingListLand,
@@ -2702,31 +2733,22 @@ pub(crate) async fn finish_list_landed(
   #[cfg(test)]
   release_list_land(pending.landed_at);
   let (origin, shards) = crate::state::with_state(|state| (state.shard, state.shards.clone()))?;
-  let budget = crate::fleet::homing_budget();
-  let shards = shards.as_slice();
-  let listed = (pending.identity, pending.len, pending.sequence);
+  let listed = (pending.list.identity, pending.list.len, pending.sequence);
   // The one barrier (A-727's rule, group commit per shard): every object the record will name, through its list, durable
   // at every home, each home shard's latest ticket published (this node's each at its shard, a remote home's by one
   // exchange), before the record is written.
-  let mut tickets = core::mem::take(&mut run.tickets);
+  let tickets = core::mem::take(&mut run.tickets);
   let landing: Joining<'_, bool> = Box::pin(list_settled(run, &mut pending));
-  let durable = tickets.iter_mut().map(|barrier| -> Joining<'_, bool> {
-    Box::pin(homes::barrier_published((origin, shards), barrier, budget))
-  });
-  let ended = joined(core::iter::once(landing).chain(durable).collect()).await;
-  let (landed, homed) = ended
-    .split_first()
-    .map_or((false, false), |(landed, homed)| {
-      (*landed, homed.iter().all(|durable| *durable))
-    });
-  if !landed {
-    return Some(Err(ListUnlanded::StoreRefused));
-  }
-  if !homed {
-    crate::state::with_state(|state| state.count(HOMED_SHORT, 1))?;
-    return Some(Err(ListUnlanded::Unhomed(HomeRefused::Unanswered)));
-  }
-  Some(Ok(listed))
+  let publishing: Joining<'_, bool> =
+    Box::pin(tickets_published((origin, shards.as_slice()), tickets));
+  let ended = joined(vec![landing, publishing]).await;
+  let (landed, homed) = match ended.as_slice() {
+    [landed, homed] => (*landed, *homed),
+    _ => (false, false),
+  };
+  let ended =
+    crate::state::with_state(|state| list_ended(state, run, &mut pending, (landed, homed)))?;
+  Some(ended.map(|()| listed))
 }
 
 /// Counter: the bytes of pushes' segment lists landed (ruling R: one homed list a push, 88 bytes a segment). Format: a
@@ -2786,9 +2808,14 @@ pub(crate) fn texts_section(
 
 #[cfg(test)]
 mod tests {
+  use slates_db::catalog::RepositoryId;
   use slates_hg::filerev::FileContents;
+  use slates_store::log::SectionKind;
+  use slates_store::owner::StoreHandle;
+  use slates_vcs::{ContentId, ContentStore};
 
   use super::contents_bytes;
+  use crate::vcs_store::homes;
 
   /// P4 telemetry sibling (matching A-965): do store a multi-window `Form::List` payload (>2x the
   /// shard content window) plus a small metadata block in the shard's `ContentStore` and call
@@ -2867,6 +2894,115 @@ mod tests {
     });
   }
 
+  fn owner() -> slates_db::catalog::Principal {
+    slates_db::catalog::Principal::Uid {
+      host: slates_db::HostId(0),
+      uid: 1234,
+    }
+  }
+
+  async fn created(name: &str) -> RepositoryId {
+    let asked = (
+      name,
+      slates_ipc::protocol::VcsTool::Mercurial,
+      slates_ipc::protocol::ObjectFormat::Sha1,
+      "branch:default:0",
+    );
+    crate::test_store::created(&owner(), asked).await.0
+  }
+
+  fn on<T>(read: impl FnOnce(&mut crate::state::ShardState) -> T) -> T {
+    crate::state::with_state(read).expect("the shard's state")
+  }
+
+  fn counted(name: &str) -> u64 {
+    on(|state| state.refusals.get(name).copied().unwrap_or(0))
+  }
+
+  fn disk() -> StoreHandle {
+    on(|state| state.vcs_disk.clone()).expect("a stored daemon")
+  }
+
+  /// Runs this shard's tasks until `done`, within [`super::PATIENCE_NS`].
+  async fn until(what: &str, done: impl AsyncFn() -> bool) {
+    let patience = slates_rt::futures::now_ns() + super::PATIENCE_NS;
+    while !done().await {
+      assert!(
+        slates_rt::futures::now_ns() < patience,
+        "never came about: {what}"
+      );
+      slates_rt::futures::yield_now().await;
+    }
+  }
+
+  fn section(bytes: Vec<u8>) -> super::PrehashedSection {
+    super::PrehashedSection::hash_vec(bytes, 0).expect("a hash")
+  }
+
+  /// A small push at its end: its one segment, of `record`, kept back in a run of its own.
+  struct KeptBack {
+    run: super::Run,
+    /// The sequence its segment and its list land at.
+    sequence: u64,
+    /// The list they land with, as the push will write it.
+    list: Vec<u8>,
+  }
+
+  fn kept_back(repository: RepositoryId, record: &[u8]) -> KeptBack {
+    let payload = section(b"a payload".to_vec());
+    let texts = section(super::texts_section(&[], (payload.identity().0, None)));
+    let sections = [section(record.to_vec()), payload, texts];
+    let [record, payload, texts] = &sections;
+    let held =
+      on(|state| super::segment_held_prehashed(state, repository, 0, 0, (record, payload, texts)));
+    let held = held.expect("a store").expect("a held segment");
+    let entry = held.entry();
+    let mut run = super::Run::new(repository);
+    run.keep_sole(super::SoleSegment {
+      held,
+      sections,
+      contents: Vec::new(),
+    });
+    KeptBack {
+      run,
+      sequence: entry.sequence,
+      list: super::record::write_segment_list(&[entry]).expect("a list"),
+    }
+  }
+
+  async fn landing(run: &mut super::Run, repository: RepositoryId) -> super::PendingListLand {
+    match super::start_list_landed(run, repository).await {
+      Some(Ok(pending)) => pending,
+      refused => panic!(
+        "the list's landing did not start: {:?}",
+        refused.map(Result::err)
+      ),
+    }
+  }
+
+  /// Whether `repository`'s changeset `sequence` is on the store.
+  async fn on_the_store(repository: RepositoryId, sequence: u64) -> bool {
+    let rows = disk()
+      .changesets(u128::from_be_bytes(repository.bytes), sequence, 1)
+      .await;
+    rows
+      .expect("the store answers")
+      .iter()
+      .any(|row| row.sequence == sequence)
+  }
+
+  /// Bytes no other test makes, their object's home this shard where `here`, else another.
+  fn homed(here: bool, what: &str) -> Vec<u8> {
+    let (shard, shards) = on(|state| (state.shard, state.shards.clone()));
+    (0u32..)
+      .map(|at| format!("{what} {at}").into_bytes())
+      .find(|bytes| {
+        let home = homes::home_of(&shards, &ContentId::of(bytes)).expect("a home");
+        (home == shard) == here
+      })
+      .expect("every shard is some object's home")
+  }
+
   /// A push dropped (its connection ended) once its one changeset has landed, its homes' barriers still awaited. Do: keep
   /// a segment back, land it with its list, settle that landing alone, then drop the run with no entry naming it. Expect:
   /// the changeset on the store once landed, and gone once the run has dropped. Red before the landing was noted as it
@@ -2874,63 +3010,381 @@ mod tests {
   #[test]
   fn a_push_dropped_between_its_landing_and_its_homes_barriers_leaves_no_changeset() {
     crate::test_store::run_on_stored_shard(|| async move {
-      let owner = slates_db::catalog::Principal::Uid {
-        host: slates_db::HostId(0),
-        uid: 1234,
-      };
-      let asked = (
-        "hg-dropped-landing",
-        slates_ipc::protocol::VcsTool::Mercurial,
-        slates_ipc::protocol::ObjectFormat::Sha1,
-        "branch:default:0",
-      );
-      let repository = crate::test_store::created(&owner, asked).await.0;
-      let section = |bytes: Vec<u8>| super::PrehashedSection::hash_vec(bytes, 0).expect("a hash");
-      let payload = section(b"a payload".to_vec());
-      let texts = section(super::texts_section(&[], (payload.identity().0, None)));
-      let sections = [section(b"a record".to_vec()), payload, texts];
-      let [record, payload, texts] = &sections;
-      let held = crate::state::with_state(|state| {
-        super::segment_held_prehashed(state, repository, 0, 0, (record, payload, texts))
-      });
-      let held = held.flatten().expect("a store").expect("a held segment");
-      let sequence = held.entry().sequence;
-      let mut run = super::Run::new(repository);
-      run.keep_sole(super::SoleSegment {
-        held,
-        sections,
-        contents: Vec::new(),
-      });
-
-      let disk = crate::state::with_state(|state| state.vcs_disk.clone())
-        .flatten()
-        .expect("a store");
-      let landed = async || {
-        let rows = disk
-          .changesets(u128::from_be_bytes(repository.bytes), sequence, 1)
-          .await;
-        rows
-          .expect("the store answers")
-          .iter()
-          .any(|row| row.sequence == sequence)
-      };
-      let started = super::start_list_landed(&mut run, repository).await;
-      let Some(Ok(mut pending)) = started else {
-        panic!("the list's landing did not start");
-      };
+      let repository = created("hg-dropped-landing").await;
+      let KeptBack {
+        mut run, sequence, ..
+      } = kept_back(repository, b"a record");
+      let mut pending = landing(&mut run, repository).await;
       assert!(super::list_settled(&mut run, &mut pending).await);
-      assert!(landed().await, "the segment and its list landed");
+      assert!(
+        on_the_store(repository, sequence).await,
+        "the segment and its list landed"
+      );
 
       drop(pending);
       drop(run);
-      let patience = slates_rt::futures::now_ns() + super::PATIENCE_NS;
-      while landed().await {
-        assert!(
-          slates_rt::futures::now_ns() < patience,
-          "the dropped push's changeset was never forgotten"
-        );
-        slates_rt::futures::yield_now().await;
+      until("the dropped push's changeset forgotten", async || {
+        !on_the_store(repository, sequence).await
+      })
+      .await;
+    });
+  }
+
+  /// R1 blocker 1: a home that dies with the bytes it was sent. Do: make this node one of a region of two whose other
+  /// member never answers, the shard that would send to it gone, so the bytes of a put are lost with it; land a push's
+  /// segment and list, the dead member dropped from the region once their homing has begun. Expect: the push's changeset
+  /// landed and the list read back whole from the store by its identity. Red where the list was sent with no copy kept
+  /// here: homed, its bytes did not come back, and the push was refused as one the store would not land.
+  #[test]
+  fn a_segment_list_outlives_a_home_that_died_with_its_bytes() {
+    crate::test_store::run_on_stored_shard(|| async move {
+      let repository = created("hg-list-dead-home").await;
+      let local = on(|state| state.fleet.host());
+      let gone = slates_db::HostId(local.0 ^ 1);
+      let (shard, shards) = on(|state| (state.shard, state.shards.clone()));
+      // The shard a put to another node goes by is the node's first: one that does not run refuses it, bytes and all.
+      let unreachable = vec![u16::MAX, shard];
+      let is_ours =
+        |bytes: &[u8]| homes::home_of(&unreachable, &ContentId::of(bytes)) == Some(shard);
+      let kept = (0u32..)
+        .map(|at| format!("a record {at}"))
+        .filter(|record| is_ours(record.as_bytes()))
+        .find_map(|record| {
+          let kept = kept_back(repository, record.as_bytes());
+          let sole = kept.run.sole.as_ref().expect("a segment kept back");
+          let homed_here = sole
+            .sections
+            .iter()
+            .all(|section| homes::home_of(&unreachable, &section.identity()) == Some(shard));
+          (homed_here && is_ours(&kept.list)).then_some(kept)
+        });
+      let KeptBack {
+        mut run,
+        sequence,
+        list,
+      } = kept.expect("a segment and list homed here");
+
+      let region = on(|state| {
+        let quorum = slates_db::register::Quorum { f: 1 };
+        let two = slates_cluster::fleet::FleetNode::new(local, quorum, &[gone]);
+        state.shards = unreachable.clone();
+        core::mem::replace(&mut state.fleet, two)
+      });
+      let mut started = Box::pin(super::start_list_landed(&mut run, repository));
+      let mut waited = false;
+      let pending = core::future::poll_fn(|context| {
+        let polled = started.as_mut().poll(context);
+        if polled.is_pending() && !core::mem::replace(&mut waited, true) {
+          on(|state| {
+            let left = state.fleet.configuration().clone();
+            state.fleet.install_configuration(left, &[local]);
+          });
+        }
+        polled
+      })
+      .await;
+      drop(started);
+      on(|state| {
+        state.fleet = region;
+        state.shards = shards;
+      });
+      assert!(waited, "the homings waited for the dead home to be dropped");
+      let pending = pending
+        .expect("the shard's state")
+        .map_err(|unlanded| format!("{unlanded:?}"))
+        .expect("the list's landing started");
+      let (identity, len, _) = super::finish_list_landed(&mut run, pending)
+        .await
+        .expect("the shard's state")
+        .expect("the list landed");
+      assert_eq!(identity, ContentId::of(&list));
+      assert!(on_the_store(repository, sequence).await);
+      assert_eq!(
+        crate::vcs_store::keyed_bytes(&disk(), identity.0, len).await,
+        Some(list)
+      );
+      on(|state| run.abandon(state));
+    });
+  }
+
+  /// How a push ends whose one changeset has landed, or will, with no entry to name it
+  /// ([`premature_let_go_does_not_poison_shared_window_on_forget_or_barrier_false`]).
+  #[derive(Clone, Copy, Debug)]
+  enum EndsUnnamed {
+    /// Dropped before the store has landed it.
+    DroppedBeforeItLanded,
+    /// Dropped once it has, its answer unread.
+    DroppedOnceLanded,
+    /// A home's keep is never published, so the push is refused.
+    BarrierFalse,
+  }
+
+  /// Ends `kept`'s push as `ends` says.
+  async fn ended_unnamed(repository: RepositoryId, kept: KeptBack, ends: EndsUnnamed) {
+    let KeptBack {
+      mut run, sequence, ..
+    } = kept;
+    let hold = matches!(ends, EndsUnnamed::DroppedBeforeItLanded);
+    let unpublished = matches!(ends, EndsUnnamed::BarrierFalse).then_some(0);
+    super::TEST_HOLD_LIST_LAND.with(|held| held.set(hold));
+    crate::verbs::PUBLICATIONS_LEFT.with(|left| left.set(unpublished));
+    let pending = landing(&mut run, repository).await;
+    super::TEST_HOLD_LIST_LAND.with(|held| held.set(false));
+    if hold {
+      drop(pending);
+      drop(run);
+      return;
+    }
+    until("the changeset landed", async || {
+      on_the_store(repository, sequence).await
+    })
+    .await;
+    if matches!(ends, EndsUnnamed::DroppedOnceLanded) {
+      drop(pending);
+      drop(run);
+      return;
+    }
+    let finished = super::finish_list_landed(&mut run, pending).await;
+    crate::verbs::PUBLICATIONS_LEFT.with(|left| left.set(None));
+    assert_eq!(
+      finished,
+      Some(Err(super::ListUnlanded::Unhomed(
+        homes::HomeRefused::Unanswered
+      )))
+    );
+    on(|state| run.abandon(state));
+  }
+
+  /// R1 blocker 3. Do: home a push's record and its list for another repository's records too, then end the push with its
+  /// changeset landed and no entry naming it, each way one can end ([`EndsUnnamed`]), and let the shard's let-gos and the
+  /// changeset's forgetting run out. Expect: the changeset gone, and both objects still read whole at their homes for the
+  /// other owner. Red where the objects were let go as landed before the entry could name them: their homes looked for
+  /// the windows in the changeset forgotten, and the other owner's content was lost.
+  #[test]
+  fn premature_let_go_does_not_poison_shared_window_on_forget_or_barrier_false() {
+    crate::test_store::run_on_stored_shard(|| async move {
+      let repository = created("hg-shared-window").await;
+      let another = slates_cluster::homes::HomeOwner::Record {
+        repository: [0x5a; 16],
+      };
+      let (shard, shards) = on(|state| (state.shard, state.shards.clone()));
+      for ends in [
+        EndsUnnamed::DroppedBeforeItLanded,
+        EndsUnnamed::DroppedOnceLanded,
+        EndsUnnamed::BarrierFalse,
+      ] {
+        let record = format!("{ends:?}").into_bytes();
+        let kept = kept_back(repository, &record);
+        let (sequence, shared) = (kept.sequence, [record, kept.list.clone()]);
+        let forgotten = counted(super::RUN_ROWS_FORGOTTEN);
+        for bytes in &shared {
+          let source = homes::HomeSource::Bytes(bytes.clone());
+          let budget = crate::fleet::homing_budget();
+          let homed = homes::home_in_region(shard, &shards, (source, another), budget).await;
+          assert_eq!(homed.outcome, Ok(ContentId::of(bytes)), "{ends:?}");
+        }
+
+        ended_unnamed(repository, kept, ends).await;
+        while on(crate::vcs_store::let_go_turn) {}
+        until("the changeset forgotten", async || {
+          counted(super::RUN_ROWS_FORGOTTEN) > forgotten
+        })
+        .await;
+        assert!(!on_the_store(repository, sequence).await, "{ends:?}");
+        for bytes in shared {
+          let budget = crate::fleet::homing_budget();
+          let identity = ContentId::of(&bytes);
+          let read = homes::read_in_region(shard, &shards, identity, budget).await;
+          assert_eq!(read, Some(bytes), "{ends:?}");
+        }
       }
+    });
+  }
+
+  /// R1 P3: a push dropped while its sections are homed side by side. Do: home an object whose home is this shard beside
+  /// one whose home is another, and drop the homing after its first step, the first object kept and the second not yet
+  /// answered. Expect: the kept one let go at its home with the push, no attempt left to be resolved. Red where a homing
+  /// was noted only once every other had ended.
+  #[test]
+  fn a_push_dropped_while_its_sections_are_homed_lets_go_of_the_ones_kept() {
+    on_two_shards(|| async move {
+      let repository = created("hg-dropped-homing").await;
+      let sections = [true, false].map(|here| section(homed(here, "a section")));
+      let [kept, _] = sections.each_ref().map(super::PrehashedSection::identity);
+      let held = on(|state| {
+        sections
+          .each_ref()
+          .map(|section| super::HeldList::hold(state, section).expect("held"))
+      });
+      let mut run = super::Run::new(repository);
+      let parts = sections
+        .into_iter()
+        .map(|section| (SectionKind::Record, section))
+        .collect();
+      {
+        let mut homing = Box::pin(super::sections_homed(&mut run, parts));
+        let mut context = core::task::Context::from_waker(core::task::Waker::noop());
+        assert!(homing.as_mut().poll(&mut context).is_pending());
+      }
+      assert_eq!(homes::region_holds_here(&kept), 1, "kept as it was asked");
+      drop(run);
+      until("the kept object let go at its home", async || {
+        homes::region_holds_here(&kept) == 0
+      })
+      .await;
+      drop(held);
+    });
+  }
+
+  /// Runs `history` on the first shard of a stored daemon of two.
+  fn on_two_shards<F: Future<Output = ()> + 'static>(
+    history: impl FnOnce() -> F + Clone + Send + 'static,
+  ) {
+    let (store, daemon) = crate::test_store::audit_daemon_of_stored(2);
+    crate::test_store::run_on_first(&daemon, history, crate::test_store::HISTORY_PATIENCE);
+    daemon.stop();
+    drop(store);
+  }
+
+  /// The bytes this shard's budget has committed now.
+  fn committed() -> u64 {
+    on(|state| state.store.budget.committed())
+  }
+
+  /// `len` bytes zstd cannot shorten.
+  fn incompressible(len: usize) -> Vec<u8> {
+    let mut bytes = vec![0u8; len];
+    blake3::Hasher::new().finalize_xof().fill(&mut bytes);
+    bytes
+  }
+
+  /// R1 blocker 2. Do: open a keyed section of three and a half slabs and have its digests made, the room for it taken
+  /// from the shard's budget; then land a section of that length, reading the budget at every wait. Expect: the slabs'
+  /// buffers hold the section once, a slab's rounding apart; its whole length charged while they wait to be written and
+  /// given back when their guard goes; and while it lands, less charged for each slab written, none of it early: the
+  /// budget read at less than the whole and more than nothing. Red twice: the first slab kept the section's whole buffer
+  /// (six slabs' room for three and a half), and the room was given back before the first slab was written.
+  #[test]
+  fn predigested_slab_capacity_and_budget_hold() {
+    crate::test_store::run_on_stored_shard(|| async move {
+      let repository = created("hg-slab-room").await;
+      let cap = slates_store::digest::predigest_slab_cap().get();
+      let bytes = incompressible(cap * 7 / 2);
+      let len = u64::try_from(bytes.len()).expect("a length");
+      let header = |sequence| super::Header {
+        tool: super::Tool::Mercurial,
+        repository: u128::from_be_bytes(repository.bytes),
+        sequence,
+        judged_over: 0,
+        grant: 0,
+        work: 0,
+        time_ns: 0,
+        sections: 1,
+      };
+      let room = || {
+        super::ShardBudgetGuard::acquire(super::ParallelReadBudget::Shard, len)
+          .expect("room for the slabs")
+      };
+
+      let before = committed();
+      let mut open = disk().begin(header(40)).await.expect("a landing");
+      let context = open
+        .section_predigest(SectionKind::Payload, len)
+        .await
+        .expect("a section");
+      let digested = super::digested_slabs(context, bytes.clone(), room()).await;
+      let (slabs, charged) = digested.expect("digested").expect("a helper took it");
+      assert!(committed() >= before + len, "charged while the slabs live");
+      let capacity: usize = slabs
+        .into_iter()
+        .map(|slab| slab.into_bytes().capacity())
+        .sum();
+      assert!(
+        capacity <= bytes.len() + cap,
+        "{capacity} bytes of buffers hold {len} in slabs of {cap}"
+      );
+      drop(charged);
+      assert!(committed() < before + len, "given back with the slabs");
+      drop(open);
+
+      let held = (ContentId::of(&bytes), len);
+      let before = committed();
+      let mut open = disk().begin(header(41)).await.expect("a landing");
+      let mut seen = std::collections::BTreeSet::new();
+      {
+        let payload = (SectionKind::Payload, held);
+        let mut landing = Box::pin(super::digested_section(&mut open, payload, bytes));
+        core::future::poll_fn(|context| {
+          let polled = landing.as_mut().poll(context);
+          seen.insert(committed().saturating_sub(before));
+          polled
+        })
+        .await
+        .expect("the section landed");
+      }
+      open.commit_buffered().await.expect("the landing committed");
+      let slab = u64::try_from(cap).expect("a length");
+      let some = slab / 4..len - slab / 4;
+      assert!(
+        seen.iter().any(|charged| some.contains(charged)),
+        "no wait found the room of some slabs given back and of others held: {seen:?}"
+      );
+      assert!(committed() < before + len);
+    });
+  }
+
+  /// A segment's long payload where its digests cannot be made apart (R8: one landing, however many helpers and however
+  /// much room). Do: land one with a helper and the room, one with no helper, and one with no room left in the shard's
+  /// budget. Expect: each payload read back from the store as it was sent, slabs digested apart for the first alone.
+  #[test]
+  fn a_segments_long_payload_lands_whole_without_a_helper_or_room() {
+    crate::test_store::run_on_stored_shard(|| async move {
+      let repository = created("hg-payload-fallbacks").await;
+      let mut slabs = Vec::new();
+      for fallback in ["none", "no helper", "no room"] {
+        let mut bytes = incompressible(super::PIECE_BYTES * 3 + 17);
+        bytes.extend_from_slice(fallback.as_bytes());
+        let window = on(|state| state.vcs_stores.content().map_or(0, ContentStore::window));
+        let payload = super::PrehashedSection::hash_vec(bytes.clone(), window).expect("a hash");
+        let texts = section(super::texts_section(&[], (payload.identity().0, None)));
+        let sections = [section(fallback.as_bytes().to_vec()), payload, texts];
+        let [record, payload, texts] = &sections;
+        let mut held = on(|state| {
+          super::segment_held_prehashed(state, repository, 0, 0, (record, payload, texts))
+        })
+        .expect("a store")
+        .expect("a held segment");
+        let parts = held
+          .parts(sections)
+          .map(|(kind, section)| (kind, section.into_bytes()))
+          .collect();
+
+        let before = counted(super::PREDIGESTED_SEGMENT_SLABS);
+        let inline = (fallback == "no helper").then(crate::bulk_pool::TestInlineGuard::disable);
+        let taken = (fallback == "no room").then(|| {
+          on(|state| {
+            let all = state.store.admittable();
+            state.store.reserve(all).expect("all the room left")
+          })
+        });
+        let header = super::Header {
+          sections: 3,
+          ..held.header
+        };
+        let landed = held.landed_buffered(&disk(), header, Some(parts)).await;
+        if let Some(taken) = taken {
+          on(|state| state.store.budget.release(taken));
+        }
+        drop(inline);
+        landed.expect("the segment landed");
+        disk().sync().await.expect("the store syncs");
+        slabs.push(counted(super::PREDIGESTED_SEGMENT_SLABS) - before);
+        let (identity, len) = held.payload;
+        let read = crate::vcs_store::keyed_bytes(&disk(), identity.0, len).await;
+        assert!(read.as_ref() == Some(&bytes), "{fallback}");
+        on(|state| held.given_back(state, true));
+      }
+      assert_eq!(slabs, vec![1, 0, 0]);
     });
   }
 

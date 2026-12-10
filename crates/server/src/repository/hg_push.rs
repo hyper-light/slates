@@ -1595,6 +1595,9 @@ pub(crate) fn land(
       (changes, &held_ahead, creates),
       parts,
     );
+    if appended.is_ok() {
+      crate::vcs_http::hg_cache::invalidate_revlogs_in(state, repository);
+    }
     return Landed {
       answer: appended
         .map(|_| Reply::accepted(&replied, wanted))
@@ -1646,7 +1649,9 @@ pub(crate) fn land(
 
 /// Puts `fork` in repository `repository`'s index's place and gives back the index it replaces, settling the shard's
 /// charge; a store no longer held gives the fork back instead. Pending green `NameHold`s are applied first so an
-/// object a just-committed green named outlives the old index's release (A-760 (b) 4d).
+/// object a just-committed green named outlives the old index's release (A-760 (b) 4d). The replies cached over the index
+/// replaced are invalidated in this same step, so no reader on any shard is answered one once the push is committed,
+/// however long its let-go runs after.
 fn replace_index(
   state: &mut ShardState,
   repository: RepositoryId,
@@ -1661,6 +1666,7 @@ fn replace_index(
     stores.index_changed(repository);
     old
   });
+  crate::vcs_http::hg_cache::invalidate_revlogs_in(state, repository);
   release_index(state, to_release)
 }
 
@@ -6364,7 +6370,8 @@ async fn sync_verify_pool_after_apply(
   }
 }
 
-/// Pipelines any newly cut segments and releases older non-tail manifests once files intake begins.
+/// Pipelines any newly cut segments and releases older non-tail manifests once files intake begins; refused, what
+/// `verify_pool` still verifies is discarded.
 async fn pipeline_post_apply_segments(
   repository: RepositoryId,
   entered_files: bool,
@@ -6547,20 +6554,14 @@ async fn step_serial_slice(
       return Some(Err(outcome));
     }
   }
-  if let Err(outcome) = segments_pipelined(
+  if let Err(outcome) = pipeline_post_apply_segments(
     repository,
+    entered_files,
     taking,
     (room, *admitted),
     (run, pipeline, verify_pool, unsynced),
   )
   .await?
-  {
-    return Some(Err(outcome));
-  }
-  if entered_files
-    && let Err(outcome) =
-      release_older_manifests_with_pool((&mut pipeline.queue, verify_pool), taking, room, run)
-        .await?
   {
     return Some(Err(outcome));
   }
@@ -6962,7 +6963,10 @@ async fn start_segment_land(
     Ok(parts) => parts,
     Err(refused) => return Some(Err(refused)),
   };
-  let mut queued = QueuedSegment { held, parts };
+  let mut queued = QueuedSegment {
+    held,
+    parts: Some(parts),
+  };
   let _ = verify_pool.pump();
   let resident = resident_bytes(&contents).await?;
   let Some(disk) = crate::state::with_state(|state| state.vcs_disk.clone()).flatten() else {
@@ -7185,12 +7189,43 @@ async fn prehash_segment_sections(
   Some(prehash_segment_sections_paced(written, (chunks, places), kept, window, slice_bytes).await)
 }
 
-/// Builds `segment`'s record bytes and chunks its payload — launching the first multi-shard zstd
-/// chunking wave onto remote shards BEFORE encoding record bytes on shard 0 so compression and
-/// record encoding overlap — pre-hashes all 3 sections on `BulkPool`, admits them into
-/// `ContentStore` via `hg_run::segment_held_prehashed`, and hands back the sections' own bytes for
-/// their homing and landing. A push of at most one piece wakes no helper for any of it: its chunks
-/// and hashes cost this shard less than the wakes would.
+/// Builds `segment`'s record bytes and chunks its payload, `slice` — launching the first multi-shard
+/// zstd chunking wave onto remote shards BEFORE encoding record bytes on shard 0 so compression and
+/// record encoding overlap. On this shard `alone`, no wave is launched.
+async fn record_and_chunks(
+  (segment, slice, alone): (&PushSegment, &[u8], bool),
+  (intake, room): (&Intake, u64),
+  (record_costs, chunk_costs): (&mut vcs_store::TurnCosts, &mut vcs_store::TurnCosts),
+  verify_pool: &mut VerifyPool,
+) -> Option<Result<(Vec<u8>, super::hg_run::Chunks), PushOutcome>> {
+  let texts = (segment.texts.as_slice(), slice);
+  let prelaunched = if alone {
+    None
+  } else {
+    launch_chunk_first_wave(texts.0, slice).await?
+  };
+  let _ = verify_pool.pump();
+  let written = match record_segment_bytes(intake, segment, room, record_costs).await? {
+    Ok(written) => written,
+    Err(outcome) => return Some(Err(outcome)),
+  };
+  let _ = verify_pool.pump();
+  let chunked = if alone {
+    chunked_here(texts, chunk_costs).await?
+  } else {
+    finish_segment_chunks(prelaunched, texts, chunk_costs, verify_pool).await?
+  };
+  Some(
+    chunked
+      .map(|chunks| (written, chunks))
+      .ok_or_else(|| PushOutcome::refused(&abort(UNLANDED.to_vec()))),
+  )
+}
+
+/// Builds `segment`'s record and chunks ([`record_and_chunks`]), pre-hashes all 3 sections on
+/// `BulkPool`, admits them into `ContentStore` via `hg_run::segment_held_prehashed`, and hands back
+/// the sections' own bytes for their landing. A push of at most one piece wakes no helper for any of
+/// it: its chunks and hashes cost this shard less than the wakes would.
 async fn prepare_held_segment(
   repository: RepositoryId,
   taking: &mut Taking,
@@ -7220,30 +7255,12 @@ async fn prepare_held_segment(
     return unlanded();
   };
   let alone = payload.len() <= slates_store::store::PIECE_BYTES;
-  let prelaunched = if alone {
-    None
-  } else {
-    launch_chunk_first_wave(&segment.texts, slice).await?
-  };
-  let _ = verify_pool.pump();
-  let written = match record_segment_bytes(intake, segment, *room, record_costs).await? {
-    Ok(written) => written,
+  let costs = (record_costs, chunk_costs);
+  let made = (&*segment, slice, alone);
+  let (written, chunks) = match record_and_chunks(made, (intake, *room), costs, verify_pool).await?
+  {
+    Ok(made) => made,
     Err(outcome) => return Some(Err(outcome)),
-  };
-  let _ = verify_pool.pump();
-  let chunked = if alone {
-    chunked_here((&segment.texts, slice), chunk_costs).await?
-  } else {
-    finish_segment_chunks(
-      prelaunched,
-      (&segment.texts, slice),
-      chunk_costs,
-      verify_pool,
-    )
-    .await?
-  };
-  let Some(chunks) = chunked else {
-    return unlanded();
   };
   let kept = core::mem::take(&mut segment.texts);
   let helpers = if alone {
@@ -7266,9 +7283,8 @@ async fn prepare_held_segment(
       (&record_sec, &payload_sec, &texts_sec),
     )
   })?;
-  let held = match held {
-    Some(Ok(held)) => held,
-    _ => return unlanded(),
+  let Some(Ok(held)) = held else {
+    return unlanded();
   };
   sized_noted(sized, segment, &places, held.payload.0.0)?;
   Some(Ok((held, [record_sec, payload_sec, texts_sec])))
@@ -7330,14 +7346,13 @@ async fn record_paced(
 }
 
 /// `held`'s sections homed in the region at `f + 1` side by side for the push's attempt
-/// ([`super::hg_run::HeldSegment::homed`]): the parts its landing hands the store, none where it reads them from the
-/// content store. Where one falls short, `held` is given back and the push refused with the homing's words; none where
-/// the shard's state went away.
+/// ([`super::hg_run::HeldSegment::homed`]): the parts its landing hands the store. Where one falls short, `held` is
+/// given back and the push refused with the homing's words; none where the shard's state went away.
 async fn sections_homed(
   run: &mut super::hg_run::Run,
   held: &mut super::hg_run::HeldSegment,
   sections: [super::hg_run::PrehashedSection; 3],
-) -> Option<Result<Option<Vec<slates_store::owner::Part>>, PushOutcome>> {
+) -> Option<Result<Vec<slates_store::owner::Part>, PushOutcome>> {
   match held.homed(run, sections).await? {
     Ok(parts) => Some(Ok(parts)),
     Err(refused) => {
@@ -9980,7 +9995,8 @@ mod parallel_chunk_tests {
   /// - finish the entire segment in 1 wave (`next_at == texts.len()`) with `parts.len() <= workers`;
   /// - execute every slice in 1 step (`steps == 1`, `most_past == 0`) with zero streaming `CCtx`
   ///   splits across `budget`;
-  /// - yield cooperatively on shard 0 while packing and merging;
+  /// - give the shard up for no one while packing where nothing waits and the turn is within its ceiling (A-783), and
+  ///   yield each copy slice while merging;
   /// - produce byte-identical `(payload, places)` to serial `Chunked::step`.
   #[test]
   fn bulk_revlog_chunking_matches_serial_in_one_wave() {
@@ -9992,8 +10008,10 @@ mod parallel_chunk_tests {
     let (serial_plain, serial_stored) = serial.bytes();
     let (serial_payload, serial_places) = serial.finish();
 
-    let (packed, pack_yields) =
-      poll_counting_yields(pack_bulk_chunk_wave((&texts, &slice), 0, workers, budget));
+    let pack = || poll_counting_yields(pack_bulk_chunk_wave((&texts, &slice), 0, workers, budget));
+    let (packed, first_yields) = pack();
+    // The least of several: one the machine held past the turn's ceiling gives the shard up once, whoever waits.
+    let pack_yields = (0..8).map(|_| pack().1).fold(first_yields, usize::min);
     let (parts, next_at) = packed.expect("bulk pack wave");
     assert_eq!(
       next_at,
@@ -10020,6 +10038,61 @@ mod parallel_chunk_tests {
     assert_eq!((out.0, out.1), (serial_payload, serial_places));
     assert_eq!((stats.plain, stats.stored), (serial_plain, serial_stored));
     assert_eq!(stats.most_past, 0);
+  }
+
+  std::thread_local! {
+    /// The turns a test's waiting task took, and whether it is to end.
+    static PEER: core::cell::Cell<(u64, bool)> = const { core::cell::Cell::new((0, false)) };
+  }
+
+  /// A-783 on the wave's packing, its other half. Do: on a shard where another task always waits, pack a segment whose
+  /// copy takes several of the shard's step quanta at the memcpy rate measured here. Expect: the shard given up while
+  /// packing, the waiting task run meanwhile, and the segment's bytes packed as they are.
+  #[test]
+  fn bulk_packing_gives_the_shard_up_where_another_task_waits() {
+    const DELTAS: usize = 32;
+    crate::test_store::run_on_stored_shard(|| async move {
+      let budget = crate::state::with_state(|state| {
+        let quantum = crate::vcs_store::hg_import::quantum_of(state);
+        state.config.copy_slice_bytes_within(quantum)
+      })
+      .expect("the shard's state");
+      let delta = incompressible_bytes(7, usize::try_from(budget).expect("a length"));
+      let text = KeptText {
+        path: Vec::new(),
+        node: [0; 20],
+        identity: [0; 32],
+        len: budget,
+        base: None,
+        place: 0..budget,
+      };
+      let texts = vec![text; DELTAS];
+      let peer = async {
+        while !PEER.get().1 {
+          PEER.set((PEER.get().0 + 1, false));
+          slates_rt::futures::yield_now().await;
+        }
+      };
+      slates_rt::futures::spawn_detached(peer).expect("the waiting task");
+
+      let mut packing = Box::pin(pack_bulk_chunk_wave((&texts, &delta), 0, 4, budget));
+      let mut yields = 0;
+      let packed = core::future::poll_fn(|context| {
+        let polled = packing.as_mut().poll(context);
+        yields += usize::from(polled.is_pending());
+        polled
+      })
+      .await;
+      let turns = PEER.get().0;
+      PEER.set((turns, true));
+
+      let (parts, next_at) = packed.expect("the wave packed");
+      assert_eq!(next_at, DELTAS);
+      assert!(yields > 0, "{DELTAS} copy slices packed in one turn");
+      assert!(turns > 0, "the waiting task never ran");
+      let packed: Vec<u8> = parts.into_iter().flat_map(|part| part.bytes).collect();
+      assert!(packed == delta.repeat(DELTAS));
+    });
   }
 }
 
@@ -13756,12 +13829,14 @@ mod segment_landing_tests {
     }
   }
 
-  /// A-987 on Mercurial's segments. Do: push files zstd cannot shorten, more of them than one pre-digested slab holds,
-  /// so their segment's payload is landed over several; stop the daemon with nothing more published and start its
-  /// successor over the same anchor segment and store. Expect: one segment, every slab of its payload digested off the
-  /// store's owner (`vcs.hg.push.predigested_segment_slabs`), its three sections homed side by side; on the successor
-  /// every changeset held, no replay refused, each section read back whole by its identity, and every file's text made
-  /// from the store the bytes pushed.
+  /// A-987 on Mercurial's segments, and where it cannot run. Do: push files zstd cannot shorten, more of them than one
+  /// pre-digested slab holds, so their segment's payload is landed over several; push others as long to a second
+  /// repository with every bulk helper taken away; stop the daemon with nothing more published and start its successor
+  /// over the same anchor segment and store. Expect: each push one segment, its three sections homed side by side; every
+  /// slab of the first's payload digested off the store's owner (`vcs.hg.push.predigested_segment_slabs`), none of the
+  /// second's; on the successor every changeset of both held, no replay refused, each section read back whole by its
+  /// identity, and every file's text made from the store the bytes pushed. (No room for the slabs:
+  /// `hg_run`'s `a_segments_long_payload_lands_whole_without_a_helper_or_room`.)
   #[test]
   fn hg_push_predigested_segment_recovery_and_verify() {
     const FILES: usize = 5;
@@ -13770,34 +13845,74 @@ mod segment_landing_tests {
     let node = Node::new("hg-predigested");
     let first = node.start();
     first.bootstrap(true).expect("the first daemon bootstraps");
-    let made = linear(FILES, body);
-    let part = changegroup(&made, &(0..FILES).collect::<Vec<_>>());
-    let (repository, segments, slabs, together) = run_on_first(
+    let pushes = [0, FILES].map(|from| {
+      let made = linear(FILES, |at| body(from + at));
+      changegroup(&made, &(0..FILES).collect::<Vec<_>>())
+    });
+    let [with_helpers, without] = run_on_first(
       &first,
       move || async move {
-        let repository = created("hg-predigested").await;
-        pushed_changegroup(repository, part).await;
-        (
-          repository,
-          counted(hg_run::SEGMENTS_LANDED),
-          counted(hg_run::PREDIGESTED_SEGMENT_SLABS),
-          counted(hg_run::CONCURRENT_SECTION_HOMES),
-        )
+        let [with_helpers, without] = pushes;
+        let measured = || {
+          [
+            hg_run::SEGMENTS_LANDED,
+            hg_run::PREDIGESTED_SEGMENT_SLABS,
+            hg_run::CONCURRENT_SECTION_HOMES,
+          ]
+          .map(counted)
+        };
+        let mut ended = Vec::new();
+        for (name, part) in [("hg-predigested", with_helpers), ("hg-undigested", without)] {
+          let repository = created(name).await;
+          let before = measured();
+          let inline = (name == "hg-undigested").then(crate::bulk_pool::TestInlineGuard::disable);
+          pushed_changegroup(repository, part).await;
+          drop(inline);
+          let after = measured();
+          let [segments, slabs, together] = [0, 1, 2].map(|at| after[at] - before[at]);
+          ended.push((repository, segments, slabs, together));
+        }
+        <[_; 2]>::try_from(ended).expect("two pushes")
       },
       PATIENCE,
     );
     first.stop();
     let payload_slabs = u64::try_from((FILES * (slab / 2 + 4321)).div_ceil(slab)).expect("a count");
-    assert_eq!(segments, 1, "one segment");
+    let (_, segments, slabs, together) = with_helpers;
+    assert_eq!((segments, without.1), (1, 1), "each push one segment");
     assert!(
       slabs >= payload_slabs,
       "{slabs} slabs digested off the owner of at least {payload_slabs}"
     );
-    assert!(together >= 3, "{together} objects homed beside another");
+    assert_eq!(without.2, 0, "slabs digested with no helper");
+    assert!(together.min(without.3) >= 3, "homed beside another");
 
     let second = node.start();
+    for (repository, from) in [(with_helpers.0, 0), (without.0, FILES)] {
+      let found = recovered_push(
+        &second,
+        repository,
+        (from..from + FILES).map(body).collect(),
+      );
+      assert_eq!(found, Some((5, 0, vec![Some(true); 3])));
+    }
+    second.stop();
+  }
+
+  /// What `daemon`, its segment recovered, holds of `repository`'s one push, whose files were `bodies`: the changesets in
+  /// its index, the replays refused, and whether each section of its segment reads back as its identity. None where a
+  /// file's text is not made from the store as it was pushed.
+  fn recovered_push(
+    daemon: &crate::Daemon,
+    repository: RepositoryId,
+    bodies: Vec<Vec<u8>>,
+  ) -> Option<(u32, u64, Vec<Option<bool>>)> {
+    let asked: Vec<[u8; 32]> = bodies
+      .iter()
+      .map(|body| *blake3::hash(body).as_bytes())
+      .collect();
     let (held, refused, sections, texts) = run_on_first(
-      &second,
+      daemon,
       move || async move {
         recovered(repository).await;
         let disk = disk();
@@ -13812,9 +13927,6 @@ mod segment_landing_tests {
             );
           }
         }
-        let asked = (0..FILES)
-          .map(|at| *blake3::hash(&body(at)).as_bytes())
-          .collect();
         let texts = disk
           .texts(u128::from_be_bytes(repository.bytes), asked, u64::MAX)
           .await
@@ -13828,13 +13940,7 @@ mod segment_landing_tests {
       },
       PATIENCE,
     );
-    second.stop();
-    assert_eq!((held, refused), (5, 0));
-    assert_eq!(sections, vec![Some(true); 3]);
-    assert!(
-      texts == MadeTexts::Made((0..FILES).map(body).collect()),
-      "every file's text is made from the store as it was pushed"
-    );
+    (texts == MadeTexts::Made(bodies)).then_some((held, refused, sections))
   }
 
   /// W13.2-F's segment sizing. Do: scale an import's bounds by rooms from none to plenty; push a history of half a coarse

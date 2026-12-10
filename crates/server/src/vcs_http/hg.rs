@@ -3463,9 +3463,9 @@ fn run_fast_subcall(
   }
 }
 
-/// Counter: `heads` and `branchmap` replies the owner shard rendered as a push landed, so the next
-/// pull's discovery hits the cache on any shard (non-vacuity). Format: a counter name in the status
-/// report.
+/// Counter: `heads` and `branchmap` replies the owner shard rendered and cached as a push landed, so
+/// the next pull's discovery hits the cache on any shard (non-vacuity). Format: a counter name in the
+/// status report.
 pub(crate) const HG_DISCOVERY_REPUBLISHED: &str = "vcs_http.hg_discovery_republished";
 
 /// A repository's discovery replies over one served view ([`rendered_discovery`]), with what their
@@ -3501,7 +3501,6 @@ fn rendered_discovery(state: &mut crate::state::ShardState, id: RepositoryId) ->
         .filter_map(|(cmd, body)| body.map(|body| (cmd, body)))
         .collect::<Vec<_>>()
     })?;
-  state.count(HG_DISCOVERY_REPUBLISHED, to_u64(replies.len()));
   Some(Discovery {
     namespace: hg_cache::daemon_namespace(state),
     repository,
@@ -3520,11 +3519,11 @@ pub(crate) fn republish_discovery(id: RepositoryId) {
     return;
   };
   let max_shared = usize::try_from(discovery.room).unwrap_or(usize::MAX);
-  for (cmd, body) in discovery.replies {
+  let cached = |(cmd, body): &(WireCmd, Vec<u8>)| {
     let key = WireKey {
       namespace: discovery.namespace,
       repo_name: discovery.repository.name.clone(),
-      cmd,
+      cmd: *cmd,
       args: Vec::new(),
     };
     let entry = SmallEntry::new(
@@ -3533,10 +3532,18 @@ pub(crate) fn republish_discovery(id: RepositoryId) {
       discovery.epoch,
       discovery.repository.clone(),
       hg_wire::MEDIA_TYPE_V1,
-      body,
+      body.clone(),
     );
-    hg_cache::publish_small(key, entry, discovery.cap_bytes, max_shared);
-  }
+    hg_cache::publish_small(key, entry, discovery.cap_bytes, max_shared)
+  };
+  let republished = discovery
+    .replies
+    .iter()
+    .filter(|reply| cached(reply))
+    .count();
+  let _ = crate::state::with_state(|state| {
+    state.count(HG_DISCOVERY_REPUBLISHED, to_u64(republished));
+  });
 }
 
 /// Builds a [`BulkKey`] for cacheable full-clone streams (`stream_out`, `stream2`, or full-history

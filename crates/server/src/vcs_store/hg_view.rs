@@ -286,8 +286,6 @@ impl HgStores for ServedViews {
     // On the heap: awaited in place, every connection's future would hold a push's whole state, a fetch's with them.
     let outcome = Box::pin(hg_push::unbundle(id, pushing, room)).await;
     if matches!(outcome, Some(Outcome::Accepted(_))) {
-      crate::vcs_http::hg_cache::invalidate_repo(id);
-      slates_rt::futures::yield_now().await;
       crate::vcs_http::hg::republish_discovery(id);
     }
     if outcome.is_none() {
@@ -2734,9 +2732,9 @@ mod post_push_cache_tests {
     reply.map(|body| String::from_utf8(body).expect("a text reply"))
   }
 
-  /// Publishes [`CAPABILITIES`] as a request answered now would, then drops this shard's own copy, as its LRU does under
+  /// Publishes `capabilities` as a request answered now would, then drops this shard's own copy, as its LRU does under
   /// pressure.
-  fn capabilities_cached_elsewhere(repository: RepositoryId) {
+  fn capabilities_cached_elsewhere(repository: RepositoryId, capabilities: &[u8]) {
     let key = key(WireCmd::Capabilities);
     let (record, cap) = on(|state| {
       let repositories = state.db.partition().repositories();
@@ -2752,50 +2750,87 @@ mod post_push_cache_tests {
       hg_cache::current_epoch(repository),
       record,
       slates_hg::http::MEDIA_TYPE_V1,
-      CAPABILITIES.to_vec(),
+      capabilities.to_vec(),
     );
-    hg_cache::publish_small(key, entry, cap, usize::MAX);
+    assert!(hg_cache::publish_small(key, entry, cap, usize::MAX));
     hg_cache::clear_local_for_test();
   }
 
-  /// `bundle` pushed as either edge pushes one, accepted.
-  async fn push(repository: RepositoryId, bundle: &[u8]) {
-    let outcome = ServedViews
-      .push(
-        repository,
-        (&owner(), &HeadsArgument::Force, bundle),
-        &mut Admission::new(u64::MAX),
-      )
-      .await;
-    assert!(matches!(outcome, Some(Outcome::Accepted(_))), "{outcome:?}");
+  /// The changesets `repository`'s index holds.
+  fn changesets_held(repository: RepositoryId) -> u32 {
+    on(|state| {
+      state
+        .vcs_stores
+        .mercurial_ref(repository)
+        .map_or(0, |(content, store)| {
+          store.index.len(content, slates_hg::index::Log::Changelog)
+        })
+    })
   }
 
-  /// Makes `node` a secret root in `repository`'s register.
-  fn make_secret(repository: RepositoryId, node: &[u8]) {
-    let entry = Op::RepositoryAdvanced {
-      entry: RepositoryEntry {
-        repository,
-        state: vec![StateChange::PhaseRootAdded {
-          phase: 2,
-          node: node.to_vec(),
-        }],
-        ..RepositoryEntry::default()
-      },
-    };
+  /// `bundle` pushed as either edge pushes one, accepted; no reader answered the `heads` it replaced from the moment its
+  /// index is in place, at any wait of the push.
+  async fn push(repository: RepositoryId, bundle: &[u8]) {
+    let (principal, mut room) = (owner(), Admission::new(u64::MAX));
+    let (held, stale) = (changesets_held(repository), shared_reply(WireCmd::Heads));
+    let mut views = ServedViews;
+    let mut pushing = Box::pin(views.push(
+      repository,
+      (&principal, &HeadsArgument::Force, bundle),
+      &mut room,
+    ));
+    let mut committed_waits = 0;
+    let outcome = core::future::poll_fn(|context| {
+      let polled = pushing.as_mut().poll(context);
+      if polled.is_pending() && changesets_held(repository) > held {
+        committed_waits += 1;
+        let served = shared_reply(WireCmd::Heads);
+        assert!(
+          served.is_none() || served != stale,
+          "the heads replaced were answered {committed_waits} waits after the commit"
+        );
+      }
+      polled
+    })
+    .await;
+    assert!(matches!(outcome, Some(Outcome::Accepted(_))), "{outcome:?}");
+    assert!(committed_waits > 0, "a push waits once it is committed");
+  }
+
+  /// `op` taken by the shard's register, as another path's entry is, no cache told of it.
+  fn registered(op: &Op) {
     on(|state| {
       let now = state.clock.monotonic_ns();
       state
         .db
-        .mutate(&mut state.segment, &entry, now)
-        .expect("the register takes a secret root");
+        .mutate(&mut state.segment, op, now)
+        .expect("the register takes the entry");
     });
   }
 
-  /// W13.2-F's post-push cache. Do: push a changeset; cache a `capabilities` reply on the shared table alone, this
-  /// shard's copy gone, and push another; then make a changeset secret, cache `capabilities` again and push a third.
-  /// Expect: after the first two pushes `heads` and `branchmap` answered from the shared table with the pushed tip and no
-  /// request made, and the cached `capabilities` still served; after the third, pushed over a secret changeset, neither
-  /// discovery reply published and the `capabilities` reply gone, since a secret changeset takes `streamreqs` from it.
+  /// `change` made to `repository`'s register.
+  fn changed(repository: RepositoryId, change: StateChange) {
+    registered(&Op::RepositoryAdvanced {
+      entry: RepositoryEntry {
+        repository,
+        state: vec![change],
+        ..RepositoryEntry::default()
+      },
+    });
+  }
+
+  fn republished() -> u64 {
+    let counter = crate::vcs_http::hg::HG_DISCOVERY_REPUBLISHED;
+    on(|state| state.refusals.get(counter).copied().unwrap_or(0))
+  }
+
+  /// W13.2-F's post-push cache. Do: push changesets one at a time, a `capabilities` reply cached on the shared table
+  /// alone before each but the first: one made now; one made before the repository's policy was set again; one made now,
+  /// a changeset secret; and one made while it was, the changeset public again. Expect: the first two pushes and the last
+  /// leave `heads` and `branchmap` answered from the shared table with the pushed tip and no request made, two replies
+  /// counted cached for each; the cached `capabilities` served on after the first alone. Pushed under another policy, or
+  /// over a secret changeset, it is gone, and so is one made without `streamreqs` while a changeset was secret; over the
+  /// secret changeset neither discovery reply is cached.
   #[test]
   fn hg_view_push_preserves_capabilities_and_republishes_public_heads_only() {
     crate::test_store::run_on_stored_shard(|| async move {
@@ -2806,10 +2841,12 @@ mod post_push_cache_tests {
         "branch:default:0",
       );
       let repository = crate::test_store::created(&owner(), asked).await.0;
-      let commits: [Commit; 3] = [
+      let commits: [Commit; 5] = [
         ("one", "one.txt", b"one\n", None, "default"),
         ("two", "two.txt", b"two\n", Some(0), "default"),
         ("three", "three.txt", b"three\n", Some(1), "default"),
+        ("four", "four.txt", b"four\n", Some(2), "default"),
+        ("five", "five.txt", b"five\n", Some(3), "default"),
       ];
       let made = history_of(&commits);
       let bundle = |at: usize| crate::vcs_http::daemon_edge_tests::history_bundle(&made, &[at]);
@@ -2830,7 +2867,9 @@ mod post_push_cache_tests {
       push(repository, &bundle(0)).await;
       assert_eq!(discovery(), answered(0));
 
-      capabilities_cached_elsewhere(repository);
+      assert_eq!(republished(), 2);
+
+      capabilities_cached_elsewhere(repository, CAPABILITIES);
       let policy = hg_cache::current_policy_epoch(repository);
       push(repository, &bundle(1)).await;
       assert_eq!(discovery(), answered(1));
@@ -2839,12 +2878,42 @@ mod post_push_cache_tests {
         shared_reply(WireCmd::Capabilities).as_deref(),
         Some(std::str::from_utf8(CAPABILITIES).expect("a text reply"))
       );
+      assert_eq!(republished(), 4);
 
-      make_secret(repository, &made[1].node);
-      capabilities_cached_elsewhere(repository);
+      let set_again = on(|state| {
+        let repositories = state.db.partition().repositories();
+        let policy = &repositories.repository(repository).expect("it").policy;
+        slates_db::catalog::RepositoryPolicy {
+          version: policy.version + 1,
+          ..policy.clone()
+        }
+      });
+      registered(&Op::RepositoryPolicySet {
+        repository,
+        policy: set_again,
+      });
+      assert!(shared_reply(WireCmd::Capabilities).is_some());
       push(repository, &bundle(2)).await;
+      assert_eq!(discovery(), answered(2));
+      assert_eq!(shared_reply(WireCmd::Capabilities), None);
+
+      let root = |node: &[u8]| (2, node.to_vec());
+      let (phase, node) = root(&made[1].node);
+      changed(repository, StateChange::PhaseRootAdded { phase, node });
+      capabilities_cached_elsewhere(repository, CAPABILITIES);
+      let before = republished();
+      push(repository, &bundle(3)).await;
       assert_eq!(discovery(), (None, None));
       assert_eq!(shared_reply(WireCmd::Capabilities), None);
+      assert_eq!(republished(), before);
+
+      capabilities_cached_elsewhere(repository, b"batch branchmap getbundle known lookup");
+      let (phase, node) = root(&made[1].node);
+      changed(repository, StateChange::PhaseRootRemoved { phase, node });
+      push(repository, &bundle(4)).await;
+      assert_eq!(discovery(), answered(4));
+      assert_eq!(shared_reply(WireCmd::Capabilities), None);
+      assert_eq!(republished(), before + 2);
     });
   }
 }
