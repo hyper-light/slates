@@ -9815,26 +9815,23 @@ pub(crate) mod w12d_tests {
     basic && overlap_charged && within_cap
   }
 
-  /// W13.2-A2 Deliverable 3: Proves true half-budget `DirectPackParallel` wave `N+1` overlap and
-  /// strict cancellation on `ClientGone`:
-  /// 1) A single-extent tiny `Away` pack (1 wave only) emits byte-exact pack bytes with
-  ///    `PREFETCH_OVERLAP_HITS == 0` (non-vacuous: never increments when no wave `N+1` exists).
-  /// 2) A multi-wave `Away` pack (`~4.8 MiB`) launches wave `N+1` asynchronously onto `BulkPool`
-  ///    strictly BEFORE yielding wave `N`'s slab 0 (`stream.pending_wave.is_some()` immediately
-  ///    after slab 0 returns!), strictly obeys half-budget capping under a `1 MiB` pin so wave `N`
-  ///    + wave `N+1` never double-exceed `ShardBudget`, and increments `PREFETCH_OVERLAP_HITS > 0`.
-  /// 3) Live TCP `ClientGone::watching(&server)` mid-overlap cancels wave `N+1` immediately via
-  ///    `BatchCancelHandle` returning `503` and leaking `0` `ShardBudget` bytes and `0` FD permits.
-  #[test]
-  fn direct_pack_prefetch_truly_overlaps_and_cancels_wave_n_plus_1_on_client_gone() {
-    use crate::vcs_http::{ClientGone, Exchange as HttpExchange, Failed};
-    use crate::vcs_store::parallel_read::{PaddedAtomicUsize, ScopedTestFdCounter};
-    use core::num::NonZeroUsize;
-    use core::sync::atomic::Ordering;
-    use slates_http::reply::Status;
-    static OVERLAP_FDS: PaddedAtomicUsize = PaddedAtomicUsize::new();
+  /// Captured observations from the multi-wave `DirectPackParallel` overlap and `ClientGone`
+  /// cancellation run.
+  struct OverlapCheck {
+    workers: usize,
+    wave2_launched_before_emit: bool,
+    tight_wave_peak_ok: bool,
+    tight_pack_wire: Vec<u8>,
+    overlap_hits: u64,
+    gone_result: Result<bool, crate::vcs_http::Failed>,
+    budget_before: u64,
+    budget_after: u64,
+    fds_after: usize,
+  }
 
-    // (1) Tiny 1-extent pack: must NEVER falsely increment `PREFETCH_OVERLAP_HITS`.
+  /// Verifies a single-extent (1-wave) `Away` pack streams byte-exact pack bytes through
+  /// `DirectPackParallel` without falsely incrementing `PREFETCH_OVERLAP_HITS`.
+  fn assert_single_wave_away_pack_does_not_prefetch() {
     let (_tiny_dir, tiny_daemon, tiny_repo, tiny_commit, tiny_pack, _tiny_wins) =
       setup_away_pack_daemon("w13-2-a2-one-wave", 1, 8_192);
     let tiny_req = v2_fetch_req(tiny_commit, true);
@@ -9883,6 +9880,54 @@ pub(crate) mod w12d_tests {
       tiny_overlap, 0,
       "1-wave pack must NEVER increment PREFETCH_OVERLAP_HITS"
     );
+  }
+
+  /// Asserts multi-wave `DirectPackParallel` prefetch overlap launched wave `N+1` before emitting
+  /// wave `N` slab 0, respected the half-budget ceiling, and streamed byte-exact pack bytes.
+  fn assert_tight_wave_overlap_succeeded(check: &OverlapCheck, expected_pack: &[u8]) {
+    if check.workers > 0 {
+      assert!(
+        check.wave2_launched_before_emit,
+        "Wave N+1 must launch asynchronously onto BulkPool strictly before yielding Wave N slab 0"
+      );
+      assert!(
+        check.overlap_hits > 0,
+        "genuinely overlapped Wave N+1 must increment PREFETCH_OVERLAP_HITS: {}",
+        check.overlap_hits
+      );
+    }
+    assert!(
+      check.tight_wave_peak_ok,
+      "half-budget Wave N + N+1 must respect active ShardBudget ceiling"
+    );
+    assert_eq!(
+      extract_v2_pack(&check.tight_pack_wire),
+      expected_pack,
+      "overlapped multi-wave DirectPack must emit byte-exact packfile"
+    );
+  }
+
+  /// W13.2-A2 Deliverable 3: Proves true half-budget `DirectPackParallel` wave `N+1` overlap and
+  /// strict cancellation on `ClientGone`:
+  /// 1) A single-extent tiny `Away` pack (1 wave only) emits byte-exact pack bytes with
+  ///    `PREFETCH_OVERLAP_HITS == 0` (non-vacuous: never increments when no wave `N+1` exists).
+  /// 2) A multi-wave `Away` pack (`~4.8 MiB`) launches wave `N+1` asynchronously onto `BulkPool`
+  ///    strictly BEFORE yielding wave `N`'s slab 0 (`stream.pending_wave.is_some()` immediately
+  ///    after slab 0 returns!), strictly obeys half-budget capping under a `1 MiB` pin so wave `N`
+  ///    + wave `N+1` never double-exceed `ShardBudget`, and increments `PREFETCH_OVERLAP_HITS > 0`.
+  /// 3) Live TCP `ClientGone::watching(&server)` mid-overlap cancels wave `N+1` immediately via
+  ///    `BatchCancelHandle` returning `503` and leaking `0` `ShardBudget` bytes and `0` FD permits.
+  #[test]
+  fn direct_pack_prefetch_truly_overlaps_and_cancels_wave_n_plus_1_on_client_gone() {
+    use crate::vcs_http::{ClientGone, Exchange as HttpExchange, Failed};
+    use crate::vcs_store::parallel_read::{PaddedAtomicUsize, ScopedTestFdCounter};
+    use core::num::NonZeroUsize;
+    use core::sync::atomic::Ordering;
+    use slates_http::reply::Status;
+    static OVERLAP_FDS: PaddedAtomicUsize = PaddedAtomicUsize::new();
+
+    // (1) Tiny 1-extent pack: must NEVER falsely increment `PREFETCH_OVERLAP_HITS`.
+    assert_single_wave_away_pack_does_not_prefetch();
 
     // (2) Multi-wave pack: genuine async Wave N+1 launch before yielding Wave N + half-budget cap
     //     + live TCP ClientGone cancellation with 0 budget & 0 FD leak.
@@ -9890,18 +9935,6 @@ pub(crate) mod w12d_tests {
       setup_away_pack_daemon("w13-2-a2-overlap", 48, 100_000);
     let req = v2_fetch_req(commit_id, true);
     let pack_len = to_u64(expected_pack.len());
-
-    struct OverlapCheck {
-      workers: usize,
-      wave2_launched_before_emit: bool,
-      tight_wave_peak_ok: bool,
-      tight_pack_wire: Vec<u8>,
-      overlap_hits: u64,
-      gone_result: Result<bool, Failed>,
-      budget_before: u64,
-      budget_after: u64,
-      fds_after: usize,
-    }
 
     let check = crate::test_store::run_on_first(
       &daemon,
@@ -10039,26 +10072,7 @@ pub(crate) mod w12d_tests {
     );
     daemon.stop();
 
-    if check.workers > 0 {
-      assert!(
-        check.wave2_launched_before_emit,
-        "Wave N+1 must launch asynchronously onto BulkPool strictly before yielding Wave N slab 0"
-      );
-      assert!(
-        check.overlap_hits > 0,
-        "genuinely overlapped Wave N+1 must increment PREFETCH_OVERLAP_HITS: {}",
-        check.overlap_hits
-      );
-    }
-    assert!(
-      check.tight_wave_peak_ok,
-      "half-budget Wave N + N+1 must respect active ShardBudget ceiling"
-    );
-    assert_eq!(
-      extract_v2_pack(&check.tight_pack_wire),
-      expected_pack,
-      "overlapped multi-wave DirectPack must emit byte-exact packfile"
-    );
+    assert_tight_wave_overlap_succeeded(&check, &expected_pack);
     assert_eq!(
       check.gone_result,
       Err(Failed(Status::SERVICE_UNAVAILABLE)),
