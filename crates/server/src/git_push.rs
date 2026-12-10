@@ -1493,7 +1493,6 @@ pub(crate) fn drain_on_shard_take() {
   }
   let _ = FORGETTING.try_with(|forgetting| forgetting.set(false));
   parallel_write::drain_sealed_beside();
-  crate::vcs_store::drain_empty_names();
 }
 
 /// Fills `buffer` up to `PIECE_BYTES` (or remaining `len - *at`) from the origin shard's content
@@ -4597,9 +4596,14 @@ fn begin_homing(state: &mut ShardState, decision: &mut DecidingPush) -> Result<b
   };
   // A push that brings no object the repository lacks homes and lands nothing: its records name
   // none (C5 part 2b). One that brings some must home and land them, or it is refused.
-  let Some((bytes, count)) = names.filter(|(_, count)| *count > 0) else {
+  let Some((crate::vcs_store::NamesRows { bytes, skipped }, count)) =
+    names.filter(|(_, count)| *count > 0)
+  else {
     return Ok(true);
   };
+  if skipped {
+    state.count(crate::vcs_store::EMPTY_REPO_NAMES_SKIPS, 1);
+  }
   let window = state.store.content.chunk_bytes();
   if bytes.len() > window {
     decision.homing = Homing::NamesAsked {
@@ -8982,9 +8986,9 @@ mod w12c_tests {
     (pack_bearing, packless)
   }
 
-  /// One turn of `push`'s answer as [`ReceivePack::answer_turn`] takes it, but ended where its seal hands over the
-  /// decision, its homing begun and no command judged: the decision, once it is there. An answer's own step goes on to
-  /// judge, so it may answer a push whose one command meets nothing to wait for.
+  /// One turn of `push`'s answer as [`ReceivePack::answer_turn`] takes it, but ended where a turn would go on to judge:
+  /// the decision, once its names and pack are homed and landed, or it brings none, and no command of it is judged. An
+  /// answer's own step goes on to judge, so it may answer a push whose one command meets nothing to wait for.
   fn turned_to_deciding(
     state: &mut ShardState,
     push: &mut ReceivePack<Unpresented>,
@@ -9003,21 +9007,31 @@ mod w12c_tests {
         Begun::Answering(_) => panic!("answered before its seal"),
       },
       AnswerState::Sealing(sealing) => match push.seal_turn(state, *sealing, ns).expect("sealed") {
-        Sealed::Deciding(mut decision) => {
-          let _ = push
-            .homing_turn(state, &mut decision)
-            .expect("homing begun");
-          Some(decision)
-        }
+        Sealed::Deciding(decision) => homed_decision(state, push, decision),
         Sealed::Turned => None,
         _ => panic!("refused or hooked before deciding"),
       },
-      _ => panic!("past its seal"),
+      AnswerState::Deciding(decision) => homed_decision(state, push, decision),
+      _ => panic!("past its decision"),
     }
   }
 
-  /// Drives `ReceivePack` until its decision is reached (awaiting landing off-shard), returning `(push, dec)` ready
-  /// for deterministic `dec.step_with` inspection, none of its commands judged.
+  /// One turn of `decision`'s homing: the decision once it is homed and landed, or kept as `push`'s answer for its next
+  /// turn, what it asks of its edge still to be carried.
+  fn homed_decision(
+    state: &mut ShardState,
+    push: &mut ReceivePack<Unpresented>,
+    mut decision: Box<DecidingPush>,
+  ) -> Option<Box<DecidingPush>> {
+    if push.homing_turn(state, &mut decision).expect("homed") {
+      return Some(decision);
+    }
+    push.answer = AnswerState::Deciding(decision);
+    None
+  }
+
+  /// Drives `ReceivePack` as an edge does until its decision is reached and landed, returning `(push, dec)` ready for
+  /// deterministic `dec.step_with` inspection, none of its commands judged.
   async fn enter_deciding(
     repo: RepositoryId,
     req: &[u8],
@@ -9035,6 +9049,8 @@ mod w12c_tests {
       if let Some(dec) = tests::on_state(|state| turned_to_deciding(state, &mut push)) {
         return (push, dec);
       }
+      // The bulk helpers a seal waits for, and any let-go window a step met.
+      push.bring_back_waited().await;
       slates_rt::futures::yield_now().await;
       tests::carry_awaited(&mut push).await.expect("carry");
     }
@@ -9257,6 +9273,28 @@ mod w12c_tests {
         );
       },
     );
+  }
+
+  /// W13.2-E2a review R1, P3: [`enter_deciding`] takes a push that brings a pack as far as one that brings none. Do:
+  /// enter the decision of a push making a tag of a commit it brings; then decide it. Expect: no tag when it is
+  /// entered, and its names and pack landed, so the tag is made and answered `ok`. Red before: entered with its
+  /// homing only asked for and no edge to carry it, and refused at its append, nothing landed.
+  #[test]
+  fn t_a_push_that_brings_a_pack_enters_its_decision_landed_and_unjudged() {
+    tests::on_stored_shard_awaited(["w13-2-e2a-entered"], |[repo]| async move {
+      let (commit, objects) = make_commit("entered", None);
+      let req = build_request(
+        &[("", commit.to_string().as_str(), b"refs/tags/entered")],
+        &pack_of(&objects),
+      );
+      let made = |state: &mut ShardState| bound(state, repo, b"refs/tags/entered").is_some();
+      let (mut push, mut dec) = enter_deciding(repo, &req).await;
+      assert!(!tests::on_state(made), "entered unjudged");
+      stage_entries_awaited(&mut push, &mut dec, 1).await;
+      let received = tests::on_state(|state| finish_deciding(state, push, dec));
+      assert!(all_ok(&received), "{:?}", received.outcomes);
+      assert!(tests::on_state(made));
+    });
   }
 
   /// W12-C: (a) >= 100 distinct-commit tags + duplicate lightweight/annotated tags on an empty

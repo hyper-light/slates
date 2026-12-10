@@ -2473,17 +2473,13 @@ pub(crate) struct SealedPush {
   attempt: homes::AttemptHolds,
 }
 
-std::thread_local! {
-  /// The times this shard's pushes' names were written with no look in their repository's index since it was last
-  /// counted ([`EMPTY_REPO_NAMES_SKIPS`]). Kept here because they are written with the shard's stores lent, its counters
-  /// out of reach.
-  static EMPTY_NAMES: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
-}
-
-/// Lets go the names' writings not counted yet ([`EMPTY_NAMES`]): the shard they would be counted on has ended
-/// (`crate::git_push::drain_on_shard_take`).
-pub(crate) fn drain_empty_names() {
-  let _ = EMPTY_NAMES.try_with(core::cell::Cell::take);
+/// The names a record of a push would write, as its repository stood when they were asked ([`SealedPush::names_now`]).
+pub(crate) struct NamesRows {
+  /// Their rows, encoded.
+  pub(crate) bytes: Vec<u8>,
+  /// Whether there are some and the repository's index was asked for none of them, it having given no position: what
+  /// the caller counts ([`EMPTY_REPO_NAMES_SKIPS`]), the shard's counters out of reach where its stores are lent.
+  pub(crate) skipped: bool,
 }
 
 /// Puts a push's names' rows `bytes` into the shard's content store as one content, held for its record (A-724 piece
@@ -2555,19 +2551,20 @@ impl SealedPush {
   /// The rows of the names the record would write now (A-724 piece 8c): each object the repository lacks, as
   /// `record::RecordWriter::names_of` names it, encoded (`record_names::encode_names`), and their count. A repository
   /// that has given no position holds no object, so it lacks each of them with no look in its index
-  /// ([`EMPTY_REPO_NAMES_SKIPS`]).
-  pub(crate) fn names_now(&self, stores: &VcsStores) -> Result<(Vec<u8>, u64), GitRefused> {
+  /// ([`NamesRows::skipped`]).
+  pub(crate) fn names_now(&self, stores: &VcsStores) -> Result<(NamesRows, u64), GitRefused> {
     let (content, store) = stores.git_ref(self.repository).ok_or(GitRefused::NoStore)?;
     // Read here, at every writing of the names: another push may have landed since this one's last.
-    let names = if store.repository.next_position() == 0 {
-      EMPTY_NAMES.set(EMPTY_NAMES.get().saturating_add(1));
+    let empty = store.repository.next_position() == 0;
+    let names = if empty {
       self.objects.names_of(|_| true)
     } else {
       self.objects.names_of(lacks(content, store))
     };
     let count = u64::try_from(names.len()).unwrap_or(u64::MAX);
     let bytes = record_names::encode_names(&names).map_err(|_| GitRefused::NoStore)?;
-    Ok((bytes, count))
+    let skipped = empty && count > 0;
+    Ok((NamesRows { bytes, skipped }, count))
   }
 
   /// The names homed in the region at `f + 1` under `named` (their identity and count): the record is version 4 while
@@ -2597,7 +2594,6 @@ impl SealedPush {
   /// does (`slates_git::store::Push::landed`; B10 of the landed let-go's lift).
   pub(crate) fn landed_as(&mut self, state: &mut ShardState, sequence: u64) {
     self.landed = sequence;
-    state.count(EMPTY_REPO_NAMES_SKIPS, EMPTY_NAMES.take());
     within_budget(state, 0, |stores| {
       if let Some(content) = stores.content_mut() {
         self.push.landed(content);
@@ -2666,14 +2662,15 @@ impl SealedPush {
   /// are still the names it would write (another push may have committed one of its objects since: refused, for the
   /// client's retry, never written inline). One bringing objects nobody homed and landed is refused `Unlanded`: no record
   /// carries a push's objects (C5 part 2b piece 3; a server-made commit lands as a client's push does,
-  /// `commits::make_deferred`).
-  pub(crate) fn record(&self, stores: &VcsStores) -> Result<Vec<u8>, GitRefused> {
-    let (bytes, now) = self.names_now(stores)?;
+  /// `commits::make_deferred`). With it, whether its names asked the index nothing ([`NamesRows::skipped`]).
+  pub(crate) fn record(&self, stores: &VcsStores) -> Result<(Vec<u8>, bool), GitRefused> {
+    let (NamesRows { bytes, skipped }, now) = self.names_now(stores)?;
     // A-850: each move's base, the version it was made at, as its admission found it, so a replay takes the same.
     let bases: Vec<RecordedBase> = self.moves.iter().map(Move::base).collect();
     let moves = (self.push.deepest(), self.keyed.as_slice(), bases.as_slice());
     if now == 0 {
-      return RecordWriter::finish_packed(moves, None, None, 0).map_err(unwritten);
+      let record = RecordWriter::finish_packed(moves, None, None, 0).map_err(unwritten)?;
+      return Ok((record, skipped));
     }
     if let Some((identity, count)) = self.named {
       return match self.packed {
@@ -2684,6 +2681,7 @@ impl SealedPush {
             && self.landed > 0 =>
         {
           RecordWriter::finish_packed(moves, Some((identity, count)), Some(packed), self.landed)
+            .map(|record| (record, skipped))
             .map_err(unwritten)
         }
         _ => Err(GitRefused::Unlanded),
@@ -2749,7 +2747,6 @@ impl SealedPush {
     pending: CommittedSlotsPending,
   ) {
     record_committed_slots(self, pending.slots);
-    state.count(EMPTY_REPO_NAMES_SKIPS, EMPTY_NAMES.take());
     if pending.intra_batch_hits > 0 {
       state.count(INTRA_BATCH_BASES_HIT, pending.intra_batch_hits);
     }
@@ -2761,9 +2758,11 @@ impl SealedPush {
     }
   }
 
-  /// Clears committed and uncommitted slot state after `apply_planned` fails and triggers
-  /// [`rebuild`], guaranteeing no rolled-back store commit can leak into [`Self::committed_slots`].
+  /// Clears committed and uncommitted slot state, and the positions the push's landing gave, after `apply_planned`
+  /// fails and triggers [`rebuild`], guaranteeing no rolled-back store commit can leak into [`Self::committed_slots`]
+  /// or be read as the push's own.
   pub(crate) fn discard_rolled_back_commit(&mut self) {
+    self.push.forget_landing();
     self.committed_slots.clear();
     let _ = self.clear_uncommitted_prepared();
   }
@@ -3628,6 +3627,29 @@ impl GitPush {
     })
   }
 
+  /// Admits `objects` each held whole in the content store, as a push no pack brought holds them (a test's).
+  #[cfg(test)]
+  pub(crate) fn admit_whole_for_test(
+    &mut self,
+    state: &mut ShardState,
+    objects: &[(slates_git::object_name::Kind, Vec<u8>)],
+  ) -> Result<(), GitRefused> {
+    within_budget(state, 0, |stores| {
+      let (content, store) = stores.git(self.repository).ok_or(GitRefused::NoStore)?;
+      for (kind, bytes) in objects {
+        let incoming = Incoming {
+          kind: *kind,
+          claimed: None,
+          content: bytes,
+          depth: 0,
+        };
+        let into = (&mut self.push, &mut self.record);
+        admit_object(content, store, into, (incoming, None, Named::Here))?;
+      }
+      Ok(())
+    })
+  }
+
   /// Seals the push whole: [`GitPush::sealing`]'s turns run to their end in one step (a commit the server makes, whose
   /// push is a version's few objects), all of it in them, since a step that waited for a helper would hold its shard.
   /// Refused, the push is abandoned and its holds given back.
@@ -3740,6 +3762,12 @@ impl SealingPush {
   /// [`SealingPush::poll_helped`].
   pub(crate) fn is_waiting(&self) -> bool {
     self.staging.is_waiting()
+  }
+
+  /// Whether a bulk helper has its commits to number, or has numbered them (test diagnostic).
+  #[cfg(test)]
+  pub(crate) fn is_numbered_beside(&self) -> bool {
+    self.numbering.is_some()
   }
 
   /// Ready once its next turn has something to do: the helper that numbers its commits has ended, where they are what it
@@ -5960,8 +5988,8 @@ pub(crate) const PUSH_PRECOMPUTED_ENTRY_CRCS: &str = "git_push.precomputed_entry
 /// Counter: commits of pushes given their generation numbers by a bulk helper beside their seal's turns
 /// ([`SealingPush::number_beside`]). Format: a counter name.
 pub(crate) const HELPER_GENERATIONS_COMMITS: &str = "vcs.git.push.helper_generations_commits";
-/// Counter: the times a push's names were written with no look in its repository's index, the repository holding no
-/// object as they were ([`SealedPush::names_now`]). Format: a counter name.
+/// Counter: the times a push's names, one at least, were written with no look in its repository's index, the repository
+/// holding no object as they were ([`NamesRows::skipped`]). Format: a counter name.
 pub(crate) const EMPTY_REPO_NAMES_SKIPS: &str = "vcs.git.push.empty_repo_names_skips";
 /// Counter: non-atomic batch moves whose A-850 base resolved to an earlier move staged in the same
 /// batch (Wave 12-C non-vacuity counter). Format: a counter name.

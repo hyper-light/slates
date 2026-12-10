@@ -2281,7 +2281,12 @@ fn sealed_record(
   }
   let recorded =
     sealed.record(crate::vcs_store::Lent::new(&mut state.store, &mut state.vcs_stores).stores);
-  recorded.map_err(|refused| AppendRefused::Entry(crate::vcs_store::refusal_of(state, &refused)))
+  let (record, skipped) = recorded
+    .map_err(|refused| AppendRefused::Entry(crate::vcs_store::refusal_of(state, &refused)))?;
+  if skipped {
+    state.count(crate::vcs_store::EMPTY_REPO_NAMES_SKIPS, 1);
+  }
+  Ok(record)
 }
 
 /// Each of a git push's store moves resolved (A-662): a green of the repository keyed by its id, a new branch's by the

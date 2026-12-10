@@ -2494,6 +2494,12 @@ impl Push {
     self.shedding.positions = Some(positions.into_iter());
   }
 
+  /// Forgets the positions its landing gave its objects ([`Push::landed_at`]): the landing was rolled back, and the
+  /// repository, made again from its log, gives them to whatever lands next.
+  pub fn forget_landing(&mut self) {
+    self.given = 0..0;
+  }
+
   /// Whether its landing gave one of its objects `position`.
   pub(crate) fn gave(&self, position: u64) -> bool {
     self.given.contains(&position)

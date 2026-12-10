@@ -495,9 +495,12 @@ fn record_and_commit(
   repository: RepositoryId,
   sealed: &mut SealedPush,
 ) -> Result<(), Unmade> {
-  let objects = sealed
+  let (objects, skipped) = sealed
     .record(super::Lent::new(&mut state.store, &mut state.vcs_stores).stores)
     .map_err(Unmade::Store)?;
+  if skipped {
+    state.count(super::EMPTY_REPO_NAMES_SKIPS, 1);
+  }
   let entry = Op::RepositoryAdvanced {
     entry: RepositoryEntry {
       repository,
@@ -597,9 +600,12 @@ fn guard_made(
       reason: "a test's refusal of the register's entry".to_owned(),
     }));
   }
-  let objects = sealed
+  let (objects, skipped) = sealed
     .record(super::Lent::new(&mut state.store, &mut state.vcs_stores).stores)
     .map_err(Unmade::Store)?;
+  if skipped {
+    state.count(super::EMPTY_REPO_NAMES_SKIPS, 1);
+  }
   let entry = Op::RepositoryAdvanced {
     entry: RepositoryEntry {
       repository,
@@ -998,7 +1004,10 @@ fn first_ask(state: &mut ShardState, sealed: &mut SealedPush) -> Option<Ask> {
     let lent = super::Lent::new(&mut state.store, &mut state.vcs_stores);
     sealed.names_now(lent.stores).ok()
   };
-  let (bytes, count) = names.filter(|(_, count)| *count > 0)?;
+  let (super::NamesRows { bytes, skipped }, count) = names.filter(|(_, count)| *count > 0)?;
+  if skipped {
+    state.count(super::EMPTY_REPO_NAMES_SKIPS, 1);
+  }
   let identity = super::put_names(state, &bytes)?;
   // The attempt its holds in the region are for until its record commits (A-727 (d1a)); none where the shard's attempts
   // and settles owed are at their bound (`homes::settle_bound`), its names given back.

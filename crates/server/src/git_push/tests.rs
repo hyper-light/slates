@@ -3158,10 +3158,15 @@ fn entries_pack(entries: &[(Entry, Vec<u8>)]) -> Vec<u8> {
 
 /// [`entries_pack`], with where each entry begins in it.
 fn entries_pack_at(entries: &[(Entry, Vec<u8>)]) -> (Vec<u8>, Vec<u64>) {
+  entries_pack_in(ObjectFormat::Sha1, entries)
+}
+
+/// [`entries_pack_at`] of objects of `format`.
+fn entries_pack_in(format: ObjectFormat, entries: &[(Entry, Vec<u8>)]) -> (Vec<u8>, Vec<u64>) {
   use slates_git::entry::{self, Header, Representation};
   let mut pack = Vec::new();
   let count = u32::try_from(entries.len()).unwrap();
-  let mut writer = slates_git::pack::Writer::new(ObjectFormat::Sha1, count, &mut pack);
+  let mut writer = slates_git::pack::Writer::new(format, count, &mut pack);
   let mut at = entry::PACK_HEADER_LEN;
   let mut begun: Vec<u64> = Vec::new();
   for (written, data) in entries {
@@ -5111,17 +5116,15 @@ fn flat_commit(
   (commit_id, objects)
 }
 
-/// An annotated tag object named `name` of the object `target` of `kind`: its id and its bytes as git writes them.
+/// An annotated tag object named `name` of the object `target` of `kind`, in its format: its id and its bytes as git
+/// writes them.
 fn tag_object(name: &str, (target, kind): (ObjectId, &str)) -> (ObjectId, Vec<u8>) {
   use slates_git::object_name::{Kind, name_of};
   let bytes = format!(
     "object {target}\ntype {kind}\ntag {name}\ntagger A <a@example.com> 1700000000 +0000\n\n{name}\n"
   )
   .into_bytes();
-  (
-    name_of(ObjectFormat::Sha1, Kind::Tag, &bytes).unwrap(),
-    bytes,
-  )
+  (name_of(target.format(), Kind::Tag, &bytes).unwrap(), bytes)
 }
 
 /// Main's order of 2026-11-21 (w-interop's A/B of record, r16: git/git's push refused every ref whose target is
@@ -15050,7 +15053,7 @@ fn w13_2_c1_parallel_write_borrowed_drop_and_cancel_zero_leak() {
   reopened.scrub().unwrap();
 }
 
-/// A commit of `tree` after `parents`, whose message is `subject`: its id and bytes.
+/// A commit of `tree` after `parents`, in its format, whose message is `subject`: its id and bytes.
 fn w13_2_e_commit(tree: ObjectId, parents: &[ObjectId], subject: &str) -> (ObjectId, Vec<u8>) {
   use slates_git::object_name::{Kind, name_of};
   let mut text = format!("tree {tree}\n");
@@ -15063,7 +15066,7 @@ fn w13_2_e_commit(tree: ObjectId, parents: &[ObjectId], subject: &str) -> (Objec
   text.push_str(subject);
   text.push('\n');
   let bytes = text.into_bytes();
-  let id = name_of(ObjectFormat::Sha1, Kind::Commit, &bytes).unwrap();
+  let id = name_of(tree.format(), Kind::Commit, &bytes).unwrap();
   (id, bytes)
 }
 
@@ -16560,10 +16563,27 @@ const W13_2_E2A_DATE: u64 = 1_700_000_000;
 /// Objects as a pack brings them: each one's type and bytes.
 type W132E2aObjects = Vec<(slates_git::object_name::Kind, Vec<u8>)>;
 
+/// Shape: the commit of each of [`W132E2aHistory`]'s lines that merges three others besides the one before it.
+const W13_2_E2A_OCTOPUS: usize = 50;
+
+/// Shape: how far before it those three are.
+const W13_2_E2A_OCTOPUS_BACK: [usize; 3] = [20, 30, 40];
+
+/// The blob an entry of [`W132E2aHistory`]'s packs is a delta against, and how the entry names it.
+struct W132E2aBase {
+  /// Its bytes.
+  bytes: Vec<u8>,
+  /// Whether the entry names it by its place in the same pack (an OFS_DELTA), or by its id (a REF_DELTA).
+  by_place: bool,
+}
+
 /// A history pushed in two, and the rows its store must hold of it, worked out here from the objects as they are
 /// written: an oracle that asks nothing of the store's own code.
-#[derive(Default)]
 struct W132E2aHistory {
+  /// The format its objects are named in.
+  format: ObjectFormat,
+  /// What each blob a pack brings as a delta is one against.
+  deltas: BTreeMap<ObjectId, W132E2aBase>,
   /// Each commit's tree, parents and generation number, one more than its parents' greatest, made as the commit is.
   commits: BTreeMap<ObjectId, (ObjectId, Vec<ObjectId>, u64)>,
   /// What each annotated tag names.
@@ -16585,20 +16605,105 @@ fn w13_2_e2a_crc(bytes: &[u8]) -> u32 {
   })
 }
 
-/// `bytes` named as a `kind` of object.
+/// `bytes` named as a `kind` of object of a SHA-1 repository.
 fn w13_2_e2a_named(kind: slates_git::object_name::Kind, bytes: &[u8]) -> ObjectId {
   slates_git::object_name::name_of(ObjectFormat::Sha1, kind, bytes).unwrap()
 }
 
-/// A tree of one file `f.txt` holding `file`: its id and bytes.
-fn w13_2_e2a_tree(file: &[u8]) -> (ObjectId, Vec<u8>) {
-  use slates_git::object_name::Kind;
-  let mut tree = b"100644 f.txt\0".to_vec();
-  tree.extend_from_slice(w13_2_e2a_named(Kind::Blob, file).as_bytes());
-  (w13_2_e2a_named(Kind::Tree, &tree), tree)
+/// A blob of many lines ended by `end`: long enough that a delta between two is shorter than either.
+fn w13_2_e2a_lines(end: &str) -> Vec<u8> {
+  let lines: String = (0..64).map(|at| format!("line {at} of a blob\n")).collect();
+  format!("{lines}{end}\n").into_bytes()
+}
+
+/// The request of `commands` with `pack`, as stock git writes one to a repository of `format`.
+fn w13_2_e2a_request(
+  format: ObjectFormat,
+  commands: &[(String, String, Vec<u8>)],
+  pack: &[u8],
+) -> Vec<u8> {
+  let none = "0".repeat(format.raw_len() * 2);
+  let capabilities: &[u8] = match format {
+    ObjectFormat::Sha1 => CAPABILITIES,
+    ObjectFormat::Sha256 => b" report-status-v2 side-band-64k quiet object-format=sha256",
+  };
+  let mut out = Vec::new();
+  for (at, (old, new, name)) in commands.iter().enumerate() {
+    let old = if old.is_empty() { &none } else { old };
+    let mut line = format!("{old} {new} ").into_bytes();
+    line.extend_from_slice(name);
+    if at == 0 {
+      line.push(0);
+      line.extend_from_slice(capabilities);
+    }
+    pktline::write(Packet::Data(&line), &mut out).unwrap();
+  }
+  pktline::write(Packet::Flush, &mut out).unwrap();
+  out.extend_from_slice(pack);
+  out
 }
 
 impl W132E2aHistory {
+  /// Nothing pushed yet, its objects to be named in `format`.
+  fn of(format: ObjectFormat) -> W132E2aHistory {
+    W132E2aHistory {
+      format,
+      deltas: BTreeMap::new(),
+      commits: BTreeMap::new(),
+      tags: BTreeMap::new(),
+      rows: BTreeMap::new(),
+      refs: BTreeMap::new(),
+      files: BTreeMap::new(),
+    }
+  }
+
+  /// `bytes` named as a `kind` of object.
+  fn named(&self, kind: slates_git::object_name::Kind, bytes: &[u8]) -> ObjectId {
+    slates_git::object_name::name_of(self.format, kind, bytes).unwrap()
+  }
+
+  /// A tree of one file `f.txt` holding `file`: its id and bytes.
+  fn tree(&self, file: &[u8]) -> (ObjectId, Vec<u8>) {
+    use slates_git::object_name::Kind;
+    let mut tree = b"100644 f.txt\0".to_vec();
+    tree.extend_from_slice(self.named(Kind::Blob, file).as_bytes());
+    (self.named(Kind::Tree, &tree), tree)
+  }
+
+  /// The blob ended by `end` put in `objects`, its entry a delta against the one ended by `base`, named by its place in
+  /// the pack where `by_place`.
+  fn delta(&mut self, objects: &mut W132E2aObjects, (base, end): (&str, &str), by_place: bool) {
+    use slates_git::object_name::Kind;
+    let bytes = w13_2_e2a_lines(end);
+    let base = W132E2aBase {
+      bytes: w13_2_e2a_lines(base),
+      by_place,
+    };
+    self.deltas.insert(self.named(Kind::Blob, &bytes), base);
+    objects.push((Kind::Blob, bytes));
+  }
+
+  /// How the entry at `at` of a pack of the objects `ids` names brings its object, of `kind` and `bytes`, and its data.
+  fn entry(
+    &self,
+    ids: &[ObjectId],
+    (at, kind, bytes): (usize, slates_git::object_name::Kind, &[u8]),
+  ) -> (Entry, Vec<u8>) {
+    use slates_git::object_name::Kind;
+    let Some(base) = self.deltas.get(&ids[at]) else {
+      return (Entry::Whole(kind), bytes.to_vec());
+    };
+    let delta = slates_git::store::delta_of(&base.bytes, bytes).expect("a delta shorter than it");
+    let named = self.named(Kind::Blob, &base.bytes);
+    let entry = if base.by_place {
+      let place = ids.iter().position(|id| *id == named);
+      Entry::Ofs(at - place.expect("its base is in the pack"))
+    } else {
+      Entry::Ref(named)
+    };
+    (entry, delta)
+  }
+
   /// A commit over `parents` of one file saying `word`: its id, its blob and tree put in `objects`, itself in `late`.
   fn commit(
     &mut self,
@@ -16608,7 +16713,7 @@ impl W132E2aHistory {
   ) -> ObjectId {
     use slates_git::object_name::Kind;
     let file = format!("{word}\n").into_bytes();
-    let (tree, tree_bytes) = w13_2_e2a_tree(&file);
+    let (tree, tree_bytes) = self.tree(&file);
     let (id, bytes) = w13_2_e_commit(tree, parents, word);
     let above = parents.iter().map(|parent| self.commits[parent].2).max();
     let generation = above.unwrap_or(0) + 1;
@@ -16620,8 +16725,8 @@ impl W132E2aHistory {
     id
   }
 
-  /// [`W13_2_E2A_COMMITS`] commits from `from` on, every seventh a merge of one thirteen before it, and the first over
-  /// `also` too: their ids, oldest first.
+  /// [`W13_2_E2A_COMMITS`] commits from `from` on, every seventh a merge of one thirteen before it, one a merge of four
+  /// ([`W13_2_E2A_OCTOPUS`]), and the first over `also` too: their ids, oldest first.
   fn line(
     &mut self,
     into: (&mut W132E2aObjects, &mut W132E2aObjects),
@@ -16637,6 +16742,9 @@ impl W132E2aHistory {
       }
       if at % 7 == 0 {
         parents.extend(at.checked_sub(13).map(|back| made[back]));
+      }
+      if at == W13_2_E2A_OCTOPUS {
+        parents.extend(W13_2_E2A_OCTOPUS_BACK.map(|back| made[at - back]));
       }
       made.push(self.commit(
         (&mut *objects, &mut *late),
@@ -16677,11 +16785,16 @@ impl W132E2aHistory {
     commands: &[(String, String, Vec<u8>)],
   ) -> Vec<u8> {
     use slates_git::object_name::Kind;
-    let (pack, offsets) = whole_pack_with_offsets(objects);
     let ids: Vec<ObjectId> = objects
       .iter()
-      .map(|(kind, bytes)| w13_2_e2a_named(*kind, bytes))
+      .map(|(kind, bytes)| self.named(*kind, bytes))
       .collect();
+    let entries: Vec<(Entry, Vec<u8>)> = objects
+      .iter()
+      .enumerate()
+      .map(|(at, (kind, bytes))| self.entry(&ids, (at, *kind, bytes)))
+      .collect();
+    let (pack, offsets) = entries_pack_in(self.format, &entries);
     let order = [Kind::Commit, Kind::Tree, Kind::Blob, Kind::Tag];
     let mut placed: Vec<(usize, ObjectId)> = objects
       .iter()
@@ -16695,17 +16808,13 @@ impl W132E2aHistory {
       .enumerate()
       .map(|(at, (_, id))| (*id, u64::try_from(base + at).unwrap()))
       .collect();
-    let end = u64::try_from(pack.len() - ObjectFormat::Sha1.raw_len()).unwrap();
+    let end = u64::try_from(pack.len() - self.format.raw_len()).unwrap();
     for (at, ((kind, bytes), id)) in objects.iter().zip(&ids).enumerate() {
       let entry = (offsets[at], offsets.get(at + 1).copied().unwrap_or(end));
       let row = self.row((*id, *kind, bytes.len()), (&pack, entry), &given);
       self.rows.insert(*id, row);
     }
-    let commands: Vec<(&str, &str, &[u8])> = commands
-      .iter()
-      .map(|(old, new, name)| (old.as_str(), new.as_str(), name.as_slice()))
-      .collect();
-    request(&commands, CAPABILITIES, &pack)
+    w13_2_e2a_request(self.format, commands, &pack)
   }
 
   /// The row of the object `id`, whose entry lies from `entry.0` to `entry.1` in `pack`, the push's objects at `given`.
@@ -16715,6 +16824,7 @@ impl W132E2aHistory {
     (pack, entry): (&[u8], (u64, u64)),
     given: &BTreeMap<ObjectId, u64>,
   ) -> slates_git::store::rows::ObjectRow {
+    use slates_git::object_name::Kind;
     use slates_git::store::rows::{CommitRow, ObjectRow, PackedRow};
     let at = |id: &ObjectId| match given.get(id) {
       Some(position) => *position,
@@ -16729,7 +16839,10 @@ impl W132E2aHistory {
         offset: entry.0,
         len: entry.1 - entry.0,
         crc: w13_2_e2a_crc(raw),
-        base: None,
+        base: self
+          .deltas
+          .get(&id)
+          .map(|base| at(&self.named(Kind::Blob, &base.bytes))),
       }),
       commit: self
         .commits
@@ -16745,17 +16858,21 @@ impl W132E2aHistory {
   }
 
   /// The first push, to an empty repository: its blobs and trees, its tags, then every commit, the newest first, so the
-  /// pack ends with the commits. A branch, an annotated tag, a tag of a tag of a tag, and a tag of a commit, a tree and
-  /// a blob each; with the oldest commit and the chain's tag, for the second push to name.
+  /// pack ends with the commits. One blob is a delta named by its base's place and one, against that, by its base's
+  /// name. A branch, an annotated tag, a tag of a tag of a tag, and a tag of a commit, a tree and a blob each; with the
+  /// oldest commit and the chain's tag, for the second push to name.
   fn first(&mut self) -> (Vec<u8>, (ObjectId, ObjectId)) {
     use slates_git::object_name::Kind;
     let mut objects: W132E2aObjects = (0..W13_2_E2A_BLOBS)
       .map(|at| (Kind::Blob, format!("first beside {at}\n").into_bytes()))
       .collect();
+    objects.push((Kind::Blob, w13_2_e2a_lines("whole")));
+    self.delta(&mut objects, ("whole", "by place"), true);
+    self.delta(&mut objects, ("by place", "by name"), false);
     let mut late = Vec::new();
     let line = self.line((&mut objects, &mut late), "first", (None, None));
-    let (tree, _) = w13_2_e2a_tree(b"first 9\n");
-    let blob = w13_2_e2a_named(Kind::Blob, b"first 9\n");
+    let (tree, _) = self.tree(b"first 9\n");
+    let blob = self.named(Kind::Blob, b"first 9\n");
     let one = self.tag(&mut objects, "one", (line[30], "commit"));
     let inner = self.tag(&mut objects, "inner", (line[40], "commit"));
     let middle = self.tag(&mut objects, "middle", (inner, "tag"));
@@ -16775,13 +16892,14 @@ impl W132E2aHistory {
   }
 
   /// The second push, over the first: its line begins with a merge of the branch's head and `old`, so two parents of
-  /// different generations are the repository's; a tag of a new commit, one of `old`, and one of `chain`, the first
-  /// push's tag of a tag of a tag.
+  /// different generations are the repository's; a blob a delta against one the first push brought as a delta; a tag of
+  /// a new commit, one of `old`, and one of `chain`, the first push's tag of a tag of a tag.
   fn second(&mut self, (old, chain): (ObjectId, ObjectId)) -> Vec<u8> {
     use slates_git::object_name::Kind;
     let mut objects: W132E2aObjects = (0..W13_2_E2A_BLOBS)
       .map(|at| (Kind::Blob, format!("second beside {at}\n").into_bytes()))
       .collect();
+    self.delta(&mut objects, ("by name", "over the first push"), false);
     let mut late = Vec::new();
     let head = self.refs[b"refs/heads/main".as_slice()];
     let line = self.line((&mut objects, &mut late), "second", (Some(head), Some(old)));
@@ -16797,6 +16915,25 @@ impl W132E2aHistory {
     ];
     self.request(&objects, &commands)
   }
+}
+
+/// Runs `pushing` on this shard with `workers` bulk helpers of the test's own, or none, each ended after it.
+async fn w13_2_e2a_beside<T>(workers: usize, pushing: impl Future<Output = T>) -> T {
+  let own = crate::bulk_pool::TestInlineGuard::disable();
+  let mut pool = (workers > 0).then(|| {
+    crate::bulk_pool::BulkPool::start_with(
+      slates_machine::derived!(workers, "the width under test", ["test"]),
+      slates_machine::derived!(8usize, "more than one push waits for", ["test"]),
+    )
+  });
+  crate::bulk_pool::install(pool.as_ref().and_then(crate::bulk_pool::BulkPool::end));
+  let answer = pushing.await;
+  crate::bulk_pool::install(None);
+  if let Some(pool) = &mut pool {
+    pool.stop();
+  }
+  drop(own);
+  answer
 }
 
 /// `request` pushed to `repository` from this shard as an edge drives it, with `workers` bulk helpers of the test's own,
@@ -16815,20 +16952,9 @@ async fn w13_2_e2a_pushed_beside(
     ])
   };
   let before = counted();
-  let own = crate::bulk_pool::TestInlineGuard::disable();
-  let mut pool = (workers > 0).then(|| {
-    crate::bulk_pool::BulkPool::start_with(
-      slates_machine::derived!(workers, "the width under test", ["test"]),
-      slates_machine::derived!(8usize, "more than one push waits for", ["test"]),
-    )
-  });
-  crate::bulk_pool::install(pool.as_ref().and_then(crate::bulk_pool::BulkPool::end));
-  let received = homed_drive(repository, request).await.expect("pushed");
-  crate::bulk_pool::install(None);
-  if let Some(pool) = &mut pool {
-    pool.stop();
-  }
-  drop(own);
+  let received = w13_2_e2a_beside(workers, homed_drive(repository, request))
+    .await
+    .expect("pushed");
   let after = counted();
   (
     reasons(&received),
@@ -16942,22 +17068,37 @@ fn assert_w13_2_e2a_held(shown: &W132E2aShown, history: &W132E2aHistory, workers
 }
 
 /// W13.2-E2a (A-1000; §4.17.1 "Objects" item 3, A-614, A-639, A-850): what the bulk helpers take of a push's answer
-/// leaves the store its shard alone would. Do: push a history in two, each pack ending with its commits, the newest
-/// first, with sixteen helpers, with one and with none, to a repository each: merges throughout; the second push over
-/// the first, one of its commits merging two of the repository's of different generations; annotated tags of commits, a
-/// tree, a blob, tags of tags, and in the second push tags of what the first left. Expect: every push `ok`; every
-/// object's row, its position, its entry and CRC-32, a commit's generation number and parents and a tag's target, what
-/// the objects say; every ref where it was pushed and its green holding the files of what it peels to; the three stores'
-/// tables the same bytes, so the second and third add none; and the helpers counted numbering every commit and encoding
-/// rows where there are any, and neither where there are none, the tags peeled as they settled in each.
+/// leaves the store its shard alone would, in a repository of either format. Do: push a history in two, each pack ending
+/// with its commits, the newest first, with sixteen helpers, with one and with none, to a repository each: merges
+/// throughout, one of four; the second push over the first, one of its commits merging two of the repository's of
+/// different generations; blobs brought as deltas, against one of the same pack by its place and by its name, and against
+/// one the first push left; annotated tags of commits, a tree, a blob, tags of tags, and in the second push tags of what
+/// the first left. Expect: every push `ok`; every object's row, its position, its entry, CRC-32 and delta base, a
+/// commit's generation number and parents and a tag's target, what the objects say; every ref where it was pushed and its
+/// green holding the files of what it peels to; the three stores' tables the same bytes, so the second and third add
+/// none; and the helpers counted numbering every commit and encoding rows where there are any, and neither where there
+/// are none, the tags peeled as they settled in each.
 #[test]
 fn git_push_helper_generations_object_rows_peeled_tags_match_serial_oracle_with_late_commits() {
+  w13_2_e2a_matches_its_oracle((ObjectFormat::Sha1, WireFormat::Sha1));
+}
+
+/// [`git_push_helper_generations_object_rows_peeled_tags_match_serial_oracle_with_late_commits`], of SHA-256 objects.
+#[test]
+fn git_push_helper_generations_object_rows_peeled_tags_match_serial_oracle_in_sha256() {
+  w13_2_e2a_matches_its_oracle((ObjectFormat::Sha256, WireFormat::Sha256));
+}
+
+/// [`git_push_helper_generations_object_rows_peeled_tags_match_serial_oracle_with_late_commits`] in repositories of
+/// `format`.
+fn w13_2_e2a_matches_its_oracle((format, wire): (ObjectFormat, WireFormat)) {
   const WIDTHS: [usize; 3] = [16, 1, 0];
   let (_store, daemon) = crate::test_store::audit_daemon_stored();
   crate::test_store::keep_landed(&daemon);
-  let repositories =
-    ["sixteen-beside", "one-beside", "none-beside"].map(|name| git_repository_on(&daemon, name));
-  let mut history = W132E2aHistory::default();
+  let repositories = ["sixteen-beside", "one-beside", "none-beside"].map(|name| {
+    crate::test_store::create_on(&daemon, 0, &owner(), (name, VcsTool::Git, wire, "main")).0
+  });
+  let mut history = W132E2aHistory::of(format);
   let (first, held) = history.first();
   let pushes = [first, history.second(held)];
   let ids: Vec<ObjectId> = history.rows.keys().copied().collect();
@@ -17153,4 +17294,226 @@ fn git_push_concurrent_first_pushes_sharing_object_replay_cleanly_without_diverg
     "the second's append looked its names up"
   );
   assert_w13_2_e2a_replayed(&before, objects);
+}
+
+/// Pushes a commit over `tip`, its one file saying `word`, to `main` of `repository`: the commit is then `tip`.
+async fn w13_2_e2a_moved(repository: RepositoryId, tip: &mut Option<ObjectId>, word: &str) {
+  let (commit, objects) = flat_commit(1, word, *tip);
+  let old = tip.map(|tip| tip.to_string()).unwrap_or_default();
+  let new = commit.to_string();
+  let pushed = request(
+    &[(&old, &new, b"refs/heads/main")],
+    CAPABILITIES,
+    &pack_of_objects(&objects),
+  );
+  assert_eq!(reasons(&pushed_awaited(repository, &pushed).await), [b"ok"]);
+  *tip = Some(commit);
+}
+
+/// W13.2-E2a review R1, P2 (A-1000): a push's writing of its names with no look in its repository's index is counted as
+/// it is made, so no other push of the shard is told of it. Do: on one shard, push to an empty repository; then delete a
+/// ref of a second, empty too; drop a push to a third once its names and pack are homed; and make a fourth's first commit
+/// as a submit does; with a push to the first, by then holding objects, after each. Expect: two writings counted for the
+/// first push and for the server's commit, their homing's and their record's; one for the push dropped before its
+/// record; none for the delete, which names nothing; and none for any push to the repository that holds objects. Red
+/// before: the delete's, the dropped push's and the server's commit's record were counted by the next push.
+#[test]
+fn a_writing_of_names_is_counted_by_the_push_that_made_it_and_never_by_the_next() {
+  let (_store, daemon) = crate::test_store::audit_daemon_of_stored(1);
+  crate::test_store::keep_landed(&daemon);
+  let [held, deleted, dropped] =
+    ["names-held", "names-deleted", "names-dropped"].map(|name| git_repository_on(&daemon, name));
+  let create = chain()[0].0.request.to_vec();
+  let (answered, made, counted) = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      use crate::vcs_store::paths::tests::{create as file, git_made, version_awaited};
+      let skips = || w13_2_e_counts([crate::vcs_store::EMPTY_REPO_NAMES_SKIPS])[0];
+      let mut tip = None;
+      let mut counted = vec![skips()];
+      w13_2_e2a_moved(held, &mut tip, "first").await;
+      counted.push(skips());
+      let delete = request(&[(FIRST, "", b"refs/heads/gone")], CAPABILITIES, &[]);
+      let answered = reasons(&pushed_awaited(deleted, &delete).await);
+      counted.push(skips());
+      w13_2_e2a_moved(held, &mut tip, "after the delete").await;
+      counted.push(skips());
+      let (push, landing) = w13_2_e_asked_to_land(dropped, &create).await;
+      drop((push, landing));
+      counted.push(skips());
+      w13_2_e2a_moved(held, &mut tip, "after the dropped push").await;
+      counted.push(skips());
+      let (_, green) = git_made("names-made").await;
+      let made = version_awaited(green, 1, vec![file("a.txt", b"one\n")]).await;
+      counted.push(skips());
+      w13_2_e2a_moved(held, &mut tip, "after the server's commit").await;
+      counted.push(skips());
+      (answered, made, counted)
+    },
+    HISTORY_PATIENCE,
+  );
+  daemon.stop();
+  let each: Vec<u64> = counted.windows(2).map(|pair| pair[1] - pair[0]).collect();
+  assert_eq!(made, 1, "the server's commit is its green's first version");
+  assert_eq!(
+    each,
+    [2, 0, 0, 1, 0, 2, 0],
+    "the delete answered {answered:?}"
+  );
+}
+
+/// What the shard's content store holds, as its objects, the bytes they take and the bytes charged.
+fn w13_2_e2a_store_held(repository: RepositoryId) -> (u64, u64, u64) {
+  on_state(|state| {
+    let (content, _) = state.vcs_stores.git_ref(repository).expect("its store");
+    let objects = u64::try_from(content.len()).unwrap();
+    (objects, content.used(), content.charged())
+  })
+}
+
+/// `request` pushed to `repository` from this shard, its one helper held before its seal begins, as far as its seal goes
+/// without it, then dropped as an edge's ended task drops it; then the helper let go and ended. Whether the helper had
+/// its commits to number, with what the store held before the push and after it.
+async fn w13_2_e2a_dropped_mid_seal(
+  repository: RepositoryId,
+  request: &[u8],
+) -> (bool, [(u64, u64, u64); 2]) {
+  let before = w13_2_e2a_store_held(repository);
+  let numbered = w13_2_e2a_beside(1, async {
+    let (_, mut push) = on_state(|state| started(state, repository));
+    on_state(|state| push.input(state, request)).expect("taken");
+    on_state(|state| push.end(state)).expect("ended");
+    let held = w13_2_e_hold_helpers(1).await;
+    w13_2_e_stepped_until_it_waits(&mut push, &mut Vec::new());
+    let super::AnswerState::Sealing(answer) = &push.answer else {
+      panic!("past its seal");
+    };
+    let numbered = answer.sealing.is_numbered_beside();
+    drop(push);
+    drop(held);
+    numbered
+  })
+  .await;
+  (numbered, [before, w13_2_e2a_store_held(repository)])
+}
+
+/// W13.2-E2a review R1, P3 (A-1000; bounded by §3's cancellation rule). Do: drop a push of more commits than the sort has
+/// buckets while a bulk helper has its commits to number and not begun, the helper held in a job of the test's; let the
+/// helper go and end it; then push the same again beside a helper. Expect: the content store holding and charging what it
+/// did before the push; the helper ended, whoever wanted its numbers gone; and the second push `ok`, its every commit
+/// numbered by the helper.
+#[test]
+fn a_push_dropped_while_its_commits_are_numbered_leaves_nothing_and_holds_no_helper() {
+  let (_store, daemon) = crate::test_store::audit_daemon_of_stored(1);
+  crate::test_store::keep_landed(&daemon);
+  let repository = git_repository_on(&daemon, "dropped-mid-seal");
+  let mut history = W132E2aHistory::of(ObjectFormat::Sha1);
+  let (mut objects, mut late) = (Vec::new(), Vec::new());
+  let line = history.line((&mut objects, &mut late), "dropped", (None, None));
+  objects.extend(late);
+  let commands = [history.sets("refs/heads/main", line[line.len() - 1], None)];
+  let request = history.request(&objects, &commands);
+  let (first, (answered, [numbered, ..])) = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      (
+        w13_2_e2a_dropped_mid_seal(repository, &request).await,
+        w13_2_e2a_pushed_beside(repository, &request, 1).await,
+      )
+    },
+    HISTORY_PATIENCE,
+  );
+  daemon.stop();
+  let (had, [before, after]) = first;
+  assert!(had, "the helper had the commits as the push was dropped");
+  assert_eq!(after, before, "nothing of the dropped push is held");
+  assert_eq!(answered, [b"ok"]);
+  assert_eq!(numbered, u64::try_from(W13_2_E2A_COMMITS).unwrap());
+}
+
+/// `objects` admitted to a push to `repository`, each held whole, no pack bringing them, and sealed from this shard
+/// beside `workers` bulk helpers of the test's own: the commits the helpers numbered, and the generation number the
+/// sealed push gives each of `commits`. The push is then given back.
+async fn w13_2_e2a_sealed_whole(
+  repository: RepositoryId,
+  (objects, commits): (&W132E2aObjects, &[ObjectId]),
+  workers: usize,
+) -> (u64, Vec<u64>) {
+  use crate::vcs_store::{GitPush, HELPER_GENERATIONS_COMMITS, SealTurn};
+  let numbered = || w13_2_e_counts([HELPER_GENERATIONS_COMMITS])[0];
+  let before = numbered();
+  let sealed = w13_2_e2a_beside(workers, async {
+    let mut sealing = on_state(|state| {
+      let mut push = GitPush::begin(&state.vcs_stores, repository).expect("a store");
+      push.admit_whole_for_test(state, objects).expect("admitted");
+      push.sealing(state).expect("begun")
+    });
+    loop {
+      let turned = on_state(|state| sealing.turn(state, state.config.step_quantum_ns()));
+      match turned.expect("a turn") {
+        SealTurn::Sealed(sealed) => break sealed,
+        SealTurn::More(more) => sealing = *more,
+      }
+      core::future::poll_fn(|waiting| sealing.poll_helped(waiting)).await;
+      slates_rt::futures::yield_now().await;
+    }
+  })
+  .await;
+  let counted = numbered() - before;
+  let generations = on_state(|state| {
+    let each = commits.iter().map(|id| sealed.rank(state, *id)).collect();
+    sealed.abandon(state);
+    each
+  });
+  (counted, generations)
+}
+
+/// W13.2-E2a review R1, P2 (A-1000): a push no pack brought is numbered beside its turns as a pack's is. Do: seal a line
+/// of more commits than the sort has buckets, each object held whole, over a commit the repository holds, beside sixteen
+/// helpers and beside none; and the line alone to an empty repository. Expect: every commit numbered by a helper where
+/// there are any and none where there are none; and each commit one more than its parents' greatest every way. Red
+/// before: the turn that read the last parent went on to number them itself, the helpers never asked.
+#[test]
+fn commits_no_pack_brought_are_numbered_beside_the_turns_over_a_repository_that_holds_objects() {
+  let (_store, daemon) = crate::test_store::audit_daemon_of_stored(1);
+  crate::test_store::keep_landed(&daemon);
+  let [holding, empty] = ["whole-over", "whole-first"].map(|name| git_repository_on(&daemon, name));
+  let mut history = W132E2aHistory::of(ObjectFormat::Sha1);
+  let (mut objects, mut late) = (Vec::new(), Vec::new());
+  let seed = history.commit((&mut objects, &mut late), "seed", &[]);
+  objects.extend(late);
+  let commands = [history.sets("refs/heads/main", seed, None)];
+  let request = history.request(&objects, &commands);
+  let mut brought = |word: &str, from: Option<ObjectId>| {
+    let (mut objects, mut late) = (Vec::new(), Vec::new());
+    let line = history.line((&mut objects, &mut late), word, (from, None));
+    objects.extend(late);
+    (objects, line)
+  };
+  let (over, first) = (brought("over", Some(seed)), brought("first", None));
+  let expected = [&over, &first]
+    .map(|(_, line)| -> Vec<u64> { line.iter().map(|id| history.commits[id].2).collect() });
+  let seen = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      assert_eq!(reasons(&pushed_awaited(holding, &request).await), [b"ok"]);
+      [
+        w13_2_e2a_sealed_whole(holding, (&over.0, &over.1), 16).await,
+        w13_2_e2a_sealed_whole(holding, (&over.0, &over.1), 0).await,
+        w13_2_e2a_sealed_whole(empty, (&first.0, &first.1), 16).await,
+      ]
+    },
+    HISTORY_PATIENCE,
+  );
+  daemon.stop();
+  let every = u64::try_from(W13_2_E2A_COMMITS).unwrap();
+  let [over, first] = expected;
+  assert_eq!(
+    seen.each_ref().map(|(counted, _)| *counted),
+    [every, 0, every]
+  );
+  assert_eq!(
+    seen.map(|(_, generations)| generations),
+    [over.clone(), over, first]
+  );
 }

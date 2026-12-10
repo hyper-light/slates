@@ -26,7 +26,8 @@
 //! owner takes it whole ([`Repository::number_apart`], [`Staging::take_numbering`]) with the commits it numbers, which
 //! nothing before the first object row reads, and the turn before that row takes them back. A pack sends a commit after
 //! what it names as often as before, so the job begins once the pack is whole. It reads no row: the numbers of the
-//! parents the repository holds are read for it first, a parent a unit ([`Step::Above`]).
+//! parents the repository holds are read for it first, a parent a unit ([`Step::Above`]), and the turn that has read
+//! the last of them ends there ([`Step::Offering`]), so the owner takes the job before a turn sorts or numbers anything.
 //!
 //! **Pacing.** Within one turn, units of a step run in place in adaptive batches sized from the measured clock rate so
 //! the shard clock is sampled O(log N) times per turn rather than once per object, while `quantum.ns == 0` still runs
@@ -209,10 +210,16 @@ impl TurnPace {
   /// enough remaining quantum to absorb the next step).
   fn check(&mut self, clock: &mut dyn Clock, outcome: BatchOutcome) -> bool {
     self.worked = true;
-    if matches!(outcome, BatchOutcome::Transitioned | BatchOutcome::Ended) {
+    if matches!(
+      outcome,
+      BatchOutcome::Transitioned | BatchOutcome::Offered | BatchOutcome::Ended
+    ) {
       self.stride = 1;
     }
-    if matches!(outcome, BatchOutcome::YieldForFlush | BatchOutcome::Waiting) {
+    if matches!(
+      outcome,
+      BatchOutcome::YieldForFlush | BatchOutcome::Waiting | BatchOutcome::Offered
+    ) {
       return true;
     }
     let now = clock.now_ns();
@@ -234,7 +241,10 @@ impl TurnPace {
       }
       BatchOutcome::OffStride => {}
       BatchOutcome::Transitioned => return now >= self.transition_cap,
-      BatchOutcome::YieldForFlush | BatchOutcome::Waiting | BatchOutcome::Ended => return true,
+      BatchOutcome::YieldForFlush
+      | BatchOutcome::Waiting
+      | BatchOutcome::Offered
+      | BatchOutcome::Ended => return true,
     }
     false
   }
@@ -276,6 +286,9 @@ enum BatchOutcome {
   OffStride,
   /// Nothing to do until a helper ends a job: yields at once, its stride kept.
   Waiting,
+  /// The push's commits are ready to be numbered beside the turns ([`Step::Offering`]): yields at once, whatever the
+  /// quantum has left, so the owner may take them before the next unit.
+  Offered,
   /// Executed one phase-transition, kind-transition, seal/pack/fork, or final filter-prep unit.
   Transitioned,
   /// Staging reached [`Step::Ended`].
@@ -674,7 +687,10 @@ struct ResolvedEnd {
 }
 
 /// The object rows of one table, resolved by the turns in the ids' order, for any thread to encode and build the table
-/// of. One of an object in a pack takes no more here than in its table, which a table out is charged for ([`TablesOut`]).
+/// of. What they take is not all a table out is charged for ([`TablesOut`], a window): one of an object in a pack takes no
+/// more here than in its table (a SHA-1 blob's 112 bytes against 115), but one of an object held whole, its content named
+/// by it alone, takes 144 against 83; and from its building until the answer is taken the table stands beside the same
+/// rows encoded, as [`TableRows`] builds it and brings its buffers back.
 #[derive(Debug, Default)]
 struct ResolvedRows {
   /// The rows, and where each ends in what follows.
@@ -997,6 +1013,10 @@ enum Step {
     /// The numbers read.
     read: GenerationMap,
   },
+  /// The commits ready to be numbered beside the turns ([`Numbers::Ready`]), and nothing else begun: the turn that came
+  /// here ended, so the owner has had the numbering to take ([`Staging::take_numbering`]). The next turn goes on to what
+  /// a seal begins with otherwise, the commits taken or not.
+  Offering,
   /// The push's pack's objects put in the order of their ids (module docs): scattered into buckets an object a unit,
   /// then sorted a bucket a unit, or by the helpers. Begun only for a pack of more objects than buckets; a shorter one
   /// is sorted at the first read of it in order.
@@ -1221,6 +1241,7 @@ impl Staging {
       | Step::PositionRows { fresh, .. } => crate::to_u64(fresh.capacity())
         .saturating_mul(crate::to_u64(core::mem::size_of::<FreshItem>())),
       Step::Above { .. }
+      | Step::Offering
       | Step::Ordering { .. }
       | Step::Packing
       | Step::Forking
@@ -1260,6 +1281,7 @@ fn abandon_step(step: &mut Step, store: &mut ContentStore) -> Result<(), StoreRe
     } => abandon_run(store, (fork, builder), apart.map(|apart| apart.tables)),
     Step::Sealing { fork, builder, .. } => abandon_run(store, (fork, builder), None),
     Step::Above { .. }
+    | Step::Offering
     | Step::Ordering { .. }
     | Step::Generations { .. }
     | Step::Packing
@@ -1313,18 +1335,16 @@ impl Repository {
     if staging.helpers.is_none() || push.commits().by_id().len() <= RADIX_BUCKETS {
       return staging;
     }
-    if self.next_position == 0 {
+    let read = GenerationMap::default();
+    let (step, numbers) = if self.next_position == 0 {
       // A repository of no object has no row to read: a parent the push does not bring is nowhere.
-      return Staging {
-        numbers: Numbers::Ready(GenerationMap::default()),
-        ..staging
-      };
-    }
+      (Step::Offering, Numbers::Ready(read))
+    } else {
+      (Step::Above { next: 0, read }, Numbers::Turns)
+    };
     Staging {
-      step: Step::Above {
-        next: 0,
-        read: GenerationMap::default(),
-      },
+      step,
+      numbers,
       ..staging
     }
   }
@@ -1433,7 +1453,11 @@ impl Repository {
     } = staging;
     let helpers = helpers.as_deref_mut();
     match step {
-      Step::Above { .. } => self.above_batch(store, push, (step, numbers), stride),
+      Step::Above { .. } => Ok(self.above_batch(store, push, (step, numbers), stride)),
+      Step::Offering => {
+        *step = ordering(push, numbers);
+        Ok(BatchOutcome::Transitioned)
+      }
       Step::Ordering { .. } => {
         ordering_batch(store.window(), push, (step, helpers, numbers), stride)
       }
@@ -1455,17 +1479,17 @@ impl Repository {
     }
   }
 
-  /// Reads the generation numbers of up to `stride` of the parents `push`'s commits name that it does not bring, or,
-  /// every one read, leaves its numbering ready to be taken and goes on to what a seal begins with otherwise.
+  /// Reads the generation numbers of up to `stride` of the parents `push`'s commits name that it does not bring, and,
+  /// every one read, offers its numbering ([`Step::Offering`]).
   fn above_batch(
     &self,
     store: &ContentStore,
     push: &Push,
     (step, numbers): (&mut Step, &mut Numbers),
     stride: usize,
-  ) -> Result<BatchOutcome, StoreRefused> {
+  ) -> BatchOutcome {
     let Step::Above { next, read } = step else {
-      return Ok(BatchOutcome::Ended);
+      return BatchOutcome::Ended;
     };
     let commits = push.commits();
     let mut ran = 0usize;
@@ -1473,17 +1497,23 @@ impl Repository {
       && let Some(parent) = commits.named().get(*next)
     {
       if !read.contains_key(parent) && !commits.by_id().contains_key(parent) {
-        read.insert(*parent, self.indexed_generation(store, parent)?);
+        let Ok(generation) = self.indexed_generation(store, parent) else {
+          // The turns number the commits instead, and refuse at the parent they come to first, so a push is refused at
+          // the same object whether or not its shard has helpers.
+          *step = ordering(push, numbers);
+          return BatchOutcome::Transitioned;
+        };
+        read.insert(*parent, generation);
       }
       *next = next.saturating_add(1);
       ran = ran.saturating_add(1);
     }
-    if ran > 0 {
-      return Ok(BatchOutcome::Worked(ran));
+    if *next < commits.named().len() {
+      return BatchOutcome::Worked(ran);
     }
     *numbers = Numbers::Ready(core::mem::take(read));
-    *step = ordering(push, numbers);
-    Ok(BatchOutcome::Transitioned)
+    *step = Step::Offering;
+    BatchOutcome::Offered
   }
 
   /// Executes up to `stride` commit generation units in place, or seals `push` when complete.
@@ -2471,7 +2501,7 @@ mod tests {
 
   use super::super::super::hook_view::Quantum;
   use super::super::super::learn::Clock;
-  use super::super::super::push::{Incoming, Push, RADIX_BUCKETS};
+  use super::super::super::push::{Incoming, Push, PushReachability, RADIX_BUCKETS};
   use super::super::super::rows;
   use super::super::{Repository, StoreRefused};
   use crate::object_name::{Kind, ObjectFormat, ObjectId, name_of};
@@ -4229,6 +4259,8 @@ mod tests {
   /// What a push's owner does with the numbering its staging gives ([`super::Staging::take_numbering`]).
   #[derive(Clone, Copy, Debug, PartialEq, Eq)]
   enum Numberer {
+    /// Is never given it: the staging has no helpers.
+    Unasked,
     /// Runs it on another thread as soon as it is given.
     AtOnce,
     /// Takes it as soon as it is given, and runs it only once the staging has nothing else to wait for.
@@ -4239,14 +4271,21 @@ mod tests {
     LetsGo,
   }
 
-  /// Stages `push` in unit turns with four helpers, its numbering left to `numberer`: the commits numbered apart, or
-  /// the staging's refusal.
+  /// Runs `numbering` to its end on a thread of its own.
+  fn run_on_another_thread(numbering: Box<dyn FnOnce() + Send>) {
+    std::thread::spawn(numbering).join().unwrap();
+  }
+
+  /// Stages `push` in turns of `quantum_ns` with four helpers, or none for [`Numberer::Unasked`], its numbering left to
+  /// `numberer`: the commits numbered apart, or the staging's refusal.
   fn staged_numbered_by(
     (store, repo, push): (&mut ContentStore, &mut Repository, &mut Push),
     numberer: Numberer,
+    quantum_ns: u64,
   ) -> Result<u64, StoreRefused> {
-    let helpers = Box::new(LateHelpers::new(4, 0));
-    let staging = repo.sealing(store, push)?.helped_by(Some(helpers));
+    let helpers =
+      (numberer != Numberer::Unasked).then(|| Box::new(LateHelpers::new(4, 0)) as Box<dyn Helpers>);
+    let staging = repo.sealing(store, push)?.helped_by(helpers);
     let mut staging = repo.number_apart(push, staging);
     let mut taken = None;
     let mut clock = StepClock(0);
@@ -4261,33 +4300,40 @@ mod tests {
       if (numberer == Numberer::AtOnce || staging.awaits_numbering())
         && let Some(numbering) = taken.take()
       {
-        std::thread::spawn(numbering).join().unwrap();
+        run_on_another_thread(numbering);
       }
       let quantum = Quantum {
         clock: &mut clock,
-        ns: 0,
+        ns: quantum_ns,
       };
       ended = repo.stage_turn(store, push, &mut staging, quantum)?;
     }
     Ok(staging.numbered_apart())
   }
 
-  /// A line of `count` commits over one tree, with the tree and its file: a pack's worth, the newest commit first.
-  fn commit_line(count: usize) -> Vec<FixtureObject> {
+  /// A commit of `tree` over `parents`, its message `word`.
+  fn commit_over(tree: &FixtureObject, parents: &[ObjectId], word: &str) -> FixtureObject {
+    let parents: String = parents.iter().map(|id| format!("parent {id}\n")).collect();
+    let who = "A <a@example.com> 1700000000 +0000";
+    let commit = format!(
+      "tree {}\n{parents}author {who}\ncommitter {who}\n\n{word}\n",
+      tree.id
+    );
+    make_object(Kind::Commit, commit.into_bytes())
+  }
+
+  /// A line of `count` commits over one tree, the first over `from` where there is one, with the tree and its file: a
+  /// pack's worth, the newest commit first.
+  fn commit_line(from: Option<ObjectId>, count: usize) -> Vec<FixtureObject> {
     let file = make_object(Kind::Blob, b"one file\n".to_vec());
     let mut tree = b"100644 f.txt\0".to_vec();
     tree.extend_from_slice(file.id.as_bytes());
     let tree = make_object(Kind::Tree, tree);
     let mut objects = vec![file, tree.clone()];
-    let mut parent = String::new();
+    let mut parent = from;
     for at in 0..count {
-      let who = "A <a@example.com> 1700000000 +0000";
-      let commit = format!(
-        "tree {}\n{parent}author {who}\ncommitter {who}\n\n{at}\n",
-        tree.id
-      );
-      let commit = make_object(Kind::Commit, commit.into_bytes());
-      parent = format!("parent {}\n", commit.id);
+      let commit = commit_over(&tree, parent.as_slice(), &at.to_string());
+      parent = Some(commit.id);
       objects.push(commit);
     }
     objects.reverse();
@@ -4302,10 +4348,10 @@ mod tests {
   #[test]
   fn commits_are_numbered_alike_by_any_thread_and_by_the_turns() {
     let count = RADIX_BUCKETS + 1;
-    let objects = commit_line(count);
+    let objects = commit_line(None, count);
     let staged_by = |numberer: Numberer| {
       let (mut store, mut repo, mut push) = admitted(&objects, true);
-      let staged = staged_numbered_by((&mut store, &mut repo, &mut push), numberer);
+      let staged = staged_numbered_by((&mut store, &mut repo, &mut push), numberer, 0);
       let left = staged.map(|apart| (staged_run(&store, &mut push), apart));
       assert_given_back(store, repo, push);
       left
@@ -4321,5 +4367,141 @@ mod tests {
       staged_by(Numberer::LetsGo).map(drop),
       Err(IndexRefused::LayerMissing.into())
     );
+  }
+
+  /// A store, and a repository in it that holds `objects`, its green at the last commit among them; one of no object for
+  /// none.
+  fn holding(objects: &[FixtureObject]) -> (ContentStore, Repository) {
+    let mut store = ContentStore::new(TEST_BUDGET, TEST_WINDOW).unwrap();
+    let mut repo = Repository::new(ObjectFormat::Sha1);
+    if let Some(head) = objects.iter().rfind(|object| object.kind == Kind::Commit) {
+      let mut push = admit_packed_objects(&mut store, objects);
+      repo.seal(&store, &mut push).unwrap();
+      repo.stage(&mut store, &mut push).unwrap();
+      let moved = repo.admit(&store, &push, 1, Some(head.id)).unwrap();
+      repo.commit(&mut store, &mut push, &[moved]).unwrap();
+    }
+    (store, repo)
+  }
+
+  /// `objects` pushed, in a pack where `packed` and each held whole otherwise, to a repository that holds `held`, staged
+  /// as [`staged_numbered_by`] does: what it left and the objects nothing in the push names, with the commits numbered
+  /// apart; or the staging's refusal. Everything is given back either way.
+  fn numbered_over(
+    held: &[FixtureObject],
+    (objects, packed): (&[FixtureObject], bool),
+    (numberer, quantum_ns): (Numberer, u64),
+  ) -> Result<((StagedRun, PushReachability), u64), StoreRefused> {
+    let (mut store, mut repo) = holding(held);
+    let mut push = if packed {
+      admit_packed_objects(&mut store, objects)
+    } else {
+      admit_objects(&mut store, &repo, objects)
+    };
+    let staged = staged_numbered_by((&mut store, &mut repo, &mut push), numberer, quantum_ns);
+    let left = staged.map(|apart| {
+      let named = push.reachability().clone();
+      ((staged_run(&store, &mut push).0, named), apart)
+    });
+    assert_given_back(store, repo, push);
+    left
+  }
+
+  /// W13.2-E2a review R1, P2 (A-1000). Do: stage a line of more commits than the sort has buckets, to a repository that
+  /// holds the commit it begins over and to one that holds nothing, in a pack and each object held whole, a unit a turn
+  /// and in turns no clock ends, its owner running the numbering it is given at once, and never taking it. Expect: every
+  /// commit numbered apart for the first owner each time, since no turn goes on past where the numbering is ready, and
+  /// none for the second; and the same rows, tables, positions, holds, charges and objects nothing in the push names,
+  /// whoever numbered them. Red before: 0 numbered apart over the repository's commit, but for the pack a unit a turn;
+  /// and, each held whole in the empty repository, every commit among the objects nothing names, its commits sealed once
+  /// without them.
+  #[test]
+  fn commits_are_numbered_apart_however_they_are_held_and_whatever_the_repository_holds() {
+    let count = RADIX_BUCKETS + 1;
+    let seed = multi_kind_fixture("held", 4, None);
+    let below = seed.iter().rfind(|object| object.kind == Kind::Commit);
+    let cases = [
+      (
+        seed.as_slice(),
+        commit_line(below.map(|object| object.id), count),
+      ),
+      (&[], commit_line(None, count)),
+    ];
+    for (held, objects) in &cases {
+      for (packed, quantum_ns) in [(true, 0), (true, u64::MAX), (false, 0), (false, u64::MAX)] {
+        let staged_by = |numberer: Numberer| {
+          numbered_over(held, (objects, packed), (numberer, quantum_ns)).unwrap()
+        };
+        let label = format!(
+          "over {} objects, packed {packed}, {quantum_ns} ns a turn",
+          held.len()
+        );
+        let (turns, none) = staged_by(Numberer::Never);
+        let (beside, apart) = staged_by(Numberer::AtOnce);
+        assert_eq!(
+          (apart, none),
+          (u64::try_from(count).unwrap(), 0),
+          "{label}: numbered apart"
+        );
+        assert_eq!(beside, turns, "{label}");
+      }
+    }
+  }
+
+  /// The first commit of `tree` over `parents` whose id `accept` takes, its message `word` and a count.
+  fn commit_named(
+    tree: &FixtureObject,
+    (parents, word): (&[ObjectId], &str),
+    accept: impl Fn(&ObjectId) -> bool,
+  ) -> FixtureObject {
+    (0..)
+      .map(|at: u32| commit_over(tree, parents, &format!("{word} {at}")))
+      .find(|commit| accept(&commit.id))
+      .unwrap()
+  }
+
+  /// W13.2-E2a review R1, P4. Do: stage a push of more commits than the sort has buckets, one of them over a parent
+  /// nobody holds and, below another commit, one over a second such parent, the first met first both in the order the
+  /// commits came in and in their ids', the second first by the turns, which number a commit after those below it; in a
+  /// pack and each held whole, to a repository that holds objects and to one of none, with no helpers, and with an owner
+  /// that never takes the numbering, runs it at once, and only once it is waited for. Expect: the same refusal each time,
+  /// naming the parent the turns alone are refused at. Red before: with helpers, over a repository that holds objects,
+  /// the parents read ahead were refused at the other one.
+  #[test]
+  fn a_parent_nobody_holds_is_refused_as_the_same_object_whoever_numbers_the_commits() {
+    let first_byte = |id: &ObjectId| id.as_bytes().first().copied().unwrap_or(0);
+    let absent = |word: &str| make_object(Kind::Commit, word.as_bytes().to_vec()).id;
+    let (met_first, named_first) = (absent("below the turns' first"), absent("first to arrive"));
+    let seed = multi_kind_fixture("refused", 4, None);
+    let mut objects = commit_line(None, RADIX_BUCKETS);
+    let tree = objects
+      .iter()
+      .find(|object| object.kind == Kind::Tree)
+      .cloned()
+      .unwrap();
+    let below = commit_named(&tree, (&[met_first], "below"), |id| first_byte(id) >= 0x80);
+    let above = commit_named(&tree, (&[below.id], "above"), |id| first_byte(id) < 0x40);
+    let beside = commit_named(&tree, (&[named_first], "beside"), |id| {
+      (0x40..0x80).contains(&first_byte(id))
+    });
+    objects.splice(0..0, [beside, above, below]);
+    for held in [seed.as_slice(), &[]] {
+      for packed in [true, false] {
+        for numberer in [
+          Numberer::Unasked,
+          Numberer::Never,
+          Numberer::AtOnce,
+          Numberer::OnceAwaited,
+        ] {
+          let refused = numbered_over(held, (&objects, packed), (numberer, 0)).map(drop);
+          assert_eq!(
+            refused,
+            Err(StoreRefused::Missing { id: met_first }),
+            "{numberer:?} over {} objects, packed {packed}",
+            held.len()
+          );
+        }
+      }
+    }
   }
 }
