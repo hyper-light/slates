@@ -3224,8 +3224,11 @@ mod tests {
         .collect();
       {
         let mut homing = Box::pin(super::sections_homed(&mut run, parts));
-        let mut context = core::task::Context::from_waker(core::task::Waker::noop());
-        assert!(homing.as_mut().poll(&mut context).is_pending());
+        // One step of it, by this task's own waker: its wait for the other shard is timed by the runtime.
+        let first = core::future::poll_fn(|context| {
+          core::task::Poll::Ready(homing.as_mut().poll(context).is_pending())
+        });
+        assert!(first.await, "the other shard's keep is not answered yet");
       }
       assert_eq!(homes::region_holds_here(&kept), 1, "kept as it was asked");
       drop(run);
@@ -3362,19 +3365,23 @@ mod tests {
 
         let before = counted(super::PREDIGESTED_SEGMENT_SLABS);
         let inline = (fallback == "no helper").then(crate::bulk_pool::TestInlineGuard::disable);
-        let taken = (fallback == "no room").then(|| {
+        let mut taken = Vec::new();
+        if fallback == "no room" {
           on(|state| {
             let all = state.store.admittable();
-            state.store.reserve(all).expect("all the room left")
-          })
-        });
+            taken.extend(state.store.reserve(all));
+            while let Ok(room) = state.store.reserve(held.payload.1) {
+              taken.push(room);
+            }
+          });
+        }
         let header = super::Header {
           sections: 3,
           ..held.header
         };
         let landed = held.landed_buffered(&disk(), header, Some(parts)).await;
-        if let Some(taken) = taken {
-          on(|state| state.store.budget.release(taken));
+        for room in taken {
+          on(|state| state.store.budget.release(room));
         }
         drop(inline);
         landed.expect("the segment landed");
