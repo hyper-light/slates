@@ -47,6 +47,8 @@
 //! that cannot be judged answered before the bundle is read (7.2's `pusherr`); the bundle read (`push::read_bundle`);
 //! then [`prepare`] over that view and what the store's index holds, [`admitted`], the hook gate, and [`land`]. Its
 //! name is hashed from its repository and its bundle, so a push sent again after a lost answer makes the same works.
+//! An edge that gives the bundle's bytes up calls [`unbundle_owned`]: the same steps in the same order, the bundle read
+//! in place (`push::read_in_place`) and named before its changegroup is gathered in it (A-997).
 //!
 //! **The hook gate** (§4.17.3 "Hooks"). A repository whose policy configures a Mercurial hook refuses every push,
 //! naming the hook, until the hook's view of the push is served (piece 9's revlog view): no push lands that a configured
@@ -80,7 +82,9 @@ use slates_hg::push::intake::{
 use slates_hg::push::reply::{Refused, Replied, Reply};
 use slates_hg::push::tree::{self, LayoutRefusal, Move, WorkRefused};
 use slates_hg::push::verify::{LogOf, PathFault, Unverified, Verified};
-use slates_hg::push::{Asks, Outcome as PushOutcome, Unbundle, read_bundle};
+use slates_hg::push::{
+  Asks, Gathering, Outcome as PushOutcome, OwnedBundle, Unbundle, read_bundle, read_in_place,
+};
 use slates_hg::serve::Repository;
 use slates_hg::{Admission, Node};
 use slates_ipc::protocol::{DatabaseRefusal, Refusal};
@@ -1676,6 +1680,18 @@ fn release_index(state: &mut ShardState, index: HgIndex) -> Result<(), IndexRefu
 /// bundle's bytes.
 pub(crate) type Pushing<'p> = (&'p Principal, &'p HeadsArgument, &'p [u8]);
 
+/// What a push brings over a transport that gives up its bundle's bytes ([`unbundle_owned`]): who sends it, its `heads`
+/// argument read, and its bundle.
+#[derive(Debug)]
+pub(crate) struct OwnedPushing<'p> {
+  /// Who sends it.
+  pub(crate) principal: &'p Principal,
+  /// Its `heads` argument.
+  pub(crate) heads: &'p HeadsArgument,
+  /// Its bundle.
+  pub(crate) bundle: OwnedBundle,
+}
+
 /// A push's changegroup taken into its own fork (A-720): the fork, what it brought, and the generation of the index it
 /// was forked from, so a landing knows whether another push landed meanwhile.
 #[derive(Debug)]
@@ -1721,30 +1737,71 @@ pub(crate) async fn unbundle(
   pushing: Pushing<'_>,
   room: &mut Admission,
 ) -> Option<PushOutcome> {
-  let (principal, _, bundle) = pushing;
+  let (principal, heads, bundle) = pushing;
+  let brought = lend_of(bundle);
   let _live = crate::vcs_share::Live::begin(repository);
+  intake_begun(repository, principal);
+  // A-724 piece 3 (w-hg's leave): a bundle larger than what its room has left, where the room is the repository's share
+  // while others push (or the snapshot slot's room), is refused before it is read, in words naming that bound, never
+  // as a push past the server's room.
+  let past =
+    crate::state::with_state(|state| past_its_bound(state, repository, brought, room.left()));
+  let outcome = match past.flatten() {
+    Some(words) => Some(PushOutcome::Unprocessed(words)),
+    None => {
+      let read = read_kept(repository, (heads, bundle), room).await;
+      unbundled(repository, principal, (read, brought), room).await
+    }
+  };
+  intake_answered(repository, brought, outcome)
+}
+
+/// [`unbundle`] for a push that gives up its bundle's bytes (A-997, `slates_hg::push` "A changegroup's payload, once"),
+/// which its edge charged to `room` as they arrived: judged, named by the same bytes, landed and answered alike, its
+/// changegroup taken out of those bytes where they lie, so the push holds it once, and lets it go once its texts are
+/// landed. Reading it asks its room for none of its length again, so the bound [`unbundle`] holds a copy to does not
+/// apply; what its intake keeps is admitted as it is taken ([`take_sliced`]).
+pub(crate) async fn unbundle_owned(
+  repository: RepositoryId,
+  pushing: OwnedPushing<'_>,
+  room: &mut Admission,
+) -> Option<PushOutcome> {
+  let OwnedPushing {
+    principal,
+    heads,
+    bundle,
+  } = pushing;
+  let brought = lend_of(bundle.bytes());
+  let _live = crate::vcs_share::Live::begin(repository);
+  intake_begun(repository, principal);
+  let read = read_given_up(repository, (heads, bundle), room).await;
+  let outcome = unbundled(repository, principal, (read, brought), room).await;
+  intake_answered(repository, brought, outcome)
+}
+
+/// Notes a push by `principal` begun on `repository`'s usage row.
+fn intake_begun(repository: RepositoryId, principal: &Principal) {
   let _ = crate::state::with_state(|state| {
     let now = slates_rt::futures::now_ns();
     state
       .vcs_usage
       .begun(&repository, principal, slates_vcs::Work::Intake, now);
   });
-  // A-724 piece 3 (w-hg's leave): a bundle larger than what its room has left, where the room is the repository's share
-  // while others push (or the snapshot slot's room), is refused before it is read, in words naming that bound, never
-  // as a push past the server's room.
-  let past = crate::state::with_state(|state| {
-    past_its_bound(state, repository, lend_of(bundle), room.left())
-  });
-  let outcome = match past.flatten() {
-    Some(words) => Some(PushOutcome::Unprocessed(words)),
-    None => unbundled(repository, pushing, room).await,
-  };
+}
+
+/// Notes a push that brought `brought` bytes answered on `repository`'s usage row, where it came to an `outcome`, which
+/// it gives back.
+fn intake_answered(
+  repository: RepositoryId,
+  brought: u64,
+  outcome: Option<PushOutcome>,
+) -> Option<PushOutcome> {
   if outcome.is_some() {
     let _ = crate::state::with_state(|state| {
       let now = slates_rt::futures::now_ns();
       state
         .vcs_usage
-        .answered(&repository, slates_vcs::Work::Intake, lend_of(bundle), now);
+        .answered(&repository, slates_vcs::Work::Intake, brought, now);
     });
   }
   outcome
@@ -1783,33 +1840,78 @@ fn past_its_bound(
   }
 }
 
-/// [`unbundle`]'s push, uncounted.
+/// A push read by the driver's first step ([`front`]) and named by its bundle's bytes ([`named_push`]): what it asks and
+/// its name, or the outcome refusing it; none where the shard's state or the view is not there.
+type ReadPush = Option<Result<(Unbundle, [u8; 32]), PushOutcome>>;
+
+/// Reads a push whose transport keeps `bundle`, its changegroup copied out of it.
+async fn read_kept(
+  repository: RepositoryId,
+  (heads, bundle): (&HeadsArgument, &[u8]),
+  room: &mut Admission,
+) -> ReadPush {
+  // A-740: a shard stuck in this step names it.
+  let _doing = slates_rt::futures::doing("hg_push::unbundle");
+  let unbundle = match fronted(repository, heads, room, |room| read_bundle(bundle, room))? {
+    Ok(unbundle) => unbundle,
+    Err(outcome) => return Some(Err(outcome)),
+  };
+  let name = named_push(repository, bundle).await;
+  Some(Ok((unbundle, name)))
+}
+
+/// Reads a push whose transport gave up `bundle`: named by its bytes as they arrived, then its changegroup gathered
+/// where it lies in them.
+async fn read_given_up(
+  repository: RepositoryId,
+  (heads, bundle): (&HeadsArgument, OwnedBundle),
+  room: &mut Admission,
+) -> ReadPush {
+  // A-740: a shard stuck in this step names it.
+  let _doing = slates_rt::futures::doing("hg_push::unbundle");
+  let read = match fronted(repository, heads, room, |room| read_in_place(bundle, room))? {
+    Ok(read) => read,
+    Err(outcome) => return Some(Err(outcome)),
+  };
+  let name = named_push(repository, read.bytes()).await;
+  let unbundle = gathered_sliced(read.gathering()).await;
+  Some(Ok((unbundle, name)))
+}
+
+/// The driver's first step ([`front`]) over the shard's state; none where the state or the view is not there.
+fn fronted<R>(
+  repository: RepositoryId,
+  heads: &HeadsArgument,
+  room: &mut Admission,
+  read: impl FnOnce(&mut Admission) -> Result<R, PushOutcome>,
+) -> Option<Result<R, PushOutcome>> {
+  let _doing = slates_rt::futures::doing("hg_push::front");
+  crate::state::with_state(|state| {
+    vcs_store::lent_state(state, |state| front(state, (repository, heads), room, read))
+  })
+  .flatten()
+}
+
+/// [`unbundle`]'s push once `read`, uncounted: its changegroup taken within `lend` bytes beyond what the shard could
+/// admit, then landed as `principal`'s.
 async fn unbundled(
   repository: RepositoryId,
-  (principal, heads, bundle): Pushing<'_>,
+  principal: &Principal,
+  (read, lend): (ReadPush, u64),
   room: &mut Admission,
 ) -> Option<PushOutcome> {
   // A-740: a shard stuck in this step names it.
   let _doing = slates_rt::futures::doing("hg_push::unbundle");
-  let fronted = {
-    let _doing = slates_rt::futures::doing("hg_push::front");
-    crate::state::with_state(|state| {
-      vcs_store::lent_state(state, |state| {
-        front(state, repository, (heads, bundle), room)
-      })
-    })
-  };
-  let mut unbundle = match fronted.flatten()? {
-    Ok(unbundle) => unbundle,
+  let (mut unbundle, name) = match read? {
+    Ok(read) => read,
     Err(outcome) => return Some(outcome),
   };
-  let name = named_push(repository, bundle).await;
   let Some(changegroup) = unbundle.take_changegroup() else {
     return landed_after_builds(repository, (principal, name), &unbundle, None, None, room).await;
   };
   // Taken, its segments landed as they are cut, apart from the landing turn (`hg_run`); its entry committed in one step
   // under the turn, its fork re-based first where another landing replaced its index meanwhile (`Committing`).
-  let (forked, mut run) = match take_sliced(repository, changegroup, lend_of(bundle), room).await? {
+  let (forked, mut run) = match take_sliced(repository, changegroup, lend, room).await? {
     Ok(taken) => taken,
     Err(outcome) => return Some(outcome),
   };
@@ -3555,17 +3657,36 @@ pub(crate) type Changeset = (
   Vec<u8>,
 );
 
-/// `bytes` hashed into `hasher` a content window at a time under A-783 adaptive pacing (`S7b`):
-/// yields at the shard's quantum when another task waits and runs to the shard's ceiling when alone.
+/// `bytes` hashed into `hasher` a content window at a time ([`windows_paced`]).
 async fn hashed_sliced(mut hasher: blake3::Hasher, bytes: &[u8]) -> blake3::Hasher {
+  let mut left = bytes;
+  windows_paced(|window| {
+    let (piece, rest) = left.split_at(window.min(left.len()));
+    hasher.update(piece);
+    left = rest;
+    !left.is_empty()
+  })
+  .await;
+  hasher
+}
+
+/// A push's parts, its changegroup's payload gathered where it arrived a content window at a time ([`windows_paced`]).
+async fn gathered_sliced(mut gathering: Gathering) -> Unbundle {
+  windows_paced(|window| gathering.step(window)).await;
+  gathering.finish()
+}
+
+/// Runs `step`, handed the bytes of a content window, until it says nothing is left, under A-783 adaptive pacing
+/// (`S7b`): yields at the shard's quantum when another task waits and runs to the shard's ceiling when alone. Off a
+/// shard, in one step.
+async fn windows_paced(mut step: impl FnMut(usize) -> bool) {
   let Some((quantum, window)) = crate::state::with_state(|state| {
     let window = state.vcs_stores.content().map_or(1, ContentStore::window);
-    (vcs_store::hg_import::quantum_of(state), window)
+    (vcs_store::hg_import::quantum_of(state), window.max(1))
   }) else {
-    hasher.update(bytes);
-    return hasher;
+    while step(usize::MAX) {}
+    return;
   };
-  let mut pieces = bytes.chunks(window.max(1));
   let mut costs = vcs_store::TurnCosts::ZERO;
   loop {
     let mut paced = vcs_store::paced_turn(quantum, slates_rt::futures::now_ns());
@@ -3573,14 +3694,13 @@ async fn hashed_sliced(mut hasher: blake3::Hasher, bytes: &[u8]) -> blake3::Hash
       if !paced.more(vcs_store::ANSWER_STEP, &mut costs) {
         break false;
       }
-      let Some(piece) = pieces.next() else {
+      if !step(window) {
         break true;
-      };
-      hasher.update(piece);
+      }
     };
     paced.close(slates_rt::futures::now_ns(), &mut costs);
     if finished {
-      return hasher;
+      return;
     }
     slates_rt::futures::yield_now().await;
   }
@@ -3687,16 +3807,16 @@ fn lend_of(bundle: &[u8]) -> u64 {
 }
 
 /// The driver's first step (module docs, "The driver"): `heads` judged at the served view before the bundle is read
-/// (7.2's `pusherr` for a race), then the bundle read; none when no view could be made.
-fn front(
+/// (7.2's `pusherr` for a race), then the bundle read by `read`; none when no view could be made.
+fn front<R>(
   state: &ShardState,
-  repository: RepositoryId,
-  (heads, bundle): (&HeadsArgument, &[u8]),
+  (repository, heads): (RepositoryId, &HeadsArgument),
   room: &mut Admission,
-) -> Option<Result<Unbundle, PushOutcome>> {
+  read: impl FnOnce(&mut Admission) -> Result<R, PushOutcome>,
+) -> Option<Result<R, PushOutcome>> {
   hg_view::with_view(state, repository, room, |view, _, room| {
     heads_hold(heads, view, room)?;
-    read_bundle(bundle, room)
+    read(room)
   })
 }
 
@@ -4287,11 +4407,12 @@ fn abandon(state: &mut ShardState, intake: Intake) {
   }
 }
 
-/// Starts taking `changegroup` into a fork of `repository`'s index (A-720); none when its store is not held here.
+/// Starts taking `changegroup` into a fork of `repository`'s index (A-720), leaving it where it is refused; none when
+/// its store is not held here.
 fn begin_intake(
   state: &mut ShardState,
   repository: RepositoryId,
-  changegroup: (Version, Vec<u8>),
+  changegroup: &mut Option<(Version, Vec<u8>)>,
   lend: u64,
   room: &mut Admission,
 ) -> Option<Result<Taking, IntakeRefused>> {
@@ -4301,13 +4422,13 @@ fn begin_intake(
     }
     let generation = stores.generation_of(repository)?;
     let (content, store) = stores.mercurial(repository)?;
-    let (version, payload) = &changegroup;
+    let (version, payload) = changegroup.as_ref()?;
     let before = room.left();
     Some(
       match Intake::begin((*version, payload), &mut store.index, content, room) {
         Ok(intake) => Ok(Taking {
           intake: Some(intake),
-          changegroup: Some(changegroup),
+          changegroup: changegroup.take(),
           room: before,
           generation,
           costs: vcs_store::TurnCosts::ZERO,
@@ -8608,10 +8729,11 @@ async fn begun_after_waits(
   lend: u64,
   (room, admitted): (&mut Admission, &mut u64),
 ) -> Option<Result<Taking, PushOutcome>> {
+  let mut changegroup = Some(changegroup);
   loop {
     let mut tried = *room;
     let begun = crate::state::with_state(|state| {
-      begin_intake(state, repository, changegroup.clone(), lend, &mut tried)
+      begin_intake(state, repository, &mut changegroup, lend, &mut tried)
     });
     let refused = match begun.flatten()? {
       Ok(taking) => {
@@ -8891,9 +9013,10 @@ pub(crate) async fn take_made(
   room: &mut Admission,
 ) -> Result<Forked, MadeTake> {
   let lend = u64::MAX;
-  let begun =
-    crate::state::with_state(|state| begin_intake(state, repository, changegroup, lend, room))
-      .flatten();
+  let begun = crate::state::with_state(|state| {
+    begin_intake(state, repository, &mut Some(changegroup), lend, room)
+  })
+  .flatten();
   let mut taking = match begun {
     Some(Ok(taking)) => taking,
     Some(Err(refused)) => return Err(MadeTake::Refused(intake_refused(&refused))),

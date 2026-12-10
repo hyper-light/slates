@@ -36,8 +36,9 @@
 //!
 //! **A push** (A-680 part 2b). An `unbundle` the policy admitted has its `heads` argument and its bundle read from the
 //! request (`slates_hg::serve::http::unbundle_request`; arguments that cannot be read are answered out of band) and is
-//! handed to the lender ([`HgStores::push`]), which lands it on the repository's owner shard
-//! (`crate::repository::hg_push::unbundle`); what it came to is framed as 7.2 frames `unbundle`'s answers
+//! handed to the lender with the body itself ([`HgStores::push_owned`]; A-997: the changegroup is taken out of it where
+//! it lies, so a body as long as a history is never held twice), which lands it on the repository's owner shard
+//! (`crate::repository::hg_push::unbundle_owned`); what it came to is framed as 7.2 frames `unbundle`'s answers
 //! (`slates_hg::serve::http::pushed`). A repository whose store the shard does not lend is `503`. A `pushkey` (A-758) is
 //! landed as a push of one advisory `pushkey` part through the same lender and driver, with the `force` heads argument
 //! (`slates_hg::serve::keys`), and answered as that command's string (`slates_hg::serve::http::pushkeyed`).
@@ -62,8 +63,8 @@ use core::cell::RefCell;
 
 use slates_db::catalog::{Principal, RepositoryId, RepositoryRecord, VcsTool};
 use slates_hg::compression::Engine;
-use slates_hg::push::Outcome;
 use slates_hg::push::check::HeadsArgument;
+use slates_hg::push::{Outcome, OwnedBundle};
 use slates_hg::serve::getbundle::Store;
 use slates_hg::serve::http::{
   self as hg_http, Answered, Compression, Compressor, Media, Permission,
@@ -88,7 +89,7 @@ use super::hg_cache::{
   self, BulkKey, BulkKind, BulkLease, BulkRecorder, SmallEntry, WireCmd, WireKey, WireKeyRef,
 };
 use super::{Answer, ClientGone, Decided, Exchange, Failed, FastPrepared, Site};
-use crate::repository::hg_push::Pushing;
+use crate::repository::hg_push::{OwnedPushing, Pushing};
 use crate::vcs_policy::{self, Right};
 
 /// Format: the methods a wire request may use, as `Allow` lists them: 7.2's client sends `GET`, and `POST` with a body.
@@ -210,6 +211,23 @@ pub(crate) trait HgStores {
     pushing: Pushing<'_>,
     room: &mut Admission,
   ) -> Option<Outcome>;
+  /// [`HgStores::push`] for a push that gives up its bundle's bytes, charged to `room` as they arrived (A-997): by default
+  /// pushed from them as they lie; the daemon's lender takes its changegroup out of them without a copy.
+  async fn push_owned(
+    &mut self,
+    id: RepositoryId,
+    pushing: OwnedPushing<'_>,
+    room: &mut Admission,
+  ) -> Option<Outcome> {
+    let OwnedPushing {
+      principal,
+      heads,
+      bundle,
+    } = pushing;
+    self
+      .push(id, (principal, heads, bundle.bytes()), room)
+      .await
+  }
   /// The room a push is admitted (A-711): what the repository's owner shard could admit now (the daemon's,
   /// `crate::vcs_share::room`, as A-704 and A-724 admit a git push), never one request's room; `None` where the lender
   /// names none, and the edge's request room bounds it.
@@ -1915,7 +1933,9 @@ impl<S: HgStores> Exchange for HgExchange<S> {
       return self.finish_batch(&request, &mut answering).await;
     }
     if self.pusher.is_some() {
-      return self.finish_push(&request, &mut admission).await;
+      return self
+        .finish_push((&query, &fields, body), &mut admission)
+        .await;
     }
     self.finish_read(&request, &mut answering, gone).await
   }
@@ -2042,20 +2062,26 @@ impl<S: HgStores> HgExchange<S> {
     });
     Ok(more)
   }
-  /// Serves an `unbundle` or `pushkey` exchange.
+  /// Serves an `unbundle` or `pushkey` exchange, an `unbundle`'s body given up to the push (A-997).
   async fn finish_push(
     &mut self,
-    request: &hg_wire::Request<'_>,
+    request: OwnedRequest<'_>,
     admission: &mut Admission,
   ) -> Result<(), Failed> {
     let Some(principal) = self.pusher.clone() else {
       return Err(Failed(Status::INTERNAL_SERVER_ERROR));
     };
-    let id = self.repository.id;
+    let pusher = (self.repository.id, &principal);
     let answered = if self.pushkey {
-      answered_pushkey(&mut self.stores, (id, &principal), request, admission).await
+      let (query, headers, body) = &request;
+      let request = hg_wire::Request {
+        query,
+        headers,
+        body,
+      };
+      answered_pushkey(&mut self.stores, pusher, &request, admission).await
     } else {
-      answered_push(&mut self.stores, (id, &principal), request, admission).await
+      answered_push(&mut self.stores, pusher, request, admission).await
     }
     .ok_or(Failed(Status::SERVICE_UNAVAILABLE))?;
     self.answered = Some(Made::Whole(answered.media_type, answered.body));
@@ -3173,22 +3199,35 @@ fn plain_turn_quantum_hit(quantum: u64, ceiling: u64, start: u64, at_ceiling: &m
 /// Slates' words for a push past what its repository's shard can hold (A-711).
 const PAST_ROOM: &[u8] = b"push refused: its bundle is larger than its repository's shard can hold";
 
+/// A request whose body is given up to what answers it: its query, its Mercurial headers and its body.
+type OwnedRequest<'r> = (&'r [u8], &'r [(&'r [u8], &'r [u8])], Vec<u8>);
+
 /// The answer to an `unbundle` by `principal` on repository `id` (the module doc's push): its `heads` and bundle read
-/// from `request`, the push landed through `stores`, and what it came to framed as 7.2 frames it; none when the store is
-/// not lent.
+/// from the request, the push landed through `stores` from the body's own bytes (A-997), and what it came to framed as
+/// 7.2 frames it; none when the store is not lent.
 async fn answered_push<S: HgStores>(
   stores: &mut S,
   (id, principal): (RepositoryId, &Principal),
-  request: &hg_wire::Request<'_>,
+  (query, headers, body): OwnedRequest<'_>,
   admission: &mut Admission,
 ) -> Option<Answered> {
-  let (heads, bundle) = match hg_http::unbundle_request(request, admission) {
+  let request = hg_wire::Request {
+    query,
+    headers,
+    body: &body,
+  };
+  let (heads, bundle) = match hg_http::unbundle_request(&request, admission) {
     Ok(read) => read,
     Err(answered) => return Some(answered),
   };
-  let outcome = stores
-    .push(id, (principal, &heads, bundle), admission)
-    .await?;
+  // The bundle is the body past any arguments at its front (`hg_wire::payload`): it ends where the body does.
+  let begins = body.len().saturating_sub(bundle.len());
+  let pushing = OwnedPushing {
+    principal,
+    heads: &heads,
+    bundle: OwnedBundle::new(body, begins),
+  };
+  let outcome = stores.push_owned(id, pushing, admission).await?;
   Some(hg_http::pushed(&outcome, admission))
 }
 
@@ -8105,6 +8144,375 @@ mod w12_a2_tests {
         .await;
         assert_tight_cached_rss_and_cap_admission("cg2", &record, cg2_raw.as_bytes(), room).await;
       }
+    });
+  }
+}
+
+#[cfg(test)]
+mod owned_push_tests {
+  use slates_db::HostId;
+  use slates_db::catalog::{Principal, RepositoryId, RepositoryRecord};
+  use slates_hg::bundle2::{Bundle2, Event, Param, Part};
+  use slates_hg::changegroup::{Changegroup, Version};
+  use slates_hg::push::Outcome;
+  use slates_hg::push::check::HeadsArgument;
+  use slates_hg::serve::Repository;
+  use slates_hg::{Admission, Node, http as hg_wire};
+  use slates_http::head::{HeadReader, Progress};
+
+  use super::{ClientGone, Exchange, HgExchange, HgStores, PAST_ROOM};
+  use crate::repository::hg_push::tests::{
+    Commit, Made, changegroup, edited, history_of, pushed_changegroup,
+  };
+  use crate::vcs_store::hg_view::{
+    PULL_MANIFEST_DELTA_HITS, PULL_NEW_ONLY_HELD_CALLS, PUSH_OWNED_BODY_BYTES, ServedViews,
+  };
+
+  /// Shape: the bytes of a file an edit rewrites whole: a changegroup of several edits outweighs its tip's tree.
+  const LONG: usize = 16 * 1024;
+
+  /// Shape: the history pushed: two changesets, one of them long.
+  const COMMITS: [Commit; 2] = [
+    ("first", "a", b"a\n", None, "default"),
+    ("second", "long", &[b'l'; LONG], Some(0), "default"),
+  ];
+
+  /// Shape: the bytes of each chunk of the changegroup's part: many chunks, and none a divisor of a split read.
+  const CHUNK_BYTES: usize = 1000;
+
+  /// Shape: room enough for any request here.
+  const ROOM: u64 = 1 << 24;
+
+  /// Shape: `heads=force`, its value in hexadecimal as 7.2 sends it.
+  const FORCED: &str = "heads=666f726365";
+
+  /// Shape: a `heads` argument naming a head no repository here has.
+  const RACED: &str = "heads=1111111111111111111111111111111111111111";
+
+  fn owner() -> Principal {
+    Principal::Uid {
+      host: HostId(0),
+      uid: 1234,
+    }
+  }
+
+  /// `made` whole as a push's bundle, its changegroup's length, and its tip.
+  fn bundled(made: &[Made]) -> (Vec<u8>, u64, Node) {
+    let every: Vec<usize> = (0..made.len()).collect();
+    let payload = changegroup(made, &every).payload;
+    let version = Param {
+      key: b"version",
+      value: b"03",
+    };
+    let part = Part {
+      kind: b"CHANGEGROUP",
+      id: 0,
+      params: vec![version],
+      mandatory_params: 1,
+      depth: 0,
+    };
+    let chunks = payload.chunks(CHUNK_BYTES).map(Event::Chunk);
+    let events = core::iter::once(Event::Open(0))
+      .chain(chunks)
+      .chain([Event::Close]);
+    let bundle = Bundle2 {
+      params: Vec::new(),
+      parts: vec![part],
+      events: events.collect(),
+    };
+    let mut out = Vec::new();
+    bundle.encode(&mut out).unwrap();
+    let tip = made[made.len() - 1].node;
+    (out, u64::try_from(payload.len()).unwrap(), tip)
+  }
+
+  /// A file rewritten whole by each of seven changesets after its first.
+  fn rewritten() -> Vec<Made> {
+    let text = |at: u8| vec![b'a' + at; LONG];
+    let first: &'static [u8] = text(0).leak();
+    let mut made = history_of(&[("first", "long", first, None, "default")]);
+    for at in 1..8 {
+      let edit = edited(
+        &made,
+        made.len() - 1,
+        ("long", &text(at), &text(at - 1)),
+        "an edit",
+      );
+      made.push(edit);
+    }
+    made
+  }
+
+  /// An empty Mercurial repository `name`, made on this shard.
+  async fn empty(name: &str) -> RepositoryRecord {
+    let asked = (
+      name,
+      slates_ipc::protocol::VcsTool::Mercurial,
+      slates_ipc::protocol::ObjectFormat::Sha1,
+      "branch:default:0",
+    );
+    let id = crate::test_store::created(&owner(), asked).await.0;
+    crate::state::with_state(|state| state.db.partition().repositories().repository(id).cloned())
+      .flatten()
+      .unwrap()
+  }
+
+  /// Whether repository `id` serves the changeset `node`.
+  fn serves(id: RepositoryId, node: &Node) -> bool {
+    ServedViews
+      .lend(id, &mut Admission::new(ROOM), |view, _| {
+        view.rev(node).is_some()
+      })
+      .unwrap()
+  }
+
+  /// What this shard has counted under `name`.
+  fn counted(name: &str) -> u64 {
+    crate::state::with_state(|state| state.refusals.get(name).copied())
+      .flatten()
+      .unwrap_or(0)
+  }
+
+  /// `body` posted to `record`'s `unbundle` with the header lines `fields`, read `run` bytes at a time within `room`: the
+  /// answer's media type and its bytes.
+  async fn posted(
+    record: &RepositoryRecord,
+    (fields, body): (&str, &[u8]),
+    (run, room): (usize, u64),
+  ) -> (Vec<u8>, Vec<u8>) {
+    let raw = format!(
+      "POST /{}?cmd=unbundle HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n{fields}\r\n",
+      record.name,
+      body.len()
+    );
+    let mut parsing = slates_http::Admission::new(ROOM);
+    let mut reader = HeadReader::new();
+    let Progress::Complete { value: head, .. } = reader.read(raw.as_bytes(), &mut parsing).unwrap()
+    else {
+      panic!("a whole head");
+    };
+    let pushing = (record.clone(), 1, Some(owner()), false);
+    let mut exchange = HgExchange::new(ServedViews, pushing, &head, room).unwrap();
+    for piece in body.chunks(run) {
+      exchange.body(piece).await.unwrap();
+    }
+    // The exchange's future holds a whole push's state: kept off the shard's stack, as deep here as a connection's.
+    Box::pin(exchange.body_end(ClientGone::never()))
+      .await
+      .unwrap();
+    let media_type = exchange.reply_fields().await.unwrap()[0].1.clone();
+    let mut answer = Vec::new();
+    while exchange
+      .reply(&mut answer, ClientGone::never())
+      .await
+      .unwrap()
+    {}
+    (media_type, answer)
+  }
+
+  /// Each way a client says where its arguments are: pushed, its body split at every size of `runs`, the history lands
+  /// or the arguments are refused and nothing does, as `lands` says; and each landing took the changegroup, all of it,
+  /// out of the body.
+  async fn assert_arguments_are_placed(
+    (which, fields, front, lands): (&str, &str, &str, bool),
+    (bundle, payload, tip): (&[u8], u64, &Node),
+  ) {
+    let body = [front.as_bytes(), bundle].concat();
+    for run in [7, 4096, body.len()] {
+      let record = empty(&format!("{which}-{run}")).await;
+      let before = counted(PUSH_OWNED_BODY_BYTES);
+      let (media_type, answer) = posted(&record, (fields, &body), (run, ROOM)).await;
+      let said = String::from_utf8_lossy(&answer).into_owned();
+      let refused = media_type == hg_wire::MEDIA_TYPE_ERROR;
+      assert_eq!(refused, !lands, "{which}: {said}");
+      assert_eq!(serves(record.id, tip), lands, "{which}: {said}");
+      let taken = if lands { payload } else { 0 };
+      assert_eq!(counted(PUSH_OWNED_BODY_BYTES) - before, taken, "{which}");
+    }
+  }
+
+  /// `bundle` behind `arguments`, as a client that sends its arguments in its body posts them, and the header line that
+  /// says so.
+  fn behind(arguments: &str, bundle: &[u8]) -> (String, Vec<u8>) {
+    let fields = format!("X-HgArgs-Post: {}\r\n", arguments.len());
+    (fields, [arguments.as_bytes(), bundle].concat())
+  }
+
+  /// A raced `heads` argument is answered before the bundle is read, whatever the bundle is.
+  async fn assert_a_race_is_judged_before_the_bundle(bundle: &[u8]) {
+    let record = empty("raced").await;
+    let mut answers = Vec::new();
+    for (arguments, sent) in [
+      (RACED, bundle),
+      (RACED, b"no bundle"),
+      (FORCED, b"no bundle"),
+    ] {
+      let (fields, body) = behind(arguments, sent);
+      answers.push(posted(&record, (&fields, &body), (4096, ROOM)).await);
+    }
+    assert_eq!(answers[1], answers[0], "judged before the bundle is read");
+    assert_ne!(answers[1], answers[2], "a bundle read is refused as none");
+  }
+
+  /// A push past its room is answered in slates' words as Mercurial reads a refusal, never as an error of the
+  /// transport's.
+  async fn assert_past_its_room_in_mercurials_words(bundle: &[u8], tip: &Node) {
+    let record = empty("past-room").await;
+    let small = u64::try_from(bundle.len() / 2).unwrap();
+    let (fields, body) = behind(FORCED, bundle);
+    let (media_type, answer) = posted(&record, (&fields, &body), (4096, small)).await;
+    assert_eq!(media_type, hg_wire::MEDIA_TYPE_V1);
+    assert!(
+      answer
+        .windows(PAST_ROOM.len())
+        .any(|words| words == PAST_ROOM)
+    );
+    assert!(!serves(record.id, tip));
+  }
+
+  /// A file's rewrites pushed in a room their body fills but for half of it again: landed over HTTP, and refused of a
+  /// pusher that keeps its bundle, which has to hold the changegroup twice.
+  async fn assert_landed_without_a_second_copy() {
+    let (bundle, _, tip) = bundled(&rewritten());
+    let (bundle, tip) = (&bundle[..], &tip);
+    let half = u64::try_from(bundle.len() / 2).unwrap();
+    let fields = format!("X-HgArg-1: {FORCED}\r\n");
+    let record = empty("tight").await;
+    let room = u64::try_from(bundle.len() + fields.len() + record.name.len()).unwrap() + half;
+    let (_, answer) = posted(&record, (&fields, bundle), (4096, room)).await;
+    let said = String::from_utf8_lossy(&answer).into_owned();
+    assert!(serves(record.id, tip), "refused: {said}");
+
+    let record = empty("tight-kept").await;
+    let pushing = (&owner(), &HeadsArgument::Force, bundle);
+    let mut short = Admission::new(half);
+    let outcome = Box::pin(ServedViews.push(record.id, pushing, &mut short)).await;
+    assert!(
+      matches!(outcome, Some(Outcome::Unprocessed(_))),
+      "{outcome:?}"
+    );
+    assert!(!serves(record.id, tip));
+  }
+
+  /// A-997. Do: push a history over HTTP to a daemon's shard, its bundle in many chunks: its arguments in `X-HgArg`
+  /// headers with `X-HgArgs-Post` absent and `0`, and at the body's front with it naming their length; with it past the
+  /// body's end, signed, hexadecimal, empty and spaced; each body read in pieces of 7 and 4,096 bytes and whole. Then
+  /// with a head that raced and no bundle at all; past its room; and in a room with no space for a second changegroup.
+  /// Expect: the first three land it, the changegroup taken out of the body byte for byte; every other length refused
+  /// as arguments that cannot be read, nothing landed; the race answered as with a whole bundle; the push past its room
+  /// answered in words Mercurial reads; and the last landed, where a push that keeps its bundle is refused.
+  #[test]
+  fn hg_http_push_owned_x_hgargs_post_absent_zero_valid_overflow_nondecimal_split_reads_and_zero_duplicate_copy()
+   {
+    crate::test_store::run_on_stored_shard(|| async move {
+      let (bundle, payload, tip) = bundled(&history_of(&COMMITS));
+      let pushed = (&bundle[..], payload, &tip);
+      let headers = format!("X-HgArg-1: {FORCED}\r\n");
+      let post = |length: &str| format!("X-HgArgs-Post: {length}\r\n");
+      let front = FORCED.len().to_string();
+      let past = (FORCED.len() + bundle.len() + 1).to_string();
+      for (which, fields, front, lands) in [
+        ("absent", headers.clone(), "", true),
+        ("zero", format!("{}{headers}", post("0")), "", true),
+        ("front", post(&front), FORCED, true),
+        ("past", post(&past), FORCED, false),
+        ("signed", post(&format!("+{front}")), FORCED, false),
+        ("hexadecimal", post("0x10"), FORCED, false),
+        ("empty", post(""), FORCED, false),
+        ("spaced", post("1 6"), FORCED, false),
+      ] {
+        assert_arguments_are_placed((which, &fields, front, lands), pushed).await;
+      }
+      assert_a_race_is_judged_before_the_bundle(&bundle).await;
+      assert_past_its_room_in_mercurials_words(&bundle, &tip).await;
+      assert_landed_without_a_second_copy().await;
+    });
+  }
+
+  /// Shape: the bytes of every file of the long tree but those edited.
+  const KEPT: &[u8] = b"kept\n";
+
+  /// A repository of forty files, one a changeset, pushed at once, then two changesets that edit a file each, each pushed
+  /// alone as its client pushes it: the repository and its history.
+  async fn edited_after_a_long_push(name: &str) -> (RepositoryRecord, Vec<Made>) {
+    let record = empty(name).await;
+    let path = |at: usize| -> &'static str { format!("dir{}/file{at:02}", at % 4).leak() };
+    let commits: Vec<Commit> = (0..40)
+      .map(|at: usize| ("bulk", path(at), KEPT, at.checked_sub(1), "default"))
+      .collect();
+    let mut made = history_of(&commits);
+    let bulk: Vec<usize> = (0..made.len()).collect();
+    pushed_changegroup(record.id, changegroup(&made, &bulk)).await;
+    for (at, text) in [(0, &b"one edit\n"[..]), (1, b"another edit\n")] {
+      let parent = made.len() - 1;
+      let edit = edited(&made, parent, (path(at), text, KEPT), "an edit");
+      made.push(edit);
+      pushed_changegroup(record.id, changegroup(&made, &[parent + 1])).await;
+    }
+    (record, made)
+  }
+
+  /// What a client holding `common` is sent when it pulls `head` of `record` over HTTP: the changegroup's bytes.
+  async fn pulled(record: &RepositoryRecord, common: &Node, head: &Node) -> Vec<u8> {
+    let raw = format!(
+      "GET /{}?cmd=getbundle HTTP/1.1\r\nHost: localhost\r\nX-HgProto-1: 0.1 0.2 comp=none\r\n\
+       X-HgArg-1: bundlecaps=HG20%2Cbundle2%3DHG20%250Achangegroup%253D02&cg=1&common={}&heads={}\r\n\r\n",
+      record.name,
+      crate::verbs::hex_of(common),
+      crate::verbs::hex_of(head),
+    );
+    let mut parsing = slates_http::Admission::new(ROOM);
+    let mut reader = HeadReader::new();
+    let Progress::Complete { value: head, .. } = reader.read(raw.as_bytes(), &mut parsing).unwrap()
+    else {
+      panic!("a whole head");
+    };
+    let fetching = (record.clone(), 1, None, false);
+    let mut exchange = HgExchange::new(ServedViews, fetching, &head, ROOM).unwrap();
+    Box::pin(exchange.body_end(ClientGone::never()))
+      .await
+      .unwrap();
+    let mut answer = Vec::new();
+    while Box::pin(exchange.reply(&mut answer, ClientGone::never()))
+      .await
+      .unwrap()
+    {}
+    let stream = &answer[1 + usize::from(answer[0])..];
+    let bundle = Bundle2::decode(stream, &mut Admission::new(ROOM)).unwrap();
+    let (index, _) = bundle
+      .top_level()
+      .find(|(_, part)| part.is(b"changegroup"))
+      .unwrap();
+    bundle
+      .payload_bytes(index, &mut Admission::new(ROOM))
+      .unwrap()
+  }
+
+  /// A-997. Do: push a tree of forty files to a daemon's shard and then two edits, each alone; pull the last over HTTP as
+  /// a client of the one before it. Expect: that changeset and the revision of the one file it edits, nothing more; and
+  /// the shard's status counting the pull once among those that read no history for what their client holds, and its
+  /// changeset once among those whose files came from their manifests' deltas.
+  #[test]
+  fn a_pull_of_what_was_just_pushed_reads_no_history_and_no_whole_manifest() {
+    crate::test_store::run_on_stored_shard(|| async move {
+      let (record, made) = Box::pin(edited_after_a_long_push("just-pushed")).await;
+      let (common, tip) = (&made[made.len() - 2], &made[made.len() - 1]);
+      let counts = || [PULL_NEW_ONLY_HELD_CALLS, PULL_MANIFEST_DELTA_HITS].map(counted);
+      let before = counts();
+      let payload = pulled(&record, &common.node, &tip.node).await;
+      let after = counts();
+      assert_eq!([after[0] - before[0], after[1] - before[1]], [1, 1]);
+      let packed = Changegroup::decode(&payload, Version::V02, &mut Admission::new(ROOM)).unwrap();
+      let nodes =
+        |range| -> Vec<Node> { packed.group(range).iter().map(|sent| sent.node).collect() };
+      assert_eq!(nodes(&packed.changelog), [tip.node]);
+      assert_eq!(nodes(&packed.manifests), [tip.manifest.0]);
+      let files: Vec<(&[u8], Vec<Node>)> = packed
+        .files
+        .iter()
+        .map(|file| (file.name, nodes(&file.revisions)))
+        .collect();
+      assert_eq!(files, [(&tip.file.0[..], vec![tip.file.1])]);
     });
   }
 }

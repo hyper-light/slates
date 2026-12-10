@@ -35,6 +35,14 @@
 //! each decoded vector, each name and value copied, and a payload that arrived in several chunks, joined. A payload in
 //! one chunk is decoded where it lies.
 //!
+//! **A changegroup's payload, once** (A-997). A push of a whole history is nearly all changegroup, and a 7.2 client sends
+//! it in 32 KiB chunks of its part, so reading it out of a body its caller keeps holds it twice: 154 MiB more for
+//! Mercurial's own history. A caller that owns the body gives it up instead ([`OwnedBundle`]): the bundle is read in
+//! place ([`read_in_place`]), every other part as ever and the changegroup's chunks only found, and once the caller is
+//! done with the body's bytes they are moved together at its front ([`Gathering`]), each toward the front and over bytes
+//! no longer needed. No second payload is made or charged. A compressed bundle is inflated into bytes of its own first,
+//! and gathered there.
+//!
 //! **A bundle read as `unbundle` reads it** ([`read_bundle`], A-680 part 2b; 7.2's `exchange.readbundle`,
 //! `bundle2.getunbundler` and `wireprotov1server.unbundle` \[C\]): its four-byte header first. A bundle2 (`HG20`) is made
 //! plain ([`crate::compression::plain`]), decoded and read part by part; a refusal there is answered with the error part
@@ -69,6 +77,7 @@ pub mod sized;
 pub mod tree;
 pub mod verify;
 
+use core::ops::Range;
 use std::borrow::Cow;
 
 use crate::bundle2::{self, Bundle2, Part};
@@ -316,6 +325,8 @@ pub enum Refusal {
     /// The phase's number.
     number: i32,
   },
+  /// A changegroup's payload whose chunks could not be found again in a bundle already decoded.
+  Payloads(bundle2::Refusal),
   /// More than the request's admission had left.
   PastAdmission(PastAdmission),
 }
@@ -385,15 +396,182 @@ impl Outcome {
 /// Reads a push's bundle as 7.2's `unbundle` reads it (module docs): the parts a push's handlers take ([`read`]), or the
 /// outcome refusing it.
 pub fn read_bundle(bundle: &[u8], admission: &mut Admission) -> Result<Unbundle, Outcome> {
+  let plain = plain_bundle(bundle, admission)?;
+  let decoded = Bundle2::decode(&plain, admission).map_err(|refusal| stream_refused(&refusal))?;
+  read(&decoded, admission).map_err(|refusal| Outcome::refused(&refusal.refused()))
+}
+
+/// A push's bundle made plain ([`crate::compression::plain`]), its header judged first, or the outcome refusing it.
+fn plain_bundle<'a>(bundle: &'a [u8], admission: &mut Admission) -> Result<Cow<'a, [u8]>, Outcome> {
   let Some(header) = bundle.first_chunk::<HEADER_LEN>() else {
     return Err(Outcome::Unprocessed(ended_early(bundle.len())));
   };
   if let Some(refused) = unread_header(header) {
     return Err(refused);
   }
-  let plain = compression::plain(bundle, admission).map_err(plain_refused)?;
+  compression::plain(bundle, admission).map_err(plain_refused)
+}
+
+/// A push's bundle in bytes the push owns (module docs, "A changegroup's payload, once"): a request's body, the bundle
+/// what follows the arguments an HTTP client may put at its front (`X-HgArgs-Post`).
+#[derive(Debug)]
+pub struct OwnedBundle {
+  /// The body.
+  body: Vec<u8>,
+  /// Where the bundle begins in it, at most its length.
+  at: usize,
+}
+
+impl OwnedBundle {
+  /// The bundle that begins at `at` of `body`: empty, and refused as an empty bundle is, where `at` is past its end.
+  pub fn new(body: Vec<u8>, at: usize) -> Self {
+    let at = at.min(body.len());
+    Self { body, at }
+  }
+
+  /// The bundle's bytes, as the client sent them.
+  pub fn bytes(&self) -> &[u8] {
+    self.body.get(self.at..).unwrap_or_default()
+  }
+}
+
+/// A push's bundle read in place ([`read_in_place`]): what it asks, its changegroup's payload still in the bundle.
+#[derive(Debug)]
+pub struct InPlace {
+  /// The bundle.
+  bundle: OwnedBundle,
+  /// What it asks, the changegroup's payload left empty.
+  unbundle: Unbundle,
+  /// The bundle made plain, where it arrived compressed.
+  inflated: Option<Vec<u8>>,
+  /// Where the payload's chunks lie in the plain bundle, in order.
+  chunks: Vec<Range<usize>>,
+}
+
+/// Reads `bundle` as [`read_bundle`] reads one, and refuses it alike, but for its changegroup's payload: that is found,
+/// not copied, and [`InPlace::gathering`] takes it out of the bundle's own bytes.
+pub fn read_in_place(bundle: OwnedBundle, admission: &mut Admission) -> Result<InPlace, Outcome> {
+  let plain = plain_bundle(bundle.bytes(), admission)?;
   let decoded = Bundle2::decode(&plain, admission).map_err(|refusal| stream_refused(&refusal))?;
-  read(&decoded, admission).map_err(|refusal| Outcome::refused(&refusal.refused()))
+  let mut chunks = Vec::new();
+  let mut find = |_: &Bundle2<'_>, index: usize, admission: &mut Admission| {
+    chunks =
+      bundle2::payload_places(&plain, index, admission).map_err(|refusal| match refusal {
+        bundle2::Refusal::PastAdmission(past) => Refusal::PastAdmission(past),
+        other => Refusal::Payloads(other),
+      })?;
+    Ok(Vec::new())
+  };
+  let unbundle = read_taking(&decoded, admission, &mut find)
+    .map_err(|refusal| Outcome::refused(&refusal.refused()))?;
+  let inflated = match plain {
+    Cow::Borrowed(_) => None,
+    Cow::Owned(inflated) => Some(inflated),
+  };
+  Ok(InPlace {
+    bundle,
+    unbundle,
+    inflated,
+    chunks,
+  })
+}
+
+impl InPlace {
+  /// The bundle's bytes as the client sent them: what names the push, read before [`InPlace::gathering`] moves them.
+  pub fn bytes(&self) -> &[u8] {
+    self.bundle.bytes()
+  }
+
+  /// Gives up the bundle's bytes for its changegroup's payload.
+  pub fn gathering(self) -> Gathering {
+    let (bytes, at) = match self.inflated {
+      Some(inflated) => (inflated, 0),
+      None => (self.bundle.body, self.bundle.at),
+    };
+    Gathering {
+      unbundle: self.unbundle,
+      bytes,
+      at,
+      chunks: self.chunks.into_iter(),
+      moving: 0..0,
+      gathered: 0,
+    }
+  }
+}
+
+/// A changegroup's payload being moved together at the front of the bytes that carried it, a piece a step (module docs).
+#[derive(Debug)]
+pub struct Gathering {
+  /// What the push asks, the payload put in once gathered.
+  unbundle: Unbundle,
+  /// The bytes: the payload gathered so far, then what they held.
+  bytes: Vec<u8>,
+  /// Where the plain bundle begins in them.
+  at: usize,
+  /// The chunks not begun, each after the one before.
+  chunks: std::vec::IntoIter<Range<usize>>,
+  /// What is left of the chunk begun.
+  moving: Range<usize>,
+  /// How much of the payload is gathered: never past the next chunk's beginning, its header and the chunks before it
+  /// lying between.
+  gathered: usize,
+}
+
+impl Gathering {
+  /// Moves the next piece of the payload, at most `most` bytes of it and one at least; false once none is left.
+  pub fn step(&mut self, most: usize) -> bool {
+    if self.moving.is_empty() {
+      let Some(next) = self.chunks.next() else {
+        return false;
+      };
+      self.moving = self.at.saturating_add(next.start)..self.at.saturating_add(next.end);
+    }
+    let end = self
+      .moving
+      .end
+      .min(self.moving.start.saturating_add(most.max(1)));
+    let piece = self.moving.start..end;
+    let len = piece.len();
+    self.bytes.copy_within(piece, self.gathered);
+    self.gathered = self.gathered.saturating_add(len);
+    self.moving.start = end;
+    true
+  }
+
+  /// What the push asks, its payload whole, moving what is left of it first.
+  pub fn finish(mut self) -> Unbundle {
+    while self.step(usize::MAX) {}
+    self.bytes.truncate(self.gathered);
+    let part = self
+      .unbundle
+      .parts
+      .iter_mut()
+      .find_map(|taken| match &mut taken.asks {
+        Asks::Changegroup(part) => Some(part),
+        _ => None,
+      });
+    if let Some(part) = part {
+      count_owned(to_u64(self.gathered));
+      part.payload = self.bytes;
+    }
+    self.unbundle
+  }
+}
+
+std::thread_local! {
+  /// The bytes of changegroup payloads [`Gathering`] left where they arrived on this thread: the non-vacuity counter.
+  static OWNED_BODY_BYTES: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// Counts `bytes` of a payload gathered where it arrived.
+fn count_owned(bytes: u64) {
+  OWNED_BODY_BYTES.with(|total| total.set(total.get().saturating_add(bytes)));
+}
+
+/// The bytes of changegroup payloads gathered where they arrived on this thread since the last call, begun again at
+/// zero: what each spared its push a copy of.
+pub fn take_owned_body_bytes() -> u64 {
+  OWNED_BODY_BYTES.with(|total| total.replace(0))
 }
 
 /// What 7.2 answers a push whose bundle's `header` is not bundle2's (module docs); none for bundle2's.
@@ -486,6 +664,19 @@ impl Refusal {
 /// Reads what a push's bundle2 asks (module docs): every part its handlers take, in stream order, each decoded; a
 /// mandatory part or parameter no handler takes refused as 7.2 refuses it, and an advisory one passed over.
 pub fn read(bundle: &Bundle2<'_>, admission: &mut Admission) -> Result<Unbundle, Refusal> {
+  read_taking(bundle, admission, &mut copied_payload)
+}
+
+/// What takes the payload of a changegroup part, by its index, from its bundle.
+type TakePayload<'t> =
+  dyn FnMut(&Bundle2<'_>, usize, &mut Admission) -> Result<Vec<u8>, Refusal> + 't;
+
+/// [`read`], a changegroup's payload taken by `take`.
+fn read_taking(
+  bundle: &Bundle2<'_>,
+  admission: &mut Admission,
+  take: &mut TakePayload<'_>,
+) -> Result<Unbundle, Refusal> {
   if let Some(nested) = bundle
     .parts
     .iter()
@@ -499,7 +690,7 @@ pub fn read(bundle: &Bundle2<'_>, admission: &mut Admission) -> Result<Unbundle,
     let Some(handler) = handler_of(part)? else {
       continue;
     };
-    let asks = asks(handler, bundle, index, part, admission)?;
+    let asks = asks(handler, (bundle, index, part), admission, take)?;
     if let Asks::Changegroup(_) = asks
       && parts
         .iter()
@@ -550,13 +741,12 @@ fn unsupported(part: &Part<'_>, params: Vec<Vec<u8>>) -> Refusal {
   }
 }
 
-/// What part `index`, which `handler` takes, asks.
+/// What part `index`, which `handler` takes, asks, a changegroup's payload taken by `take`.
 fn asks(
   handler: Handler,
-  bundle: &Bundle2<'_>,
-  index: usize,
-  part: &Part<'_>,
+  (bundle, index, part): (&Bundle2<'_>, usize, &Part<'_>),
   admission: &mut Admission,
+  take: &mut TakePayload<'_>,
 ) -> Result<Asks, Refusal> {
   let id = part.id;
   Ok(match handler {
@@ -577,7 +767,9 @@ fn asks(
       id,
       admission,
     )?),
-    Handler::Changegroup => Asks::Changegroup(changegroup_of(bundle, index, part, admission)?),
+    Handler::Changegroup => {
+      Asks::Changegroup(changegroup_of((bundle, index, part), admission, take)?)
+    }
     Handler::PhaseHeads => Asks::PhaseHeads(phase_heads(
       &whole(bundle, index, admission)?,
       id,
@@ -703,12 +895,23 @@ fn pushvars_of(part: &Part<'_>, admission: &mut Admission) -> Result<Vec<Pushvar
   )
 }
 
-/// A `changegroup` part: its version (`01` to `03` taken), its numbers, and its payload, copied.
-fn changegroup_of(
+/// A changegroup part's payload copied out of a bundle its caller keeps: the only chunk copied, or several joined.
+fn copied_payload(
   bundle: &Bundle2<'_>,
   index: usize,
-  part: &Part<'_>,
   admission: &mut Admission,
+) -> Result<Vec<u8>, Refusal> {
+  match whole(bundle, index, admission)? {
+    Cow::Owned(joined) => Ok(joined),
+    Cow::Borrowed(only) => owned(only, admission),
+  }
+}
+
+/// A `changegroup` part: its version (`01` to `03` taken), its numbers, and its payload, taken by `take`.
+fn changegroup_of(
+  (bundle, index, part): (&Bundle2<'_>, usize, &Part<'_>),
+  admission: &mut Admission,
+  take: &mut TakePayload<'_>,
 ) -> Result<ChangegroupPart, Refusal> {
   let id = part.id;
   let named = part.param(b"version");
@@ -721,10 +924,7 @@ fn changegroup_of(
     })?;
   let changesets = number(part, b"nbchanges")?;
   let target_phase = target_phase(part)?;
-  let payload = match whole(bundle, index, admission)? {
-    Cow::Owned(joined) => joined,
-    Cow::Borrowed(only) => owned(only, admission)?,
-  };
+  let payload = take(bundle, index, admission)?;
   Ok(ChangegroupPart {
     version,
     changesets,
@@ -772,3 +972,171 @@ mod tests;
 #[cfg(test)]
 #[path = "work_tests.rs"]
 mod work_tests;
+
+#[cfg(test)]
+mod in_place_tests {
+  use super::{
+    Asks, Gathering, OwnedBundle, Unbundle, read_bundle, read_in_place, take_owned_body_bytes,
+  };
+  use crate::Admission;
+  use crate::bundle2::{Bundle2, Event, Param, Part};
+  use crate::compression::{Engine, compress_bundle};
+
+  /// Shape: the chunks a changegroup arrives in here, and the bytes of each but the last, unlike each other so a chunk
+  /// out of its place shows.
+  const CHUNKS: usize = 9;
+  /// Shape: see [`CHUNKS`].
+  const CHUNK_BYTES: usize = 4096;
+
+  /// A changegroup's payload: bytes no two chunks share.
+  fn payload() -> Vec<u8> {
+    (0..CHUNKS * CHUNK_BYTES - 1)
+      .map(|at| u8::try_from((at / CHUNK_BYTES * 31 + at % 251) % 256).unwrap())
+      .collect()
+  }
+
+  /// A push's bundle as 7.2 sends one: what it wants of a reply, `payload` as a changegroup in `chunks` of it, an output
+  /// part interrupting it where `interrupted`, and its heads' phases after it.
+  fn bundle(payload: &[u8], chunks: usize, interrupted: bool) -> Vec<u8> {
+    let version = Param {
+      key: b"version",
+      value: b"03",
+    };
+    let part = |kind: &'static [u8], id: u32, depth: u64| Part {
+      kind,
+      id,
+      params: Vec::new(),
+      mandatory_params: 0,
+      depth,
+    };
+    let mut parts = vec![part(b"REPLYCAPS", 0, 0), part(b"CHANGEGROUP", 1, 0)];
+    parts[1].params = vec![version];
+    parts[1].mandatory_params = 1;
+    let mut events = vec![
+      Event::Open(0),
+      Event::Chunk(b"HG20"),
+      Event::Close,
+      Event::Open(1),
+    ];
+    events.extend(payload.chunks(chunks.max(1)).map(Event::Chunk));
+    if interrupted {
+      parts.push(part(b"output", 2, 1));
+      let inside = [
+        Event::Interrupt,
+        Event::Open(2),
+        Event::Chunk(b"said"),
+        Event::Close,
+      ];
+      events.splice(5..5, inside);
+    }
+    let last = parts.len();
+    parts.push(part(b"PHASE-HEADS", 3, 0));
+    events.extend([
+      Event::Close,
+      Event::Open(last),
+      Event::Chunk(&[0; 24]),
+      Event::Close,
+    ]);
+    let mut out = Vec::new();
+    let bundle = Bundle2 {
+      params: Vec::new(),
+      parts,
+      events,
+    };
+    bundle.encode(&mut out).unwrap();
+    out
+  }
+
+  /// `bundle` behind `arguments` in one body, read in place and gathered `most` bytes a step.
+  fn gathered(bundle: &[u8], arguments: &[u8], most: usize) -> Unbundle {
+    let body = [arguments, bundle].concat();
+    let owned = OwnedBundle::new(body, arguments.len());
+    let read = read_in_place(owned, &mut Admission::new(u64::MAX)).unwrap();
+    assert_eq!(read.bytes(), bundle, "the bytes that name the push");
+    let mut gathering = read.gathering();
+    while gathering.step(most) {}
+    gathering.finish()
+  }
+
+  /// A-997. Do: read a push's bundle from a body given up, its changegroup in one chunk and in many, interrupted by
+  /// another part, plain and compressed by each engine, behind arguments and alone, gathered a byte, a few and all at a
+  /// time. Expect: what the bundle asks read from bytes its caller keeps, part for part, the changegroup whole.
+  #[test]
+  fn a_bundle_given_up_is_read_as_one_kept_is() {
+    let payload = payload();
+    let mut bundles = vec![
+      bundle(&payload, payload.len(), false),
+      bundle(&payload, CHUNK_BYTES, false),
+      bundle(&payload, CHUNK_BYTES, true),
+      bundle(&[], CHUNK_BYTES, false),
+    ];
+    for engine in [Engine::Zlib, Engine::Bzip2, Engine::Zstd] {
+      let mut compressed = Vec::new();
+      let level = *engine.levels().start();
+      compress_bundle(&bundles[1], engine, level.max(1), &mut compressed).unwrap();
+      bundles.push(compressed);
+    }
+    for bundle in &bundles {
+      let kept = read_bundle(bundle, &mut Admission::new(u64::MAX)).unwrap();
+      for (arguments, most) in [
+        (&b""[..], usize::MAX),
+        (b"heads=666f726365", 1000),
+        (b"a", 1),
+      ] {
+        assert_eq!(gathered(bundle, arguments, most), kept);
+      }
+    }
+  }
+
+  /// The changegroup's payload `unbundle` asks to land.
+  fn landed(unbundle: &Unbundle) -> &[u8] {
+    let part = unbundle.parts.iter().find_map(|taken| match &taken.asks {
+      Asks::Changegroup(part) => Some(part),
+      _ => None,
+    });
+    &part.unwrap().payload
+  }
+
+  /// A-997. Do: read a push's bundle of many chunks in a room smaller than its changegroup: from bytes its caller keeps,
+  /// and from a body given up. Expect: the first refused, since it must copy the changegroup; the second read, its
+  /// payload in the body's own allocation, whole, and counted.
+  #[test]
+  fn a_bundle_given_up_is_read_without_room_for_a_second_changegroup() {
+    let payload = payload();
+    let bundle = bundle(&payload, CHUNK_BYTES, false);
+    let room = || Admission::new(u64::try_from(payload.len() - 1).unwrap());
+    read_bundle(&bundle, &mut room()).unwrap_err();
+    let before = bundle.as_ptr();
+    let _ = take_owned_body_bytes();
+    let read = read_in_place(OwnedBundle::new(bundle, 0), &mut room()).unwrap();
+    let unbundle = Gathering::finish(read.gathering());
+    assert_eq!(landed(&unbundle), payload);
+    assert_eq!(landed(&unbundle).as_ptr(), before, "the body's allocation");
+    assert_eq!(
+      take_owned_body_bytes(),
+      u64::try_from(payload.len()).unwrap()
+    );
+  }
+
+  /// A-997. Do: read from bodies given up, and from bytes kept, each cut of a push's bundle, a bundle1, a headerless one,
+  /// a version and a file no push is, and one whose bundle would begin past the body's end. Expect: the same outcome
+  /// refusing each, whichever way it was read; the last refused as no bytes at all are.
+  #[test]
+  fn a_bundle_given_up_is_refused_as_one_kept_is() {
+    let whole = bundle(&payload()[..64], 16, true);
+    let mut refused: Vec<&[u8]> = (0..whole.len()).map(|cut| &whole[..cut]).collect();
+    refused.extend([&b"HG10UN\0\0"[..], b"\0\0\0\0\0", b"HG21\0\0", b"GIF89a"]);
+    for bundle in refused {
+      let room = || Admission::new(u64::MAX);
+      let kept = read_bundle(bundle, &mut room()).unwrap_err();
+      let given = read_in_place(OwnedBundle::new(bundle.to_vec(), 0), &mut room()).unwrap_err();
+      assert_eq!(given, kept, "{} bytes", bundle.len());
+    }
+    let past = OwnedBundle::new(whole.clone(), whole.len() + 1);
+    assert_eq!(past.bytes(), b"");
+    assert_eq!(
+      read_in_place(past, &mut Admission::new(u64::MAX)).unwrap_err(),
+      read_bundle(b"", &mut Admission::new(u64::MAX)).unwrap_err()
+    );
+  }
+}

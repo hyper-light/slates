@@ -25,7 +25,8 @@
 //! **Pushes** (A-680 part 2b). The lender lands a push too ([`HgStores::push`]): on the same terms (not while an import
 //! fills the store, an unmade view counted), the shard's state is handed to `crate::repository::hg_push::unbundle`,
 //! which judges the push over the view [`with_view`] makes and lands it into the repository's store in the map, both in
-//! one step, so nothing moves between the view the push read and its entry.
+//! one step, so nothing moves between the view the push read and its entry. A push whose transport gives its body up is
+//! landed from those bytes, never a copy of them ([`HgStores::push_owned`], `unbundle_owned`; A-997).
 
 use core::mem::size_of;
 
@@ -39,7 +40,7 @@ use slates_hg::{Admission, Node, PastAdmission};
 
 use slates_vcs::ContentStore;
 
-use crate::repository::hg_push::{self, BOOKMARK_TAG, Pushing, bookmark_of};
+use crate::repository::hg_push::{self, BOOKMARK_TAG, OwnedPushing, Pushing, bookmark_of};
 use crate::state::ShardState;
 use crate::vcs_http::hg::HgStores;
 
@@ -236,6 +237,25 @@ async fn complete_parallel_chunks_prefetch(
   })
 }
 
+/// Counter: the bytes of changegroups pushes took out of their requests' bodies where those lay, no copy of them made
+/// (A-997, `slates_hg::push::Gathering`; non-vacuity). Format: a counter name in the status report.
+pub(crate) const PUSH_OWNED_BODY_BYTES: &str = "vcs.hg.push.owned_body_bytes";
+
+/// What a push on repository `id` came to, once told to what watches for it: an accepted one lets the repository's
+/// cached answers go, and one no view could be made for is counted ([`UNMADE`]).
+fn pushed(id: RepositoryId, outcome: Option<Outcome>) -> Option<Outcome> {
+  if matches!(outcome, Some(Outcome::Accepted(_))) {
+    crate::vcs_http::hg_cache::invalidate_repo(id);
+  }
+  if outcome.is_none() {
+    crate::state::with_state(|state| {
+      crate::fleet::count_refusal_in(state, UNMADE);
+    })
+    .unwrap_or_default();
+  }
+  outcome
+}
+
 /// The daemon's lender (module docs): the served views of the Mercurial repositories this shard's map holds.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ServedViews;
@@ -283,17 +303,27 @@ impl HgStores for ServedViews {
     if !crate::state::with_state(|state| held(state, id)).unwrap_or(false) {
       return None;
     }
-    let outcome = hg_push::unbundle(id, pushing, room).await;
-    if matches!(outcome, Some(Outcome::Accepted(_))) {
-      crate::vcs_http::hg_cache::invalidate_repo(id);
+    pushed(id, hg_push::unbundle(id, pushing, room).await)
+  }
+
+  async fn push_owned(
+    &mut self,
+    id: RepositoryId,
+    pushing: OwnedPushing<'_>,
+    room: &mut Admission,
+  ) -> Option<Outcome> {
+    if !crate::state::with_state(|state| held(state, id)).unwrap_or(false) {
+      return None;
     }
-    if outcome.is_none() {
-      crate::state::with_state(|state| {
-        crate::fleet::count_refusal_in(state, UNMADE);
-      })
-      .unwrap_or_default();
-    }
-    outcome
+    let outcome = hg_push::unbundle_owned(id, pushing, room).await;
+    crate::state::with_state(|state| {
+      state.count(
+        PUSH_OWNED_BODY_BYTES,
+        slates_hg::push::take_owned_body_bytes(),
+      );
+    })
+    .unwrap_or_default();
+    pushed(id, outcome)
   }
 
   fn fast_heads(&mut self, id: RepositoryId) -> Option<Vec<Node>> {
@@ -536,6 +566,13 @@ pub(crate) const DECOMPRESS_PLAIN_BYTES: &str = "vcs_store.hg_fetch_decompress_p
 /// room). Format: a counter name in the status report.
 pub(crate) const DECOMPRESS_BYTES_MOST: &str = "vcs_store.hg_fetch_decompress_bytes_most";
 
+/// Counter: the pulls whose client's held changesets were found from the heads the served view keeps, the history unread
+/// (A-997, `slates_hg::serve::pull::held`; non-vacuity). Format: a counter name in the status report.
+pub(crate) const PULL_NEW_ONLY_HELD_CALLS: &str = "vcs.hg.pull.new_only_held_calls";
+/// Counter: the changesets a pull sent whose files were read from their manifests' stored deltas, no manifest rebuilt
+/// for them (A-997, `slates_hg::serve::getbundle`; non-vacuity). Format: a counter name in the status report.
+pub(crate) const PULL_MANIFEST_DELTA_HITS: &str = "vcs.hg.pull.manifest_delta_hits";
+
 /// Counts one turn of a fetch's streamed answer ([`STREAM_TURNS`]) on the shard serving it, and the chunks its thread
 /// compressed since the last turn ([`COMPRESS_COUNT_NS`] and its siblings); nothing off a shard.
 pub(crate) fn turn_taken() {
@@ -559,7 +596,10 @@ pub(crate) fn turn_taken() {
       state.count_max(DECOMPRESS_BYTES_MOST, chunks.decode_most);
     }
     let paths = slates_hg::serve::getbundle::take_manifest_paths();
+    let pulls = slates_hg::serve::pull::take_pull_counts();
     for (name, by) in [
+      (PULL_NEW_ONLY_HELD_CALLS, pulls.new_only_held_calls),
+      (PULL_MANIFEST_DELTA_HITS, pulls.manifest_delta_hits),
       (MANIFEST_AT_HAND_DELTA, paths.at_hand_delta),
       (MANIFEST_AT_HAND_WHOLE, paths.at_hand_whole),
       (MANIFEST_STORED_DELTA, paths.stored_delta),

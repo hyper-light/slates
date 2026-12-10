@@ -26,6 +26,8 @@
 //! and a stream that names `Compression` twice, in any case, is refused (7.2 takes the last, so two readers could
 //! inflate one stream two ways; A-598).
 
+use core::ops::Range;
+
 use crate::out::{Measure, Out};
 use crate::quote::{self, PATH_SAFE};
 use crate::read::{Cursor, to_u64};
@@ -308,8 +310,8 @@ impl<'a> Header<'a> {
 trait Sink<'a> {
   /// A part's header, at `depth`.
   fn part(&mut self, header: &Header<'a>, depth: u64);
-  /// A payload event.
-  fn event(&mut self, event: Event<'a>);
+  /// A payload event, the stream read up to `end` with it.
+  fn event(&mut self, event: Event<'a>, end: usize);
 }
 
 /// The counting pass: what the building pass will hold.
@@ -330,8 +332,39 @@ impl<'a> Sink<'a> for Count {
     self.events = self.events.saturating_add(1);
   }
 
-  fn event(&mut self, _event: Event<'a>) {
+  fn event(&mut self, _event: Event<'a>, _end: usize) {
     self.events = self.events.saturating_add(1);
+  }
+}
+
+/// The placing pass: where one part's own payload chunks lie in the stream.
+struct Places {
+  /// The part, by its header's place among the stream's.
+  wanted: usize,
+  /// The headers met.
+  met: usize,
+  /// The parts open from that part in, itself the first.
+  open: u64,
+  /// Its chunks' places, in order.
+  chunks: Vec<Range<usize>>,
+}
+
+impl<'a> Sink<'a> for Places {
+  fn part(&mut self, _header: &Header<'a>, _depth: u64) {
+    if self.open > 0 || self.met == self.wanted {
+      self.open = self.open.saturating_add(1);
+    }
+    self.met = self.met.saturating_add(1);
+  }
+
+  fn event(&mut self, event: Event<'a>, end: usize) {
+    match event {
+      Event::Chunk(chunk) if self.open == 1 => {
+        self.chunks.push(end.saturating_sub(chunk.len())..end);
+      }
+      Event::Close => self.open = self.open.saturating_sub(1),
+      _ => {}
+    }
   }
 }
 
@@ -357,7 +390,7 @@ impl<'a> Sink<'a> for Build<'a> {
     });
   }
 
-  fn event(&mut self, event: Event<'a>) {
+  fn event(&mut self, event: Event<'a>, _end: usize) {
     self.events.push(event);
   }
 }
@@ -516,6 +549,30 @@ impl<'a> Iterator for Payload<'_, 'a> {
     }
     None
   }
+}
+
+/// Where the payload of part `index` ([`Bundle2::parts`]) lies in `stream`, a plain bundle2: the part's own chunks, in
+/// order and apart, those of the parts that interrupted it left out; none for an index no part has. Read and refused as
+/// [`Bundle2::decode`] reads the stream, the list charged to `admission` before it is made.
+pub(crate) fn payload_places(
+  stream: &[u8],
+  index: usize,
+  admission: &mut Admission,
+) -> Result<Vec<Range<usize>>, Refusal> {
+  let mut cursor = Cursor::new(stream);
+  let _magic: [u8; 4] = cursor.array("bundle2 magic")?;
+  sized(&mut cursor, "stream parameters length", "stream parameters")?;
+  let mut count = Count::default();
+  walk(&mut cursor.clone(), &mut count)?;
+  admission.charge_items::<Range<usize>>(count.events)?;
+  let mut places = Places {
+    wanted: index,
+    met: 0,
+    open: 0,
+    chunks: Vec::with_capacity(count.events),
+  };
+  walk(&mut cursor, &mut places)?;
+  Ok(places.chunks)
 }
 
 /// A length-prefixed block: a signed 32-bit length, refused if negative, then that many bytes.
@@ -716,16 +773,16 @@ fn step<'a>(
 ) -> Result<u64, Refusal> {
   match value {
     END => {
-      sink.event(Event::Close);
+      sink.event(Event::Close, cursor.at());
       Ok(open.saturating_sub(1))
     }
     INTERRUPT => match read_header(cursor, "interrupting part header length")? {
       None => {
-        sink.event(Event::EmptyInterrupt);
+        sink.event(Event::EmptyInterrupt, cursor.at());
         Ok(open)
       }
       Some(header) => {
-        sink.event(Event::Interrupt);
+        sink.event(Event::Interrupt, cursor.at());
         sink.part(&header, open);
         Ok(open.saturating_add(1))
       }
@@ -733,7 +790,8 @@ fn step<'a>(
     _ => {
       let what = "payload chunk length";
       let len = usize::try_from(value).map_err(|_| Refusal::NegativeLength { what, value })?;
-      sink.event(Event::Chunk(cursor.take(len, "payload chunk")?));
+      let chunk = cursor.take(len, "payload chunk")?;
+      sink.event(Event::Chunk(chunk), cursor.at());
       Ok(open)
     }
   }
@@ -916,3 +974,95 @@ fn encode_header(part: &Part<'_>) -> Result<Vec<u8>, EncodeRefusal> {
 #[cfg(test)]
 #[path = "tests/bundle2.rs"]
 mod tests;
+
+#[cfg(test)]
+mod places_tests {
+  use super::{Bundle2, Event, Part, Refusal, payload_places};
+  use crate::{Admission, PastAdmission};
+
+  /// A part of type `kind`.
+  fn part(kind: &'static [u8], id: u32, depth: u64) -> Part<'static> {
+    Part {
+      kind,
+      id,
+      params: Vec::new(),
+      mandatory_params: 0,
+      depth,
+    }
+  }
+
+  /// A stream of four parts: one in three chunks, interrupted once by a part of two chunks and once by nothing; one of
+  /// no payload; and one of one chunk.
+  fn stream() -> Vec<u8> {
+    let bundle = Bundle2 {
+      params: Vec::new(),
+      parts: vec![
+        part(b"first", 0, 0),
+        part(b"inside", 1, 1),
+        part(b"empty", 2, 0),
+        part(b"last", 3, 0),
+      ],
+      events: vec![
+        Event::Open(0),
+        Event::Chunk(b"one "),
+        Event::Interrupt,
+        Event::Open(1),
+        Event::Chunk(b"in"),
+        Event::Chunk(b"side"),
+        Event::Close,
+        Event::Chunk(b"two "),
+        Event::EmptyInterrupt,
+        Event::Chunk(b"three"),
+        Event::Close,
+        Event::Open(2),
+        Event::Close,
+        Event::Open(3),
+        Event::Chunk(b"last"),
+        Event::Close,
+      ],
+    };
+    let mut out = Vec::new();
+    bundle.encode(&mut out).unwrap();
+    out
+  }
+
+  /// A-997. Do: find where each part's payload lies in a stream whose first part is interrupted by another and whose
+  /// third carries none, and where that of a part it does not have would. Expect: each part's own chunks, in order, the
+  /// bytes there the payload the decoded stream gives it; nothing for the empty part, whose neighbour's are not taken
+  /// for its, nor for the part there is not.
+  #[test]
+  fn each_parts_places_hold_its_own_payload() {
+    let stream = stream();
+    let decoded = Bundle2::decode(&stream, &mut Admission::new(u64::MAX)).unwrap();
+    let expected: [&[&[u8]]; 5] = [
+      &[b"one ", b"two ", b"three"],
+      &[b"in", b"side"],
+      &[],
+      &[b"last"],
+      &[],
+    ];
+    for (index, chunks) in expected.iter().enumerate() {
+      let places = payload_places(&stream, index, &mut Admission::new(u64::MAX)).unwrap();
+      let held: Vec<&[u8]> = places.iter().map(|place| &stream[place.clone()]).collect();
+      assert_eq!(held, *chunks, "part {index}");
+      assert_eq!(decoded.payload(index).collect::<Vec<_>>(), *chunks);
+    }
+  }
+
+  /// A-997. Do: find a payload within no room, and in every cut of the stream. Expect: the list of places refused before
+  /// it is made, and each cut refused as the decoder refuses it.
+  #[test]
+  fn places_are_refused_as_a_decode_is() {
+    let stream = stream();
+    assert!(matches!(
+      payload_places(&stream, 0, &mut Admission::new(0)),
+      Err(Refusal::PastAdmission(PastAdmission { left: 0, .. }))
+    ));
+    for cut in 0..stream.len() {
+      let cut = &stream[..cut];
+      let placed = payload_places(cut, 0, &mut Admission::new(u64::MAX));
+      let decoded = Bundle2::decode(cut, &mut Admission::new(u64::MAX));
+      assert_eq!(placed.unwrap_err(), decoded.unwrap_err());
+    }
+  }
+}

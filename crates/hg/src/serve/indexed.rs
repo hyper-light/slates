@@ -962,6 +962,12 @@ impl Store for Indexed<'_> {
     Ok(Some((u64::from(row.base), [p1, p2], row.flags, delta)))
   }
 
+  fn manifest_delta_kept(&self, position: u64) -> Option<(u64, u64)> {
+    let rev = u32::try_from(position).ok()?;
+    let row = self.index.revision(self.store, Log::Manifest, rev)?;
+    (row.base != NONE && row.block.is_none()).then_some((u64::from(row.base), row.stored))
+  }
+
   fn manifest_linked(&self, position: u64) -> Option<Linked> {
     let rev = u32::try_from(position).ok()?;
     let row = self.index.revision(self.store, Log::Manifest, rev)?;
