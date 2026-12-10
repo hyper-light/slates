@@ -42,6 +42,17 @@
 //! request it serves (the drop sends one to wake it), and the log's end never moved, so the next record is written over
 //! the abandoned bytes and recovery never sees them (a record verifies only with its trailer).
 //!
+//! **One flush for the landings that wait together** (A-767 item 2, Wave 13.2 `W13.2-C2`). A synchronous landing ends with
+//! the device's flush, milliseconds in which more landings queue behind it, and one flush makes durable whatever was
+//! written before it (DeWitt et al., SIGMOD 1984). So before the owner flushes it looks at the next request, those held
+//! behind a sliced landing first, then those sent. Where that is another synchronous landing or a sync, the owner writes
+//! it too, and the next, until none waits, one of another kind is next (served after the group, so requests keep their
+//! order), or the rows waiting reach the store's memory budget (the landing past it waits for the next flush, never
+//! refused); then it flushes once and answers each ([`serve_group`]). Alone, a landing takes the path it always took
+//! ([`GROUP_COMMIT_N1_BYPASS`]). Nothing is answered before the flush: a refused one refuses every landing of the group,
+//! none of which is ever read back ([`Store::flush_group`]), and a landing whose rows the engine refuses is refused
+//! alone.
+//!
 //! **Ending.** The daemon stops the owner ([`StoreOwner::stop`]): the owner ends at the stop, lets its open landing go,
 //! checkpoints the engine at the log's end (so a restart replays nothing) and its thread returns, and the stop joins it.
 //! A checkpoint that fails is logged. Every request queued or sent after the stop is refused `Gone`: the queue closes
@@ -55,16 +66,19 @@
 //! daemon lets it go, so a repository's creation answers the store's own reason (the server's `StoreRefused`). Before,
 //! its thread ended at once, every request met a closed queue (`Gone`), and creations answered `Overloaded`.
 
+use core::sync::atomic::Ordering;
 use std::collections::VecDeque;
 use std::fmt;
 
 use slates_land::store_root::StoreRoot;
 use slates_rt::sync::{self, ChannelReceiver, Sender, SyncError};
 
-use crate::digest::{PreDigestContext, PreDigestedSlab, predigest_slab_cap};
+use crate::digest::{PaddedAtomicU64, PreDigestContext, PreDigestedSlab, predigest_slab_cap};
 use crate::log::{Header, Located, Section, SectionKind, SyncPolicy};
 use crate::staging::{Identity, Staging};
-use crate::store::{Changeset, Contents, PIECE_BYTES, Sizing, Store, StoreError, TextReadPlan};
+use crate::store::{
+  Changeset, CommitGroup, Contents, Flushed, PIECE_BYTES, Sizing, Store, StoreError, TextReadPlan,
+};
 use crate::texts::{FlatChunks, Place, TextCache, TextCacheFigures, TextRow};
 use crate::verify::VerifiedReadPlan;
 
@@ -81,6 +95,16 @@ pub struct SectionAt {
 
 /// A section of a landing: its kind and its bytes, moved in.
 pub type Part = (SectionKind, Vec<u8>);
+
+/// Non-vacuity counter (`store.owner.group_commit_n1_bypass`): synchronous landings the owner flushed alone, none
+/// waiting to share the flush and nothing buffered before them.
+pub static GROUP_COMMIT_N1_BYPASS: PaddedAtomicU64 = PaddedAtomicU64::new();
+
+/// Non-vacuity counter (`store.owner.group_commit_batches`): flushes that two or more requests shared.
+pub static GROUP_COMMIT_BATCHES: PaddedAtomicU64 = PaddedAtomicU64::new();
+
+/// Non-vacuity counter (`store.owner.group_commit_coalesced`): the requests those flushes answered.
+pub static GROUP_COMMIT_COALESCED: PaddedAtomicU64 = PaddedAtomicU64::new();
 
 /// The rows a texts-by-tool ask answers: for each log asked, each tool id's text identity and row, none where it has
 /// none.
@@ -242,7 +266,7 @@ enum Request {
     kind: SectionKind,
     len: u64,
   },
-  /// Begins a keyed non-`Texts` section and returns its sealed [`PreDigestContext`]
+  /// Begins a predigestable section and returns its sealed [`PreDigestContext`]
   /// ([`SlicedLanding::section_predigest`]).
   SectionPreDigest {
     landing: u64,
@@ -362,6 +386,18 @@ enum Request {
 }
 
 impl Request {
+  /// Whether it asks for a flush that others waiting may share: a whole synchronous landing, or a sync.
+  fn shares_flush(&self) -> bool {
+    matches!(
+      self,
+      Request::Sync
+        | Request::Land {
+          sync: SyncPolicy::Sync,
+          ..
+        }
+    )
+  }
+
   /// Its kind's name, as the owner's log names a request.
   fn kind(&self) -> &'static str {
     match self {
@@ -1086,8 +1122,6 @@ fn serve(
   mut incoming: ChannelReceiver<Asked>,
   (waiting, wake_seed_ns): (usize, u64),
 ) -> Result<(), StoreError> {
-  let mut gaps = Gaps::default();
-  let mut wake = Wake::seeded(wake_seed_ns);
   let at = root.target().key.clone();
   let mut store = match Store::open(root, sizing) {
     Ok(store) => store,
@@ -1114,21 +1148,41 @@ fn serve(
     waiting,
     next: 0,
   };
+  serve_requests(
+    (&mut store, &staging, &mut texts),
+    &mut landings,
+    &mut incoming,
+    wake_seed_ns,
+  );
+  finish_store(&mut store, &at)
+}
+
+/// When the owner began waiting for a request, when it took it, and how it met it ([`Met`]).
+type Taken = (u64, u64, Met);
+
+/// Serves requests, the oldest first, until the daemon stops the owner or every handle is gone.
+fn serve_requests(
+  (store, staging, texts): (&mut Store, &Staging, &mut TextCache),
+  landings: &mut Landings,
+  incoming: &mut ChannelReceiver<Asked>,
+  wake_seed_ns: u64,
+) {
+  let mut gaps = Gaps::default();
+  let mut wake = Wake::seeded(wake_seed_ns);
   // Whether a request was served yet: the wait before the first is the owner's start, not a gap between asks, and is
   // never learned as one (a slow start, a test's setup under load, read as a long gap, kept a burst parked).
   let mut served_once = false;
   // The longest service a request has had, for the log ([`Timer::log_if_longest`]).
   let mut longest_ns = 0u64;
+  // The request taken to see whether it shares the flush of the one before it: the oldest waiting.
+  let mut peeked: Option<Asked> = None;
   loop {
-    landings.let_go_if_dropped(&mut store);
+    landings.let_go_if_dropped(store);
     // From here the owner waits for work: a request sent after it waited on the owner's wake, one before on its work.
     let idle_ns = slates_machine::clock::monotonic_ns();
-    let (asked, met) = match landings.next_held() {
-      Some(asked) => (asked, Met::Queued),
-      None => match waited_for(&mut incoming, gaps.window(&wake)) {
-        Some(waited) => waited,
-        None => break,
-      },
+    let Some((asked, met)) = next_request(peeked.take(), landings, incoming, gaps.window(&wake))
+    else {
+      return;
     };
     let dequeued_ns = slates_machine::clock::monotonic_ns();
     learn_wait(
@@ -1137,32 +1191,268 @@ fn serve(
       &asked,
       (idle_ns, dequeued_ns),
     );
-    landings.let_go_if_dropped(&mut store);
-    let Some(Asked {
-      sent_ns,
-      timing,
-      answer,
-      request,
-    }) = landings.hold_while_open(asked)
-    else {
+    landings.let_go_if_dropped(store);
+    let Some(asked) = landings.hold_while_open(asked) else {
       continue;
     };
-    match request {
-      Request::Stop => break,
-      Request::Dropped => continue,
-      request => {
-        let mut timer = Timer::of(
-          (sent_ns, timing, request.kind()),
-          (idle_ns, dequeued_ns, met),
-          &store,
+    let taken = (idle_ns, dequeued_ns, met);
+    match asked.request {
+      Request::Stop => return,
+      Request::Dropped => {}
+      _ if landings.may_lead_group(&asked.request) => {
+        peeked = serve_flushing(
+          (store, staging, texts),
+          (landings, incoming),
+          (asked, taken),
+          &mut longest_ns,
         );
-        let answered = dispatch_request(&mut store, &staging, &mut texts, &mut landings, request);
-        timer.reply((&store, &texts), answer, answered);
-        timer.log_if_longest(&mut longest_ns);
       }
+      _ => serve_one(
+        (store, staging, texts),
+        landings,
+        (asked, taken),
+        &mut longest_ns,
+      ),
     }
   }
-  finish_store(&mut store, &at)
+}
+
+/// The oldest request waiting, and how the owner met it: the one a commit group stopped at, the landings held behind an
+/// open one, then those sent. `None` once every sender is gone.
+fn next_request(
+  peeked: Option<Asked>,
+  landings: &mut Landings,
+  incoming: &mut ChannelReceiver<Asked>,
+  window_ns: u64,
+) -> Option<(Asked, Met)> {
+  peeked
+    .or_else(|| landings.next_held())
+    .map(|asked| (asked, Met::Queued))
+    .or_else(|| waited_for(incoming, window_ns))
+}
+
+/// Serves one request by itself and answers it.
+fn serve_one(
+  (store, staging, texts): (&mut Store, &Staging, &mut TextCache),
+  landings: &mut Landings,
+  (asked, taken): (Asked, Taken),
+  longest_ns: &mut u64,
+) {
+  let mut timer = Timer::of(
+    (asked.sent_ns, asked.timing, asked.request.kind()),
+    taken,
+    store,
+  );
+  let answered = dispatch_request(store, staging, texts, landings, asked.request);
+  timer.reply((store, texts), asked.answer, answered);
+  timer.log_if_longest(longest_ns);
+}
+
+/// Serves `lead`, which ends in a flush: with the requests waiting behind it that can share the flush ([`serve_group`]),
+/// or, where the next cannot or none waits, by itself on the path it has always taken; so too while a refused flush
+/// awaits its retry, which only a sync served before the landings behind it gives them. Returns the request taken and
+/// not served, to be served next.
+fn serve_flushing(
+  (store, staging, texts): (&mut Store, &Staging, &mut TextCache),
+  (landings, incoming): (&mut Landings, &mut ChannelReceiver<Asked>),
+  lead: (Asked, Taken),
+  longest_ns: &mut u64,
+) -> Option<Asked> {
+  let next = landings.next_waiting(incoming);
+  match next {
+    Some(peer) if peer.request.shares_flush() && !store.awaits_flush_retry() => serve_group(
+      (store, staging, texts),
+      (landings, incoming),
+      (lead, peer),
+      longest_ns,
+    ),
+    next => {
+      let alone = !matches!(lead.0.request, Request::Sync) && !store.has_pending_buffered();
+      if alone {
+        GROUP_COMMIT_N1_BYPASS.fetch_add(1, Ordering::Relaxed);
+      }
+      serve_one((store, staging, texts), landings, lead, longest_ns);
+      next
+    }
+  }
+}
+
+/// A request whose answer waits for its commit group's flush.
+struct Member {
+  timer: Timer,
+  answer: Option<ReplySlot>,
+  joined: Joined,
+}
+
+/// What a commit group's flush owes a member.
+enum Joined {
+  /// A whole landing ([`Request::Land`]).
+  Landed(Located),
+  /// A sliced landing's commit ([`Request::Commit`]).
+  Committed(Located),
+  /// A sync ([`Request::Sync`]).
+  Synced,
+}
+
+impl Joined {
+  /// Its answer, the flush having been made.
+  fn answer(self, flushed: &Flushed) -> Result<Reply, StoreError> {
+    match self {
+      Self::Landed(located) => flushed.landing(located).map(|located| {
+        Reply::Landed(Landed {
+          located,
+          sent_ns: slates_machine::clock::monotonic_ns(),
+        })
+      }),
+      Self::Committed(located) => flushed.landing(located).map(Reply::Located),
+      Self::Synced => flushed.barrier().map(Reply::Count),
+    }
+  }
+}
+
+/// How a request met a commit group.
+enum Offered {
+  /// It is written, and answered after the flush.
+  Joined(Joined),
+  /// The store refused it before its commit: answered now, the group none the worse.
+  Refused(StoreError),
+  /// The rows waiting leave it no room: nothing of it is written, and it is served after the group.
+  Full(Request, StoreError),
+}
+
+/// Serves `lead` and then `peer` and the requests behind it as one commit group: each landing written in turn, one flush
+/// for all, then each answered. Stops at the first request that cannot share the flush, or that finds no room, and
+/// returns it to be served next.
+fn serve_group(
+  (store, staging, texts): (&mut Store, &Staging, &TextCache),
+  (landings, incoming): (&mut Landings, &mut ChannelReceiver<Asked>),
+  ((lead, taken), peer): ((Asked, Taken), Asked),
+  longest_ns: &mut u64,
+) -> Option<Asked> {
+  // The lead is the open landing's commit, which closes it whatever comes of it, or no landing is open.
+  landings.open = None;
+  let mut group = store.open_group();
+  let mut members: Vec<Member> = Vec::new();
+  let mut joining = Some((lead, taken));
+  let mut peeked = Some(peer);
+  while let Some(asking) = joining.take() {
+    if let Some(full) = join_group((store, staging, texts), &mut group, &mut members, asking) {
+      peeked = Some(full);
+      break;
+    }
+    peeked = peeked.or_else(|| landings.next_waiting(incoming));
+    if let Some(peer) =
+      peeked.take_if(|peer| peer.request.shares_flush() && has_room(store, &members))
+    {
+      let dequeued_ns = slates_machine::clock::monotonic_ns();
+      joining = Some((peer, (dequeued_ns, dequeued_ns, Met::Queued)));
+    }
+  }
+  answer_group((store, texts), &group, members, longest_ns);
+  peeked
+}
+
+/// Whether a commit group may take another request: its waiters are held to the memory its landings' rows are.
+fn has_room(store: &Store, members: &[Member]) -> bool {
+  size_of_val(members) < store.pending_memory_budget()
+}
+
+/// Offers one request to `group`: joined, it is a member; refused before its commit, it is answered at once; without
+/// room, it is returned whole. A group without members refuses rather than returns it, since no flush would make room.
+fn join_group(
+  (store, staging, texts): (&mut Store, &Staging, &TextCache),
+  group: &mut CommitGroup,
+  members: &mut Vec<Member>,
+  (asked, taken): (Asked, Taken),
+) -> Option<Asked> {
+  let Asked {
+    sent_ns,
+    timing,
+    answer,
+    request,
+  } = asked;
+  let mut timer = Timer::of((sent_ns, timing, request.kind()), taken, store);
+  match offer_to_group(store, staging, group, request) {
+    Offered::Joined(joined) => members.push(Member {
+      timer,
+      answer,
+      joined,
+    }),
+    Offered::Full(request, _) if !members.is_empty() => {
+      return Some(Asked {
+        sent_ns,
+        timing,
+        answer,
+        request,
+      });
+    }
+    Offered::Refused(error) | Offered::Full(_, error) => {
+      timer.reply((store, texts), answer, Err(error));
+    }
+  }
+  None
+}
+
+/// Writes `request`'s landing into `group`, its commit's flush and answer left to the group's.
+fn offer_to_group(
+  store: &mut Store,
+  staging: &Staging,
+  group: &mut CommitGroup,
+  request: Request,
+) -> Offered {
+  match request {
+    Request::Sync => Offered::Joined(Joined::Synced),
+    Request::Commit { .. } => match store.commit_landing_in_group(group) {
+      Ok(located) => Offered::Joined(Joined::Committed(located)),
+      Err(error) => Offered::Refused(error),
+    },
+    Request::Land {
+      header,
+      parts,
+      sync,
+    } => match store.land_in_group(group, header, &contents_of(&parts), staging) {
+      Ok(located) => Offered::Joined(Joined::Landed(located)),
+      Err(error) if error.is_buffered_queue_limit() => Offered::Full(
+        Request::Land {
+          header,
+          parts,
+          sync,
+        },
+        error,
+      ),
+      Err(error) => Offered::Refused(error),
+    },
+    other => Offered::Full(
+      other,
+      StoreError::Sizing("a request with no flush to share in a commit group"),
+    ),
+  }
+}
+
+/// Flushes `group` once and answers its members in the order they asked, each by its own outcome.
+fn answer_group(
+  (store, texts): (&mut Store, &TextCache),
+  group: &CommitGroup,
+  members: Vec<Member>,
+  longest_ns: &mut u64,
+) {
+  if members.is_empty() {
+    return;
+  }
+  if members.len() > 1 {
+    GROUP_COMMIT_BATCHES.fetch_add(1, Ordering::Relaxed);
+    let shared = u64::try_from(members.len()).unwrap_or(u64::MAX);
+    GROUP_COMMIT_COALESCED.fetch_add(shared, Ordering::Relaxed);
+  }
+  let flushed = store.flush_group(group);
+  for mut member in members {
+    let outcome = match &flushed {
+      Ok(flushed) => member.joined.answer(flushed),
+      Err(error) => Err(error.again()),
+    };
+    member.timer.reply((store, texts), member.answer, outcome);
+    member.timer.log_if_longest(longest_ns);
+  }
 }
 
 /// Updates the owner's adaptive spin/park estimators (`gaps` and `wake`) from one dequeued request.
@@ -1422,6 +1712,14 @@ fn commit_open_with(store: &mut Store, sync: SyncPolicy) -> Result<Located, Stor
   }
 }
 
+/// A landing's `parts` as the store takes its sections.
+fn contents_of(parts: &[Part]) -> Vec<(SectionKind, Contents<'_>)> {
+  parts
+    .iter()
+    .map(|(kind, bytes)| (*kind, Contents::Bytes(bytes)))
+    .collect()
+}
+
 /// Lands `parts` on `store` under `sync` policy and stamps when the answer leaves the owner.
 fn land_parts_with(
   store: &mut Store,
@@ -1430,10 +1728,7 @@ fn land_parts_with(
   staging: &Staging,
   sync: SyncPolicy,
 ) -> Result<Landed, StoreError> {
-  let sections: Vec<(SectionKind, Contents<'_>)> = parts
-    .iter()
-    .map(|(kind, bytes)| (*kind, Contents::Bytes(bytes)))
-    .collect();
+  let sections = contents_of(parts);
   let landed = match sync {
     SyncPolicy::Sync => store.land(header, &sections, staging),
     SyncPolicy::Buffered => store.land_buffered(header, &sections, staging),
@@ -1475,6 +1770,27 @@ impl Landings {
       return None;
     }
     self.held.pop_front()
+  }
+
+  /// The oldest request waiting behind a synchronous landing or sync being served, which leaves no landing open: held
+  /// behind one before, or sent. `None` where none waits now.
+  fn next_waiting(&mut self, incoming: &mut ChannelReceiver<Asked>) -> Option<Asked> {
+    self
+      .held
+      .pop_front()
+      .or_else(|| incoming.try_recv().ok().flatten())
+  }
+
+  /// Whether `request` ends in a flush that others may share, and can be served now: a whole synchronous landing, a
+  /// sync, or the synchronous commit of the landing that is open.
+  fn may_lead_group(&self, request: &Request) -> bool {
+    match request {
+      Request::Commit {
+        landing,
+        sync: SyncPolicy::Sync,
+      } => self.check(*landing).is_ok(),
+      request => request.shares_flush(),
+    }
   }
 
   /// `request`, to serve now; or `None` when it is a landing or sync that must wait for the open
@@ -2189,9 +2505,9 @@ impl SlicedLanding {
     }
   }
 
-  /// Begins the next keyed non-`Texts` section (`Payload` or `Record`) and returns a sealed
+  /// Begins the next predigestable section (`Payload`, `Record` or `Names`) and returns a sealed
   /// [`PreDigestContext`] authorizing off-owner parallel slab pre-digesting (Wave 13.2
-  /// `W13.2-C1`). Refuses non-keyed sections and [`SectionKind::Texts`] with a typed
+  /// `W13.2-C1`, `W13.2-C2`). Refuses [`SectionKind::Texts`] and [`SectionKind::Work`] with a typed
   /// [`OwnerError::Store`] refusal.
   pub async fn section_predigest(
     &mut self,

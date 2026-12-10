@@ -101,11 +101,11 @@ mod reply_pool {
   use crate::store::Sizing;
 
   /// Scratch directory beside the test binary, removed on drop (never `/tmp`, R1).
-  struct ScratchDir(PathBuf);
+  pub(super) struct ScratchDir(PathBuf);
 
   impl ScratchDir {
     #[allow(clippy::disallowed_methods)] // test code: scratch store directory beside test binary
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
       static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
       let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
       let dir = std::env::current_exe()
@@ -118,7 +118,7 @@ mod reply_pool {
       Self(dir.canonicalize().unwrap())
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
       &self.0
     }
   }
@@ -163,7 +163,7 @@ mod reply_pool {
     .unwrap()
   }
 
-  fn test_header(sequence: u64) -> Header {
+  pub(super) fn test_header(sequence: u64) -> Header {
     Header {
       tool: Tool::Mercurial,
       repository: 19,
@@ -547,5 +547,414 @@ mod reply_pool {
     })
     .unwrap();
     owner.stop().unwrap();
+  }
+}
+
+/// Commit groups (Wave 13.2 `W13.2-C2`), held over the owner's own loop ([`super::serve_requests`]) on
+/// the test's thread with every request queued before it starts, so which requests wait together is
+/// the test's choice and never the machine's timing.
+#[cfg(unix)]
+mod group_commit {
+  use std::collections::VecDeque;
+  use std::path::Path;
+  use std::sync::atomic::Ordering;
+
+  use slates_land::store_root::{StoreGrant, StoreRoot};
+  use slates_rt::sync::{self, ChannelReceiver, Sender};
+
+  use super::super::{
+    Asked, GROUP_COMMIT_BATCHES, GROUP_COMMIT_COALESCED, GROUP_COMMIT_N1_BYPASS, Landings, Part,
+    Reply, ReplyEnvelope, ReplySlot, Request, Timing, finish_store, serve_requests,
+  };
+  use super::reply_pool::{ScratchDir, test_header};
+  use crate::log::{Header, Located, LogError, SectionKind, SyncPolicy};
+  use crate::staging::{Identity, Staging};
+  use crate::store::{Sizing, Store, StoreError};
+  use crate::texts::{Form, Place, TextCache, TextEntry};
+
+  /// Shape: room for every request a script queues.
+  const ROOM: usize = 64;
+  /// The repository [`test_header`] names.
+  const REPOSITORY: u128 = 19;
+
+  fn open_store(dir: &Path) -> Store {
+    let grant = StoreGrant {
+      repository: 1,
+      target: StoreRoot::identify(dir).unwrap(),
+      issued_ns: 0,
+    };
+    let sizing = Sizing {
+      memory: 512 << 10,
+      disk: 1 << 30,
+      extent_bytes: 64 << 10,
+      fanout: 8,
+    };
+    Store::open(StoreRoot::open(dir, &grant).unwrap(), sizing).unwrap()
+  }
+
+  /// The sequences a store lists.
+  fn listed(store: &mut Store) -> Vec<u64> {
+    let rows = store.changesets(REPOSITORY, 0, ROOM).unwrap();
+    rows.iter().map(|row| row.sequence).collect()
+  }
+
+  fn land(sequence: u64, parts: Vec<Part>, sync: SyncPolicy) -> Request {
+    Request::Land {
+      header: test_header(sequence),
+      parts,
+      sync,
+    }
+  }
+
+  /// A one-record landing of `sequence`.
+  fn landing(sequence: u64) -> Request {
+    let body = format!("record-{sequence}").into_bytes();
+    land(
+      sequence,
+      vec![(SectionKind::Record, body)],
+      SyncPolicy::Sync,
+    )
+  }
+
+  /// Requests queued for the owner in order, and where each one's answer comes.
+  struct Script {
+    requests: Sender<Asked>,
+    incoming: ChannelReceiver<Asked>,
+    answers: Vec<ChannelReceiver<ReplyEnvelope>>,
+  }
+
+  impl Script {
+    fn of(requests: Vec<Request>) -> Self {
+      let (sender, incoming) = sync::channel(ROOM).unwrap();
+      let mut script = Self {
+        requests: sender,
+        incoming,
+        answers: Vec::new(),
+      };
+      for request in requests {
+        script.ask(request);
+      }
+      script
+    }
+
+    fn ask(&mut self, request: Request) {
+      let (sender, answer) = sync::channel(1).unwrap();
+      let asked = Asked {
+        sent_ns: slates_machine::clock::monotonic_ns(),
+        timing: Timing::Quiet,
+        answer: Some(ReplySlot::new(sender)),
+        request,
+      };
+      self.requests.try_send(asked).unwrap();
+      self.answers.push(answer);
+    }
+
+    /// Runs the owner's loop over the requests until they are served: every answer, in order.
+    fn serve(mut self, store: &mut Store) -> Vec<Result<Reply, StoreError>> {
+      let stop = Asked::untimed(Request::Stop);
+      self.requests.try_send(stop).unwrap();
+      let staging = Staging::new(0);
+      let mut texts = TextCache::for_reads(1);
+      let mut landings = Landings {
+        open: None,
+        held: VecDeque::new(),
+        waiting: ROOM,
+        next: 0,
+      };
+      serve_requests(
+        (store, &staging, &mut texts),
+        &mut landings,
+        &mut self.incoming,
+        0,
+      );
+      let answers = self.answers.iter_mut();
+      answers
+        .map(|answer| answer.try_recv().unwrap().unwrap().outcome.unwrap())
+        .collect()
+    }
+  }
+
+  /// Where a landing's answer says it landed.
+  fn located(answer: &Result<Reply, StoreError>) -> Located {
+    match answer {
+      Ok(Reply::Landed(landed)) => landed.located,
+      Ok(Reply::Located(located)) => *located,
+      Ok(_) => panic!("another request's answer"),
+      Err(error) => panic!("a landing refused: {error}"),
+    }
+  }
+
+  /// The sequences `answers` say landed, in log order as asked.
+  fn landed_in_order(answers: &[Result<Reply, StoreError>]) -> Vec<u64> {
+    let placed: Vec<Located> = answers.iter().map(located).collect();
+    assert!(
+      placed
+        .windows(2)
+        .all(|pair| pair[0].end() == pair[1].offset),
+      "landings must lie in the order they were asked"
+    );
+    placed.iter().map(|at| at.header.sequence).collect()
+  }
+
+  /// W13.2-C2: Do: while a sliced landing is open, queue two whole landings and a sync behind it,
+  /// commit it, then queue two more landings, a read, and a last landing; then queue eight landings at
+  /// once. Expect: the sliced commit and everything up to the read share one flush, the read sees them
+  /// all, the last landing flushes alone, the eight share one flush, each is answered by its own
+  /// place in the log in the order asked, and a reopened store holds them all.
+  #[test]
+  fn owner_group_commit_coalesces_whole_and_sliced_lands_via_held_queue() {
+    let dir = ScratchDir::new("group-held");
+    let mut store = open_store(dir.path());
+    let counted = || {
+      [
+        &GROUP_COMMIT_BATCHES,
+        &GROUP_COMMIT_COALESCED,
+        &GROUP_COMMIT_N1_BYPASS,
+      ]
+      .map(|counter| counter.load(Ordering::Relaxed))
+    };
+    let before = counted();
+    let flushes = store.log_sync_barriers();
+    let (_client, alive) = sync::channel(1).unwrap();
+    let mut answers = Script::of(vec![
+      Request::Begin {
+        header: Header {
+          sections: 1,
+          ..test_header(1)
+        },
+        alive,
+      },
+      Request::Section {
+        landing: 0,
+        kind: SectionKind::Record,
+        len: 6,
+      },
+      landing(2),
+      landing(3),
+      Request::Part {
+        landing: 0,
+        bytes: b"sliced".to_vec(),
+      },
+      Request::Sync,
+      Request::Commit {
+        landing: 0,
+        sync: SyncPolicy::Sync,
+      },
+      landing(4),
+      landing(5),
+      Request::Changesets {
+        repository: REPOSITORY,
+        from: 0,
+        limit: ROOM,
+      },
+      landing(6),
+    ])
+    .serve(&mut store);
+    assert_eq!(store.log_sync_barriers() - flushes, 2);
+
+    let last = located(&answers.pop().unwrap());
+    let Some(Ok(Reply::Changesets(read))) = answers.pop() else {
+      panic!("the read's answer");
+    };
+    let seen: Vec<u64> = read.iter().map(|row| row.sequence).collect();
+    assert_eq!(seen, vec![1, 2, 3, 4, 5]);
+    let synced = answers.remove(5);
+    let group = [6, 2, 3].map(|at| if at == 6 { 5 } else { at });
+    let in_log_order: Vec<_> = [group[0], group[1], group[2], 6, 7]
+      .iter()
+      .map(|at| located(&answers[*at]))
+      .collect();
+    let sequences: Vec<u64> = in_log_order.iter().map(|at| at.header.sequence).collect();
+    assert_eq!(sequences, vec![1, 2, 3, 4, 5]);
+    let shared = in_log_order[0].flush_ns;
+    assert!(shared > 0 && in_log_order.iter().all(|at| at.flush_ns == shared));
+    let end = in_log_order[4].end();
+    assert!(matches!(synced, Ok(Reply::Count(durable)) if durable == end));
+    assert_eq!(last.offset, end);
+
+    let flushes = store.log_sync_barriers();
+    let eight = Script::of((7..=14).map(landing).collect()).serve(&mut store);
+    assert_eq!(store.log_sync_barriers() - flushes, 1);
+    assert_eq!(landed_in_order(&eight), (7..=14).collect::<Vec<u64>>());
+
+    let after = counted();
+    assert!(after[0] >= before[0] + 2, "two flushes were shared");
+    assert!(
+      after[1] >= before[1] + 6 + 8,
+      "by six requests and by eight"
+    );
+    assert!(after[2] > before[2], "the last landing went alone");
+
+    finish_store(&mut store, "test").unwrap();
+    drop(store);
+    let mut reopened = open_store(dir.path());
+    assert_eq!(listed(&mut reopened), (1..=14).collect::<Vec<u64>>());
+    reopened.scrub().unwrap();
+  }
+
+  /// W13.2-C2: Do: hold the queue's memory to three landings and queue seven at once. Expect: every
+  /// one is answered landed, in the order asked, by three flushes (three, three and one), never
+  /// refused for the memory the others hold, and the store lists them all.
+  #[test]
+  fn owner_group_commit_parks_on_buffered_limit_without_false_err() {
+    let dir = ScratchDir::new("group-limit");
+    let mut store = open_store(dir.path());
+    let parts: Vec<Part> = (0u8..40)
+      .map(|section| (SectionKind::Record, vec![section; 8]))
+      .collect();
+    let sections: Vec<(SectionKind, usize)> = parts
+      .iter()
+      .map(|(kind, bytes)| (*kind, bytes.len()))
+      .collect();
+    store.hold_queue_to(3, &sections);
+    let flushes = store.log_sync_barriers();
+    let requests = (1..=7)
+      .map(|sequence| land(sequence, parts.clone(), SyncPolicy::Sync))
+      .collect();
+    let answers = Script::of(requests).serve(&mut store);
+    assert_eq!(landed_in_order(&answers), (1..=7).collect::<Vec<u64>>());
+    assert_eq!(store.log_sync_barriers() - flushes, 3);
+    assert_eq!(listed(&mut store), (1..=7).collect::<Vec<u64>>());
+  }
+
+  /// A store in `dir` holding landing 1, and landing 2 buffered where `buffered`, whose next flush,
+  /// shared by three landings and a sync, was refused after the device took their records.
+  fn refused_group(dir: &Path, buffered: bool) -> Store {
+    let mut store = open_store(dir);
+    let mut first = vec![landing(1)];
+    if buffered {
+      let body = b"buffered".to_vec();
+      first.push(land(
+        2,
+        vec![(SectionKind::Record, body)],
+        SyncPolicy::Buffered,
+      ));
+    }
+    for answer in Script::of(first).serve(&mut store) {
+      located(&answer);
+    }
+    store.fail_next_syncs(1);
+    let group = vec![landing(3), landing(4), Request::Sync, landing(5)];
+    let answers = Script::of(group).serve(&mut store);
+    for answer in &answers {
+      assert!(
+        matches!(answer, Err(StoreError::Log(LogError::Disk(_)))),
+        "every request of the group is owed the flush's refusal"
+      );
+    }
+    assert_eq!(store.buffered_landings_pending(), usize::from(buffered));
+    store
+  }
+
+  /// W13.2-C2 (Rebello et al., ATC 2020): Do: refuse a commit group's shared flush after the device
+  /// took its records, with and without a landing buffered before it; then, from that state, (a) end
+  /// the process with no closing step, (b) sync and stop, and (c) land a shorter changeset and stop;
+  /// and reopen. Expect: every request of the group is refused, its landings are never listed again
+  /// by the running store or a reopened one, the landing buffered before it is kept for the next
+  /// sync, and the store scrubs clean.
+  #[test]
+  fn owner_group_commit_sync_failure_abandons_tail_and_never_resurrects() {
+    for buffered in [false, true] {
+      let kept: Vec<u64> = if buffered { vec![1, 2] } else { vec![1] };
+
+      let dir = ScratchDir::new("group-refused-dies");
+      drop(refused_group(dir.path(), buffered));
+      assert_eq!(listed(&mut open_store(dir.path())), kept, "died");
+
+      let dir = ScratchDir::new("group-refused-syncs");
+      let mut store = refused_group(dir.path(), buffered);
+      let answers = Script::of(vec![Request::Sync]).serve(&mut store);
+      assert!(matches!(answers.first(), Some(Ok(Reply::Count(_)))));
+      assert_eq!(listed(&mut store), kept, "synced");
+      finish_store(&mut store, "test").unwrap();
+      drop(store);
+      let mut reopened = open_store(dir.path());
+      assert_eq!(listed(&mut reopened), kept, "synced, reopened");
+      reopened.scrub().unwrap();
+
+      let dir = ScratchDir::new("group-refused-lands");
+      let mut store = refused_group(dir.path(), buffered);
+      let tiny = land(9, vec![(SectionKind::Record, vec![1])], SyncPolicy::Sync);
+      for answer in Script::of(vec![Request::Sync, tiny]).serve(&mut store) {
+        assert!(answer.is_ok(), "the store goes on");
+      }
+      let with_tiny: Vec<u64> = kept.iter().copied().chain([9]).collect();
+      assert_eq!(listed(&mut store), with_tiny, "landed");
+      drop(store);
+      let mut reopened = open_store(dir.path());
+      assert_eq!(listed(&mut reopened), with_tiny, "landed, reopened");
+      reopened.scrub().unwrap();
+    }
+  }
+
+  /// A landing of `sequence` that keeps one text, and that text's engine row key (§4.17.1's `T` row:
+  /// its tag, the repository, the text's identity).
+  fn landing_with_text(sequence: u64) -> (Request, Vec<u8>) {
+    let payload = format!("text-of-{sequence}").into_bytes();
+    let text: Identity = *blake3::hash(&payload).as_bytes();
+    let len = u64::try_from(payload.len()).unwrap();
+    let texts = crate::texts::encode(&[TextEntry {
+      path: format!("file-{sequence}").into_bytes(),
+      tool_id: format!("node-{sequence}").into_bytes(),
+      text,
+      len,
+      base: None,
+      place: Place {
+        payload: text,
+        offset: 0,
+        len,
+      },
+      form: Form::Raw,
+    }]);
+    let parts = vec![(SectionKind::Payload, payload), (SectionKind::Texts, texts)];
+    let mut key = vec![b'T'];
+    key.extend_from_slice(&REPOSITORY.to_be_bytes());
+    key.extend_from_slice(&text);
+    (land(sequence, parts, SyncPolicy::Sync), key)
+  }
+
+  /// W13.2-C2: Do: damage the engine row the second of four landings would replace, and queue the four
+  /// and a sync at once. Expect: one flush; the second landing alone is refused, the others and the
+  /// sync answered and the others listed; landings after it still land; the store's checkpoint is
+  /// refused while the refused rows sit behind applied ones; and the damage gone, (a) a sync applies
+  /// them and the checkpoint is written, or (b) a reopened store, its engine never checkpointed past
+  /// the refused record, replays every landing.
+  #[test]
+  fn owner_group_commit_row_apply_failure_isolates_one_peer() {
+    for repaired in [true, false] {
+      let dir = ScratchDir::new("group-rows");
+      let mut store = open_store(dir.path());
+      let (refused, text_row) = landing_with_text(2);
+      store.set_raw_row(&text_row, Some(b"damaged"));
+      let flushes = store.log_sync_barriers();
+      let others = [landing_with_text(1).0, landing_with_text(3).0];
+      let [first, third] = others;
+      let group = vec![first, refused, third, Request::Sync, landing(4)];
+      let mut answers = Script::of(group).serve(&mut store);
+      assert_eq!(store.log_sync_barriers() - flushes, 1);
+      assert!(matches!(answers.remove(1), Err(StoreError::BadRow)));
+      assert!(matches!(answers.remove(2), Ok(Reply::Count(_))));
+      let sequences: Vec<u64> = answers
+        .iter()
+        .map(|answer| located(answer).header.sequence)
+        .collect();
+      assert_eq!(sequences, vec![1, 3, 4]);
+      assert_eq!(listed(&mut store), vec![1, 3, 4]);
+
+      located(&Script::of(vec![landing(5)]).serve(&mut store)[0]);
+      assert_eq!(listed(&mut store), vec![1, 3, 4, 5]);
+      assert!(matches!(store.checkpoint(), Err(StoreError::BadRow)));
+
+      if repaired {
+        store.set_raw_row(&text_row, None);
+        store.sync().unwrap();
+        assert_eq!(listed(&mut store), vec![1, 2, 3, 4, 5]);
+        finish_store(&mut store, "test").unwrap();
+      }
+      drop(store);
+      let mut reopened = open_store(dir.path());
+      assert_eq!(listed(&mut reopened), vec![1, 2, 3, 4, 5]);
+      reopened.scrub().unwrap();
+    }
   }
 }

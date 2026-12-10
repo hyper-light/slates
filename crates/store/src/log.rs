@@ -526,6 +526,40 @@ impl fmt::Display for LogError {
   }
 }
 
+impl LogError {
+  /// This refusal for another asker it is also owed (every landing of a group whose shared flush
+  /// failed).
+  pub(crate) fn again(&self) -> Self {
+    match self {
+      Self::Disk(error) => Self::Disk(disk_error_again(error)),
+      Self::OutOfOrder(what) => Self::OutOfOrder(what),
+      Self::TooLarge => Self::TooLarge,
+      Self::Corrupt(what) => Self::Corrupt(what),
+      Self::UnsupportedFormat(found) => Self::UnsupportedFormat(*found),
+    }
+  }
+}
+
+/// `error` made again: the OS's own error, which `std` does not let be cloned, from its number, or
+/// from its kind and words where it has none.
+pub(crate) fn disk_error_again(error: &DiskError) -> DiskError {
+  match error {
+    DiskError::Io { op, path, source } => DiskError::Io {
+      op,
+      path: path.clone(),
+      source: source.raw_os_error().map_or_else(
+        || std::io::Error::new(source.kind(), source.to_string()),
+        std::io::Error::from_raw_os_error,
+      ),
+    },
+    other => DiskError::Io {
+      op: "block file",
+      path: std::path::PathBuf::new(),
+      source: std::io::Error::other(other.to_string()),
+    },
+  }
+}
+
 /// Result of inspecting the leading bytes of a non-empty store changeset log.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SealPreamble {
@@ -588,6 +622,29 @@ struct AbandonedTail {
   chain: RecordChain,
   first_kind: SectionKind,
 }
+
+impl AbandonedTail {
+  /// The tail that lets the committed record `located` go. Its first section's kind is not kept: a
+  /// recovery stops at the open head whatever kind it names.
+  fn of_committed(located: &Located) -> Self {
+    let mut header = located.header;
+    header.sections = header.sections.max(1);
+    Self {
+      start: located.offset,
+      header,
+      chain: RecordChain {
+        durable_end_at_write: located.durable_end_at_write,
+        prev_identity_prefix: located.prev_identity_prefix,
+      },
+      first_kind: SectionKind::Payload,
+    }
+  }
+}
+
+/// Where the log stood before a commit group's first record ([`ChangesetLog::group_start`]): what a
+/// failed shared flush returns it to ([`ChangesetLog::abandon_group`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GroupStart(SyncState);
 
 /// Authenticated boundary facts of the last durable record ending at `offset`, persisted by
 /// [`crate::store::Store`] in its `A` anchor row and handed to
@@ -716,6 +773,10 @@ pub struct ChangesetLog<F: BlockFile> {
   /// The record being appended, if one is: its state lives here, not in a borrow, so a record appended a slice at a
   /// time over many requests leaves the log readable between them (the owner's sliced landing).
   open: Option<OpenRecord>,
+  /// How many of the next [`ChangesetLog::sync`] barriers refuse as a failed flush does, once their
+  /// records have reached the device: the one fault a real file will not show a test.
+  #[cfg(test)]
+  failing_syncs: u32,
   /// The nanoseconds its reads of committed records have taken, all told ([`ChangesetLog::read_ns`]): the disk's share
   /// of a store request's service (goal 93, main's order of 2026-11-25: a clone's store wait split by part).
   read_ns: core::cell::Cell<u64>,
@@ -861,8 +922,32 @@ impl<F: BlockFile> ChangesetLog<F> {
       skipped: progress.skipped,
       budget_exhausted: progress.budget_exhausted,
       open: None,
+      #[cfg(test)]
+      failing_syncs: 0,
       read_ns: core::cell::Cell::new(0),
     })
+  }
+
+  /// Makes the next `count` barriers of [`Self::sync`] over buffered records refuse after the
+  /// device took them.
+  #[cfg(test)]
+  pub(crate) fn fail_next_syncs(&mut self, count: u32) {
+    self.failing_syncs = count;
+  }
+
+  /// [`BlockFile::sync_data`] for the records a [`Self::sync`] covers.
+  fn flush_buffered(&mut self) -> Result<(), DiskError> {
+    self.file.sync_data()?;
+    #[cfg(test)]
+    if let Some(left) = self.failing_syncs.checked_sub(1) {
+      self.failing_syncs = left;
+      return Err(DiskError::Io {
+        op: "sync_data",
+        path: std::path::PathBuf::from("injected"),
+        source: std::io::Error::from(std::io::ErrorKind::Other),
+      });
+    }
+    Ok(())
   }
 
   /// The 32-byte seal this log authenticates its records with.
@@ -1259,6 +1344,52 @@ impl<F: BlockFile> ChangesetLog<F> {
     }
   }
 
+  /// Where the log stands before the first record of a commit group is opened.
+  pub(crate) fn group_start(&self) -> GroupStart {
+    GroupStart(self.sync_state)
+  }
+
+  /// Lets every record committed since `start` go, the flush they shared having failed. Their
+  /// landers are refused, so none may ever be read back: not by a later [`Self::sync`], not by the
+  /// store's closing one, and not by a recovery of whatever part of them the flush did write.
+  ///
+  /// The log ends where it did at `start`, and records buffered before the group await a retry as
+  /// the failed flush left them ([`SyncState::SyncFailed`]). `first`, the group's first record, is
+  /// reopened as the unwritten tail, at which a recovery stops, and that marker is flushed alone at
+  /// once: a failed flush may have carried the records to the device (Rebello et al., ATC 2020), so
+  /// a power cut before the marker is durable would bring them back. The group's whole range is
+  /// then stale ([`TailState::Stale`]), zeroed durably before the next append.
+  ///
+  /// A refusal here is logged, not returned: the landers are owed the flush's own, and the next
+  /// append or sync writes the marker or the zeros again before anything else.
+  pub(crate) fn abandon_group(&mut self, start: GroupStart, first: &Located) {
+    let tail = AbandonedTail::of_committed(first);
+    self.tail_state = TailState::Stale {
+      tail_end: self.buffered_end(),
+    };
+    self.sync_state = match start.0 {
+      SyncState::Synced => SyncState::Synced,
+      SyncState::Buffered { end, last_anchor }
+      | SyncState::SyncFailed {
+        end, last_anchor, ..
+      } => SyncState::SyncFailed {
+        end,
+        last_anchor,
+        abandoned_tail: Some(tail),
+      },
+    };
+    let marked = self
+      .write_abandoned_tail(tail)
+      .and_then(|()| Ok(self.file.sync_data()?));
+    match marked {
+      Ok(()) => self.sync_barriers = self.sync_barriers.saturating_add(1),
+      Err(error) => slates_machine::log_line!(
+        "slates-store: a refused commit group at offset {} is not yet neutralized on the device ({error})",
+        tail.start
+      ),
+    }
+  }
+
   /// Executes one durable flush barrier (`sync_data`: `F_FULLFSYNC` on macOS, `fdatasync` on
   /// Linux, `FlushFileBuffers` on Windows) covering every buffered record written since the last
   /// barrier, advancing [`ChangesetLog::durable_end`] (`end`) to [`ChangesetLog::buffered_end`]
@@ -1300,7 +1431,7 @@ impl<F: BlockFile> ChangesetLog<F> {
         (end, last_anchor, abandoned_tail)
       }
     };
-    if let Err(error) = self.file.sync_data() {
+    if let Err(error) = self.flush_buffered() {
       self.sync_state = SyncState::SyncFailed {
         end: target_end,
         last_anchor: target_anchor,
