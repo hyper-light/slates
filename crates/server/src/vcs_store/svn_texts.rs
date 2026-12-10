@@ -2656,7 +2656,7 @@ struct ScannedResidentTexts {
 enum RawPlanOutcome {
   /// Exact raw span plan succeeded alongside `base_reader_reused` (`0` or `1`).
   Planned {
-    plan: slates_store::verify::RawTextPlan,
+    plan: Box<slates_store::verify::RawTextPlan>,
     base_reader_reused: u64,
   },
   /// Daemon-wide `FdPermit` pool is currently saturated; caller degrades cleanly to batched
@@ -2828,22 +2828,22 @@ async fn plan_raw_with_reader_reuse(
   if need_reader {
     install_plan_reader(active_readers, &plan.seal, plan.reader, base_permit.take());
     return Ok(RawPlanOutcome::Planned {
-      plan: slates_store::verify::RawTextPlan {
+      plan: Box::new(slates_store::verify::RawTextPlan {
         reader: None,
         ..plan
-      },
+      }),
       base_reader_reused: 0,
     });
   }
   if plan.spans.is_empty() {
     return Ok(RawPlanOutcome::Planned {
-      plan,
+      plan: Box::new(plan),
       base_reader_reused: 0,
     });
   }
   if active_readers.seal() == Some(plan.seal) {
     return Ok(RawPlanOutcome::Planned {
-      plan,
+      plan: Box::new(plan),
       base_reader_reused: 1,
     });
   }
@@ -2871,10 +2871,10 @@ async fn reacquire_after_seal_rotation(
     fresh_permit,
   );
   Ok(RawPlanOutcome::Planned {
-    plan: slates_store::verify::RawTextPlan {
+    plan: Box::new(slates_store::verify::RawTextPlan {
       reader: None,
       ..fresh_plan
-    },
+    }),
     base_reader_reused: 0,
   })
 }
