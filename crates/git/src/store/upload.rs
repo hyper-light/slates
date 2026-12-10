@@ -245,6 +245,9 @@ pub struct UploadCounters {
   /// Cold-clone `Away` packfile windows streamed via BLAKE3-verified `DirectPack` bypass without
   /// inserting into `ContentStore` (Path A non-vacuity).
   pub direct_pack_bypass_windows: u64,
+  /// `partition_point` window-boundary jumps executed inside [`Upload::collect_loose_upcoming`]
+  /// during Path B look-ahead prefetch (W13.2-A3a non-vacuity).
+  pub path_b_window_jumps: u64,
 }
 
 /// What the loose stage does with an object's pushed entry (A-859).
@@ -742,6 +745,9 @@ pub struct Upload<A> {
   /// Sticky integrity refusal set when driver read-through of a `DirectPack` `Away` window fails
   /// BLAKE3 verification; forces immediate `StoreRefused::FragmentUnreadable`.
   direct_rejected: bool,
+  /// Cumulative `partition_point` window-boundary jumps executed in `collect_loose_upcoming`
+  /// (`&self` read-ahead path, mirrored into [`UploadCounters::path_b_window_jumps`]).
+  path_b_window_jumps: core::cell::Cell<u64>,
   counters: UploadCounters,
 }
 
@@ -918,13 +924,16 @@ impl<A: Answered> Upload<A> {
       pending: None,
       direct_windows: VecDeque::new(),
       direct_rejected: false,
+      path_b_window_jumps: core::cell::Cell::new(0),
       counters: UploadCounters::default(),
     }
   }
 
   /// What the stream did.
   pub fn counters(&self) -> UploadCounters {
-    self.counters
+    let mut counters = self.counters;
+    counters.path_b_window_jumps = self.path_b_window_jumps.get();
+    counters
   }
 
   /// Returns the current `Stage::DirectPack` cursor while pack bytes remain, allowing the driver
@@ -1079,19 +1088,21 @@ impl<A: Answered> Upload<A> {
     if out.len() < max_windows
       && let Stage::Loose { from } = self.stage
     {
-      self.collect_loose_upcoming(store, from, (window, max_windows), (&mut seen, &mut out));
+      self.collect_loose_upcoming(store, from, (window, max_windows), (&seen, &mut out));
     }
     out
   }
 
-  /// Scans up to one window of `self.order` entries starting at `from` to gather upcoming distinct
-  /// pack windows for Path B pipelined prefetch without touching non-selected blob windows.
+  /// Scans up to one window of `self.order` entries starting at `from` using O(log N)
+  /// `partition_point` window-boundary jumping to gather upcoming distinct pack windows for
+  /// advisory Path B pipelined prefetch without per-entry `loose_at` lookups or linear `seen`
+  /// scans (W13.2-A3a).
   fn collect_loose_upcoming(
     &self,
     store: &ContentStore,
     from: u64,
     (window, max_windows): (u64, usize),
-    (seen, out): (&mut Vec<(ContentId, u64)>, &mut Vec<packed::Waited>),
+    (prefix_seen, out): (&[(ContentId, u64)], &mut Vec<packed::Waited>),
   ) {
     let Ok(start_idx) = usize::try_from(from) else {
       return;
@@ -1100,26 +1111,18 @@ impl<A: Answered> Upload<A> {
     let Some(slice) = self.order.get(start_idx..) else {
       return;
     };
-    for entry in slice.iter().take(scan_cap) {
-      if out.len() >= max_windows {
-        break;
-      }
-      if entry.pack == WHOLE_PACK_ORDINAL || self.loose_at.contains(entry.position) {
-        continue;
-      }
-      let Some(&(pack, len)) = usize::try_from(entry.pack)
-        .ok()
-        .and_then(|idx| self.pack_lens.get(idx))
-      else {
-        continue;
-      };
-      let end = entry.offset.saturating_add(entry.raw_len.max(1)).min(len);
-      push_span_windows(
-        (pack, len),
-        (entry.offset, end),
-        (window, max_windows),
-        (seen, out),
-      );
+    let bounded = slice.get(..slice.len().min(scan_cap)).unwrap_or(slice);
+    let jumps = collect_loose_upcoming_in_slice(
+      bounded,
+      &self.pack_lens,
+      (window, max_windows),
+      (prefix_seen, out),
+      || {},
+    );
+    if jumps > 0 {
+      self
+        .path_b_window_jumps
+        .set(self.path_b_window_jumps.get().saturating_add(jumps));
     }
   }
 
@@ -3981,6 +3984,182 @@ fn push_span_windows(
   }
 }
 
+/// Resolves `(pack, len)` for a `u32` pack ordinal from `pack_lens`.
+fn pack_lens_at(pack_lens: &[(ContentId, u64)], pack_ord: u32) -> Option<(ContentId, u64)> {
+  usize::try_from(pack_ord)
+    .ok()
+    .and_then(|idx| pack_lens.get(idx).copied())
+}
+
+/// Advances past all leading entries belonging to `pack_ord` via `partition_point`, returning at
+/// least `1` so every step makes strict progress.
+fn skip_pack_ordinal(rest: &[OrderedEntry], pack_ord: u32, on_cmp: &mut impl FnMut()) -> usize {
+  rest
+    .partition_point(|entry| {
+      on_cmp();
+      entry.pack == pack_ord
+    })
+    .max(1)
+}
+
+/// Whether `prev` lies in `pack_ord`, begins strictly before `boundary`, and extends strictly
+/// across `boundary` within pack byte length `len`.
+fn spans_window_boundary(prev: &OrderedEntry, pack_ord: u32, len: u64, boundary: u64) -> bool {
+  prev.pack == pack_ord
+    && prev.offset < boundary
+    && prev.offset.saturating_add(prev.raw_len.max(1)).min(len) > boundary
+}
+
+/// Whether `(pack, index)` was already emitted as `last_seen` or inside `prefix_seen`.
+fn is_loose_window_seen(
+  prefix_seen: &[(ContentId, u64)],
+  last_seen: Option<(ContentId, u64)>,
+  key: (ContentId, u64),
+) -> bool {
+  last_seen == Some(key) || prefix_seen.contains(&key)
+}
+
+/// Appends distinct window starts covering `[from, to)` within `(pack, len)` into `out` up to
+/// `max_windows` using O(1) `last_seen` tracking plus `prefix_seen` from prior `Checking`/`Copy`
+/// spans, returning the highest window index covered when `[from, to)` is non-empty inside `len`.
+fn push_loose_span_windows(
+  (pack, len): (ContentId, u64),
+  (from, to): (u64, u64),
+  (window, max_windows): (u64, usize),
+  prefix_seen: &[(ContentId, u64)],
+  last_seen: &mut Option<(ContentId, u64)>,
+  out: &mut Vec<packed::Waited>,
+) -> Option<u64> {
+  if from >= to || from >= len || out.len() >= max_windows {
+    return None;
+  }
+  let end = to.min(len);
+  let first_idx = from.checked_div(window).unwrap_or(0);
+  let last_idx = end.saturating_sub(1).checked_div(window).unwrap_or(0);
+  for index in first_idx..=last_idx {
+    if out.len() >= max_windows {
+      break;
+    }
+    let key = (pack, index);
+    if is_loose_window_seen(prefix_seen, *last_seen, key) {
+      *last_seen = Some(key);
+      continue;
+    }
+    let offset = index.saturating_mul(window);
+    if offset >= len {
+      break;
+    }
+    *last_seen = Some(key);
+    out.push(packed::Waited { pack, len, offset });
+  }
+  Some(last_idx)
+}
+
+/// Computes the entry advance from `rest[0]` in `pack_ord` after covering through window
+/// `last_idx`, jumping directly to `next_win_start` via `partition_point` and stepping back one
+/// entry if `rest[jump - 1]` spans across `next_win_start`. Always returns `>= 1`.
+fn next_loose_entry_step(
+  rest: &[OrderedEntry],
+  (pack_ord, len): (u32, u64),
+  last_idx: Option<u64>,
+  window: u64,
+  on_cmp: &mut impl FnMut(),
+) -> usize {
+  let next_win_start = last_idx
+    .and_then(|idx| idx.checked_add(1))
+    .and_then(|next| next.checked_mul(window))
+    .filter(|&start| start < len);
+  let Some(boundary) = next_win_start else {
+    return skip_pack_ordinal(rest, pack_ord, on_cmp);
+  };
+  let jump = rest.partition_point(|entry| {
+    on_cmp();
+    entry.pack == pack_ord && entry.offset < boundary
+  });
+  let prior_idx = jump.saturating_sub(1);
+  if jump > 1
+    && rest
+      .get(prior_idx)
+      .is_some_and(|prev| spans_window_boundary(prev, pack_ord, len, boundary))
+  {
+    return prior_idx;
+  }
+  jump.max(1)
+}
+
+/// Processes `rest[0]` and returns `Some(step)` (`>= 1`) when another `partition_point` jump was
+/// taken, or `None` once `out` reaches `max_windows`.
+fn step_loose_upcoming_entry(
+  rest: &[OrderedEntry],
+  entry: &OrderedEntry,
+  pack_lens: &[(ContentId, u64)],
+  (window, max_windows): (u64, usize),
+  (prefix_seen, last_seen, out): (
+    &[(ContentId, u64)],
+    &mut Option<(ContentId, u64)>,
+    &mut Vec<packed::Waited>,
+  ),
+  on_cmp: &mut impl FnMut(),
+) -> Option<usize> {
+  let Some((pack, len)) = pack_lens_at(pack_lens, entry.pack) else {
+    return Some(skip_pack_ordinal(rest, entry.pack, on_cmp));
+  };
+  let end = entry.offset.saturating_add(entry.raw_len.max(1)).min(len);
+  let last_idx = push_loose_span_windows(
+    (pack, len),
+    (entry.offset, end),
+    (window, max_windows),
+    prefix_seen,
+    last_seen,
+    out,
+  );
+  if out.len() >= max_windows {
+    return None;
+  }
+  Some(next_loose_entry_step(
+    rest,
+    (entry.pack, len),
+    last_idx,
+    window,
+    on_cmp,
+  ))
+}
+
+/// Scans a `scan_cap`-bounded sorted [`OrderedEntry`] slice using O(log N) window-boundary jumps
+/// via `partition_point`, returning the number of jumps executed.
+fn collect_loose_upcoming_in_slice(
+  bounded: &[OrderedEntry],
+  pack_lens: &[(ContentId, u64)],
+  (window, max_windows): (u64, usize),
+  (prefix_seen, out): (&[(ContentId, u64)], &mut Vec<packed::Waited>),
+  mut on_cmp: impl FnMut(),
+) -> u64 {
+  let mut jumps = 0_u64;
+  let mut last_seen = prefix_seen.last().copied();
+  let mut rest = bounded;
+  while out.len() < max_windows {
+    let Some(entry) = rest.first() else {
+      break;
+    };
+    if entry.pack == WHOLE_PACK_ORDINAL {
+      break;
+    }
+    let Some(step) = step_loose_upcoming_entry(
+      rest,
+      entry,
+      pack_lens,
+      (window, max_windows),
+      (prefix_seen, &mut last_seen, out),
+      &mut on_cmp,
+    ) else {
+      break;
+    };
+    jumps = jumps.saturating_add(1);
+    rest = rest.get(step..).unwrap_or(&[]);
+  }
+  jumps
+}
+
 fn to_u64(len: usize) -> u64 {
   u64::try_from(len).unwrap_or(u64::MAX)
 }
@@ -4971,5 +5150,318 @@ mod w12d_direct_pack_tests {
         "wanted={wanted} total={total}"
       );
     }
+  }
+
+  /// Independent linear reference oracle for [`collect_loose_upcoming_in_slice`] matching the
+  /// pre-W13.2-A3a linear scan over `bounded` (with `loose_at` excluded for advisory read-ahead).
+  fn linear_loose_upcoming_oracle(
+    bounded: &[OrderedEntry],
+    pack_lens: &[(ContentId, u64)],
+    (window, max_windows): (u64, usize),
+    prefix_seen: &[(ContentId, u64)],
+  ) -> Vec<packed::Waited> {
+    let mut seen = prefix_seen.to_vec();
+    let mut out = Vec::with_capacity(max_windows);
+    for entry in bounded {
+      if out.len() >= max_windows {
+        break;
+      }
+      if entry.pack == WHOLE_PACK_ORDINAL {
+        continue;
+      }
+      let Some((pack, len)) = pack_lens_at(pack_lens, entry.pack) else {
+        continue;
+      };
+      let end = entry.offset.saturating_add(entry.raw_len.max(1)).min(len);
+      push_span_windows(
+        (pack, len),
+        (entry.offset, end),
+        (window, max_windows),
+        (&mut seen, &mut out),
+      );
+    }
+    out
+  }
+
+  /// Deterministic splitmix64 PRNG step for seeded random pack generation.
+  fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+  }
+
+  /// Builds one synthetic [`OrderedEntry`] at `(pack, offset, raw_len, position)`.
+  fn synth_ordered_entry(pack: u32, offset: u64, raw_len: u64, position: u64) -> OrderedEntry {
+    OrderedEntry {
+      pack,
+      offset,
+      position,
+      kind: Kind::Blob,
+      obj_len: raw_len,
+      raw_len,
+      crc: 0,
+      base_plus_one: 0,
+    }
+  }
+
+  /// Picks a synthetic gap before the next entry inside a random pack fixture.
+  fn random_entry_gap(rng: &mut u64, off: u64, window: u64) -> u64 {
+    match splitmix64(rng) % 5 {
+      0 => 0,
+      1 => splitmix64(rng) % 8,
+      2 => splitmix64(rng) % window,
+      3 => window.saturating_sub(off % window).saturating_sub(1),
+      _ => (splitmix64(rng) % 3).saturating_mul(window),
+    }
+  }
+
+  /// Picks a synthetic `raw_len` covering zero-length, short, and multi-window-spanning entries.
+  fn random_entry_raw_len(rng: &mut u64, window: u64) -> u64 {
+    match splitmix64(rng) % 6 {
+      0 => 0,
+      1 => 1,
+      2 => 1 + (splitmix64(rng) % 12),
+      3 => window.saturating_add(splitmix64(rng) % window),
+      4 => window.saturating_mul(2).saturating_add(7),
+      _ => 1 + (splitmix64(rng) % (window / 2).max(1)),
+    }
+  }
+
+  /// Generates one pack's sorted non-overlapping [`OrderedEntry`] records into `entries`.
+  fn gen_one_random_pack(
+    rng: &mut u64,
+    pack_ord: u32,
+    window: u64,
+    pos: &mut u64,
+    entries: &mut Vec<OrderedEntry>,
+  ) -> (ContentId, u64) {
+    let mut id_bytes = [0_u8; 32];
+    id_bytes[0] = u8::try_from(pack_ord + 1).unwrap();
+    let pack_id = ContentId(id_bytes);
+    let mut off = (splitmix64(rng) % window).min(32);
+    let count = usize::try_from(splitmix64(rng) % 36).unwrap();
+    for _ in 0..count {
+      off = off.saturating_add(random_entry_gap(rng, off, window));
+      let raw_len = random_entry_raw_len(rng, window);
+      entries.push(synth_ordered_entry(pack_ord, off, raw_len, *pos));
+      *pos = pos.saturating_add(1);
+      off = off.saturating_add(raw_len.max(1));
+    }
+    let extra_tail = if splitmix64(rng) % 4 == 0 { 0 } else { 19 };
+    (pack_id, off.saturating_add(extra_tail))
+  }
+
+  /// One generated deterministic multi-pack fixture for the `collect_loose_upcoming` oracle.
+  struct RandomPackCase {
+    entries: Vec<OrderedEntry>,
+    pack_lens: Vec<(ContentId, u64)>,
+    prefix_seen: Vec<(ContentId, u64)>,
+    window: u64,
+    max_windows: usize,
+    scan_cap: usize,
+  }
+
+  /// Generates one deterministic non-overlapping multi-pack [`OrderedEntry`] fixture with
+  /// boundary-spanning entries, gaps, optional `WHOLE_PACK_ORDINAL` tail, and `prefix_seen`.
+  fn gen_random_pack_case(rng: &mut u64) -> RandomPackCase {
+    let windows = [16_u64, 64, 256, 4096];
+    let window = windows[usize::try_from(splitmix64(rng) % 4).unwrap()];
+    let pack_count = u32::try_from(1 + (splitmix64(rng) % 3)).unwrap();
+    let mut pack_lens = Vec::with_capacity(usize::try_from(pack_count).unwrap());
+    let mut entries = Vec::new();
+    let mut pos = 0_u64;
+    for p in 0..pack_count {
+      pack_lens.push(gen_one_random_pack(rng, p, window, &mut pos, &mut entries));
+    }
+    let whole_count = usize::try_from(splitmix64(rng) % 5).unwrap();
+    for _ in 0..whole_count {
+      entries.push(synth_ordered_entry(WHOLE_PACK_ORDINAL, pos, 0, pos));
+      pos = pos.saturating_add(1);
+    }
+    entries.sort_unstable();
+    let mut prefix_seen = Vec::new();
+    if splitmix64(rng) % 3 == 0
+      && let Some(&(pack_id, len)) = pack_lens.first()
+      && len > 0
+    {
+      let max_win = len.saturating_sub(1) / window;
+      prefix_seen.push((pack_id, splitmix64(rng) % max_win.saturating_add(1)));
+    }
+    let max_windows = usize::try_from(splitmix64(rng) % 9).unwrap();
+    let scan_cap = usize::try_from(1 + (splitmix64(rng) % 64)).unwrap();
+    RandomPackCase {
+      entries,
+      pack_lens,
+      prefix_seen,
+      window,
+      max_windows,
+      scan_cap,
+    }
+  }
+
+  /// Exercises explicit `u64::MAX`, exact `scan_cap` boundary-spanning, `offset >= len`, unknown
+  /// pack ordinal, and all-`WHOLE_PACK_ORDINAL` edge cases against the linear oracle.
+  fn assert_loose_upcoming_edge_cases() {
+    let pack_a = ContentId([0xA1; 32]);
+    let pack_b = ContentId([0xB2; 32]);
+    // (1) u64::MAX boundary with window=1 and window=65536 (must never spin or overflow).
+    for window in [1_u64, 65_536] {
+      let pack_lens = [(pack_a, u64::MAX), (pack_b, window.saturating_mul(4))];
+      let entries = vec![
+        synth_ordered_entry(0, u64::MAX - 20, 4, 0),
+        synth_ordered_entry(0, u64::MAX - 10, u64::MAX, 1),
+        synth_ordered_entry(0, u64::MAX, 10, 2),
+        synth_ordered_entry(1, 0, 8, 3),
+        synth_ordered_entry(WHOLE_PACK_ORDINAL, 4, 0, 4),
+      ];
+      let mut got = Vec::new();
+      let jumps =
+        collect_loose_upcoming_in_slice(&entries, &pack_lens, (window, 8), (&[], &mut got), || {});
+      let expected = linear_loose_upcoming_oracle(&entries, &pack_lens, (window, 8), &[]);
+      assert_eq!(got, expected, "u64::MAX case window={window}");
+      assert!(jumps > 0, "u64::MAX case must advance via jumps");
+    }
+    // (2) Boundary-spanning entry sitting right at index `scan_cap - 1` vs `scan_cap`.
+    let window = 100_u64;
+    let pack_lens = [(pack_a, 1_000)];
+    let entries = vec![
+      synth_ordered_entry(0, 0, 10, 0),
+      synth_ordered_entry(0, 20, 10, 1),
+      synth_ordered_entry(0, 80, 40, 2), // spans [80, 120) across boundary 100
+      synth_ordered_entry(0, 250, 10, 3),
+    ];
+    for scan_cap in [2_usize, 3, 4] {
+      let bounded = &entries[..scan_cap];
+      let mut got = Vec::new();
+      let _ =
+        collect_loose_upcoming_in_slice(bounded, &pack_lens, (window, 4), (&[], &mut got), || {});
+      let expected = linear_loose_upcoming_oracle(bounded, &pack_lens, (window, 4), &[]);
+      assert_eq!(
+        got, expected,
+        "scan_cap={scan_cap} boundary-spanning parity"
+      );
+    }
+    // (3) Unknown pack ordinal + all-WHOLE_PACK_ORDINAL.
+    let odd_entries = vec![
+      synth_ordered_entry(99, 0, 10, 0),
+      synth_ordered_entry(99, 10, 10, 1),
+      synth_ordered_entry(WHOLE_PACK_ORDINAL, 2, 0, 2),
+    ];
+    let mut odd_got = Vec::new();
+    let _ = collect_loose_upcoming_in_slice(
+      &odd_entries,
+      &pack_lens,
+      (window, 4),
+      (&[], &mut odd_got),
+      || {},
+    );
+    assert!(odd_got.is_empty());
+  }
+
+  /// Exercises a realistic 4,681-entry `scan_cap` pack verifying O(log N) comparisons and real
+  /// `Upload::upcoming_pack_windows` + `UploadCounters::path_b_window_jumps > 0`.
+  fn assert_loose_upcoming_ologn_and_upload_counter() {
+    let window = 256_u64 << 10;
+    let store = ContentStore::new(1 << 20, usize::try_from(window).unwrap()).unwrap();
+    let scan_cap = order_entries(&store);
+    assert!(
+      scan_cap >= 1_000,
+      "256 KiB window holds thousands of entries"
+    );
+    let pack_id = ContentId([0xC3; 32]);
+    let mut entries = Vec::with_capacity(scan_cap);
+    let mut off = 12_u64;
+    for idx in 0..scan_cap {
+      // Pack ~1,170 small entries per 256 KiB window across ~4 windows, matching a745 profile.
+      let raw_len = 220_u64;
+      entries.push(synth_ordered_entry(0, off, raw_len, to_u64(idx)));
+      off = off.saturating_add(raw_len);
+    }
+    let pack_len = off.saturating_add(20);
+    let pack_lens = [(pack_id, pack_len)];
+    let max_windows = 6_usize;
+    let mut comparisons = 0_usize;
+    let mut got = Vec::new();
+    let jumps = collect_loose_upcoming_in_slice(
+      &entries,
+      &pack_lens,
+      (window, max_windows),
+      (&[], &mut got),
+      || {
+        comparisons = comparisons.saturating_add(1);
+      },
+    );
+    let expected = linear_loose_upcoming_oracle(&entries, &pack_lens, (window, max_windows), &[]);
+    assert_eq!(got, expected);
+    assert!(jumps > 0, "must record window jumps");
+    let log_bound = max_windows
+      .saturating_mul(2)
+      .saturating_mul(bits_of_len(scan_cap).max(1));
+    assert!(
+      comparisons <= log_bound && comparisons.saturating_mul(20) < scan_cap,
+      "expected O(log N) comparisons <= {log_bound} (<< {scan_cap}), got {comparisons}"
+    );
+
+    // End-to-end `Upload::upcoming_pack_windows` counter non-vacuity check.
+    let repo = Repository::new(ObjectFormat::Sha1);
+    let mut upload = Upload::new(
+      LooseAnswer {
+        objects: Positions::new(),
+      },
+      &repo,
+    );
+    upload.stopped_any = true;
+    upload.stage = Stage::Loose { from: 0 };
+    upload.order = entries;
+    upload.pack_lens = pack_lens.to_vec();
+    let upcoming = upload.upcoming_pack_windows(&store, max_windows);
+    assert_eq!(upcoming, expected);
+    assert_eq!(upload.counters().path_b_window_jumps, jumps);
+    assert!(upload.counters().path_b_window_jumps > 0);
+  }
+
+  /// W13.2-A3a: Do test `collect_loose_upcoming` across 20,000 seeded random multi-pack layouts
+  /// (covering `scan_cap`, boundary-spanning entries, `WHOLE_PACK_ORDINAL`, `prefix_seen`, and
+  /// `u64::MAX`) plus a realistic `4,681`-entry pack. Expect: 0/20,000 diffs against the linear
+  /// oracle, O(log N) comparisons, and `UploadCounters::path_b_window_jumps > 0`.
+  #[test]
+  fn collect_loose_upcoming_partition_point_matches_linear_oracle_including_scan_cap_boundary_spanning_and_whole_pack()
+   {
+    let mut rng = 0x51A7_E5A7_4500_0001_u64;
+    let mut total_jumps = 0_u64;
+    for case_idx in 0..20_000_usize {
+      let case = gen_random_pack_case(&mut rng);
+      let start = if case.entries.is_empty() {
+        0
+      } else {
+        usize::try_from(splitmix64(&mut rng) % to_u64(case.entries.len())).unwrap()
+      };
+      let slice = &case.entries[start..];
+      let bounded = &slice[..slice.len().min(case.scan_cap)];
+      let mut got = Vec::with_capacity(case.max_windows);
+      total_jumps = total_jumps.saturating_add(collect_loose_upcoming_in_slice(
+        bounded,
+        &case.pack_lens,
+        (case.window, case.max_windows),
+        (&case.prefix_seen, &mut got),
+        || {},
+      ));
+      let expected = linear_loose_upcoming_oracle(
+        bounded,
+        &case.pack_lens,
+        (case.window, case.max_windows),
+        &case.prefix_seen,
+      );
+      assert_eq!(
+        got, expected,
+        "diff at case {case_idx} window={} max_windows={} scan_cap={}",
+        case.window, case.max_windows, case.scan_cap
+      );
+    }
+    assert!(total_jumps > 0, "random oracle must exercise jumps");
+    assert_loose_upcoming_edge_cases();
+    assert_loose_upcoming_ologn_and_upload_counter();
   }
 }

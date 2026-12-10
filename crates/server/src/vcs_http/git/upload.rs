@@ -289,6 +289,24 @@ pub(crate) trait StoreLender {
     None
   }
 
+  /// Returns a sent `DirectPack` wire slab buffer back to `prefetch`'s bounded recycled slab pool
+  /// right after writing/capturing it so Waves `2..K` reuse already-faulted buffers without
+  /// per-wave `mmap`/`munmap` TLB shootdowns (W13.2-A3a). No-op by default.
+  fn return_direct_pack_slab(
+    &mut self,
+    _prefetch: &mut crate::vcs_store::upload::PackPrefetch,
+    _buf: Vec<u8>,
+  ) {
+  }
+
+  /// Releases any idle extra `DirectPack` wave FD permits held inside `prefetch` when a reply
+  /// goes overdue on a stalled TCP peer (W13.2-A3a). No-op by default.
+  fn release_idle_direct_pack_fds(
+    &mut self,
+    _prefetch: &mut crate::vcs_store::upload::PackPrefetch,
+  ) {
+  }
+
   /// Marks an active `DirectPack` pack source rejected after a parallel verified read failure so
   /// neither Path A nor Path B retries the rejected extent.
   fn reject_direct_pack(_pack: &mut <Self::Packs as PackSource>::Pack) {}
@@ -1011,6 +1029,7 @@ impl<L: StoreLender> Exchange for Upload<L> {
   /// bound so a slow or stalled peer never head-of-line blocks sibling fetches.
   fn reply_overdue(&mut self) {
     self.fetch_turn = None;
+    self.lender.release_idle_direct_pack_fds(&mut self.prefetch);
   }
 
   /// A write of the answer (A-859 part A / W12-D): feeds the unified Git pacing path on live
@@ -1128,10 +1147,7 @@ impl<L: StoreLender> Exchange for Upload<L> {
       return self.reply_cached_into(emit, Some(gone)).await;
     }
     if let Some(step) = self.try_direct_pack_slab(Some(gone), true).await? {
-      if !step.bytes.is_empty() {
-        emit(&step.bytes);
-      }
-      return Ok(step.more);
+      return Ok(self.emit_and_recycle_direct_slab(step, emit));
     }
     scratch.clear();
     let more = self.reply_live_answer(scratch, true).await?;
@@ -1773,6 +1789,48 @@ impl<L: StoreLender> Upload<L> {
     }
   }
 
+  /// Emits one pre-framed `DirectPack` wire slab to `emit`, releases its per-slab budget guard,
+  /// and returns its buffer to `prefetch`'s bounded recycled slab pool when more slabs follow.
+  fn emit_and_recycle_direct_slab(
+    &mut self,
+    mut step: DirectPackSlabStep,
+    emit: impl FnOnce(&[u8]),
+  ) -> bool {
+    if !step.bytes.is_empty() {
+      emit(&step.bytes);
+    }
+    let more = step.more;
+    let buf = core::mem::take(&mut step.bytes);
+    drop(step);
+    if more && !buf.is_empty() {
+      self.lender.return_direct_pack_slab(&mut self.prefetch, buf);
+    }
+    more
+  }
+
+  /// Appends or moves one pre-framed `DirectPack` wire slab into `out`, returning the buffer to
+  /// `prefetch`'s bounded recycled slab pool when `out` was already non-empty and more slabs
+  /// follow.
+  fn collect_and_recycle_direct_slab(
+    &mut self,
+    mut step: DirectPackSlabStep,
+    out: &mut Vec<u8>,
+  ) -> bool {
+    let more = step.more;
+    if out.is_empty() {
+      *out = core::mem::take(&mut step.bytes);
+      drop(step);
+      return more;
+    }
+    out.extend_from_slice(&step.bytes);
+    let buf = core::mem::take(&mut step.bytes);
+    drop(step);
+    if more && !buf.is_empty() {
+      self.lender.return_direct_pack_slab(&mut self.prefetch, buf);
+    }
+    more
+  }
+
   /// Runs one live owner-shard upload-pack reply turn, preferring the parallel verified
   /// `DirectPack` fast path when eligible and falling back seamlessly to `Answer::write_within`.
   async fn reply_live(
@@ -1781,13 +1839,8 @@ impl<L: StoreLender> Upload<L> {
     gone: Option<ClientGone<'_>>,
     strict_http_abort: bool,
   ) -> Result<bool, Failed> {
-    if let Some(mut step) = self.try_direct_pack_slab(gone, strict_http_abort).await? {
-      if out.is_empty() {
-        *out = core::mem::take(&mut step.bytes);
-      } else {
-        out.append(&mut step.bytes);
-      }
-      return Ok(step.more);
+    if let Some(step) = self.try_direct_pack_slab(gone, strict_http_abort).await? {
+      return Ok(self.collect_and_recycle_direct_slab(step, out));
     }
     self.reply_live_answer(out, strict_http_abort).await
   }
