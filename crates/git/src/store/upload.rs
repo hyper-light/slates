@@ -4058,10 +4058,10 @@ pub fn packed_repository(repository: &Repository) -> Option<PackedRepository> {
 }
 
 /// Whether reading `wanted` of `total` objects' rows costs less as one pass over every object row
-/// than as a lookup each: `wanted * ceil_log2(total) >= total` (R3).
+/// than as a lookup each: `wanted * ceil_log2(total).max(1) >= total` (R3).
 pub fn index_pass_pays(wanted: u64, total: u64) -> bool {
   let total = total.max(1);
-  let lookup = u64::from(u64::BITS.saturating_sub(total.leading_zeros())).max(1);
+  let lookup = u64::from(u64::BITS.saturating_sub(total.saturating_sub(1).leading_zeros())).max(1);
   wanted.saturating_mul(lookup) >= total
 }
 
@@ -4938,5 +4938,38 @@ mod w12d_direct_pack_tests {
     assert_put_sampling_slices_tiny_blobs();
     assert_sample_unit_slices_tiny_blobs();
     assert_upload_sampling_abort_releases_hold();
+  }
+
+  /// Do: evaluate [`index_pass_pays`] across powers of two, non-powers of two, and edge counts.
+  /// Expect: exact `wanted * ceil_log2(total.max(1)).max(1) >= total.max(1)` crossover.
+  #[test]
+  fn index_pass_pays_matches_ceil_log2_crossover() {
+    let cases = [
+      (0, 0, false),
+      (1, 0, true),
+      (0, 1, false),
+      (1, 1, true),
+      (1, 2, false),
+      (2, 2, true),
+      (1, 3, false),
+      (2, 3, true),
+      (1, 4, false),
+      (2, 4, true),
+      (2, 8, false),
+      (3, 8, true),
+      (2, 9, false),
+      (3, 9, true),
+      (3, 16, false),
+      (4, 16, true),
+      (1, 2_002, false),
+      (u64::MAX, u64::MAX, true),
+    ];
+    for (wanted, total, expected) in cases {
+      assert_eq!(
+        index_pass_pays(wanted, total),
+        expected,
+        "wanted={wanted} total={total}"
+      );
+    }
   }
 }

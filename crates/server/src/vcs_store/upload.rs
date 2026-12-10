@@ -660,7 +660,7 @@ fn shard_prefetch_params(already_held: u64) -> Option<(usize, usize)> {
   crate::state::with_state(|state| {
     let content = state.vcs_stores.content()?;
     let window_bytes = content.window();
-    let room = state.store.budget.admittable().saturating_add(already_held);
+    let room = state.store.admittable().saturating_add(already_held);
     let depth = prefetch_pipeline_depth(state.config.copy_slice_bytes(), window_bytes, room);
     Some((window_bytes, depth))
   })
@@ -2347,7 +2347,7 @@ impl DirectPackParallel {
   /// by live `admittable`) so wave `N` sending + wave `N+1` reading never double-exceed
   /// `ShardBudget` (R3, anchored to `bulk_pool::INBOX_SLOTS`).
   fn half_wave_budget_cap(&self) -> u64 {
-    let admittable = crate::state::with_state(|state| state.store.budget.admittable()).unwrap_or(0);
+    let admittable = crate::state::with_state(|state| state.store.admittable()).unwrap_or(0);
     let total_room = admittable.saturating_add(self.ready_held_bytes());
     derived_wave_budget_cap(total_room).get().min(admittable)
   }
@@ -2398,8 +2398,7 @@ impl DirectPackParallel {
       let needed = meta_bytes
         .saturating_add(first_cost)
         .saturating_add(to_u64(self.pending_head.len()));
-      let admittable =
-        crate::state::with_state(|state| state.store.budget.admittable()).unwrap_or(0);
+      let admittable = crate::state::with_state(|state| state.store.admittable()).unwrap_or(0);
       if needed > admittable {
         return Err(DirectStepError::FallbackPreEmit);
       }
@@ -2449,8 +2448,7 @@ impl DirectPackParallel {
       let needed = inline_bytes
         .saturating_add(to_u64(self.pending_head.len()))
         .saturating_add(to_u64(first_wire));
-      let admittable =
-        crate::state::with_state(|state| state.store.budget.admittable()).unwrap_or(0);
+      let admittable = crate::state::with_state(|state| state.store.admittable()).unwrap_or(0);
       if needed > admittable {
         return Err(DirectStepError::FallbackPreEmit);
       }
@@ -2467,7 +2465,7 @@ impl DirectPackParallel {
   }
 
   /// Chooses the bounded raw slice length (`<= window_bytes`) for the next staged inline slab,
-  /// shrinking down to live `ShardBudget::admittable()` on Wave 2+ under tight memory.
+  /// shrinking down to live `Store::admittable()` on Wave 2+ under tight memory.
   fn next_inline_slab_raw(&self, remaining: u64) -> usize {
     let base_cap = usize::try_from(remaining)
       .unwrap_or(self.window_bytes)
@@ -2475,7 +2473,7 @@ impl DirectPackParallel {
     if !self.emitted_any {
       return base_cap;
     }
-    let admittable = crate::state::with_state(|state| state.store.budget.admittable()).unwrap_or(0);
+    let admittable = crate::state::with_state(|state| state.store.admittable()).unwrap_or(0);
     if estimate_extent_wave_cost(base_cap, self.band_packet_cap) <= admittable {
       return base_cap;
     }
@@ -2618,7 +2616,7 @@ impl DirectPackParallel {
     self.reader = None;
     self.plan_budget = super::parallel_read::ShardBudgetGuard::empty();
     self.next_plan_offset = rewind_offset;
-    let admittable = crate::state::with_state(|state| state.store.budget.admittable()).unwrap_or(0);
+    let admittable = crate::state::with_state(|state| state.store.admittable()).unwrap_or(0);
     let piece = slates_store::store::PIECE_BYTES.max(1);
     let upper = self
       .max_extent_bytes
@@ -3327,7 +3325,7 @@ fn resolve_direct_pack_start(
     let disk = state.vcs_disk.clone()?;
     let content = state.vcs_stores.content()?;
     let identity = content.object_identity(&cursor.pack);
-    Some((disk, identity.0, state.store.budget.admittable()))
+    Some((disk, identity.0, state.store.admittable()))
   })
   .flatten()?;
   let workers = crate::bulk_pool::worker_count();
@@ -7013,7 +7011,7 @@ pub(crate) mod w12d_tests {
         let win_size =
           crate::state::with_state(|s| s.vcs_stores.content().unwrap().window()).unwrap();
         let tight_hold = crate::state::with_state(|s| {
-          let avail = s.store.budget.admittable();
+          let avail = s.store.admittable();
           let keep = to_u64(win_size).saturating_add(to_u64(win_size) / 2);
           let take = avail.saturating_sub(keep);
           let _ = s.store.grow(take);
@@ -8002,13 +8000,13 @@ pub(crate) mod w12d_tests {
     crate::state::with_state(|s| s.refusals.get(name).copied().unwrap_or(0)).unwrap()
   }
 
-  /// Unreserved `ShardBudget` capacity (`admittable + retained`): invariant to concurrent
-  /// background `vcs_stores` retention charges (`git_derive::derive_behind`, `index_upkeep`) while
-  /// still catching any 1-byte `ShardBudgetGuard`, `InFlightBatchGuard`, or request-charge leak.
+  /// Unreserved `Store` capacity (`admittable + retained`): invariant to pool extent claims and
+  /// concurrent background `vcs_stores` retention charges (`git_derive::derive_behind`,
+  /// `index_upkeep`) while still catching any 1-byte `ShardBudgetGuard`, `InFlightBatchGuard`, or
+  /// request-charge leak.
   fn shard_unreserved_budget() -> u64 {
     crate::state::with_state(|s| {
       s.store
-        .budget
         .admittable()
         .saturating_add(s.store.budget.retained())
     })
@@ -8178,7 +8176,7 @@ pub(crate) mod w12d_tests {
         let fixed2 = HttpExchange::fixed_reply_len(&ex2).expect("local fallback fixed_len");
         let tight_hold = crate::state::with_state(|s| {
           let wb = s.vcs_stores.content().unwrap().window();
-          let avail = s.store.budget.admittable();
+          let avail = s.store.admittable();
           let keep = to_u64(wb);
           let take = avail.saturating_sub(keep);
           let _ = s.store.grow(take);
@@ -8769,10 +8767,10 @@ pub(crate) mod w12d_tests {
     assert_corrupt_block_refusal(&corrupt, parity.budget_before);
   }
 
-  /// Pins `state.store.budget.admittable()` down to `keep_bytes`, returning the reserved amount.
+  /// Pins `state.store.admittable()` down to `keep_bytes`, returning the reserved amount.
   fn pin_shard_admittable_to(keep_bytes: u64) -> u64 {
     crate::state::with_state(|s| {
-      let avail = s.store.budget.admittable();
+      let avail = s.store.admittable();
       let take = avail.saturating_sub(keep_bytes);
       if take > 0 {
         s.store.grow(take).expect("pin shard budget");
@@ -8894,7 +8892,7 @@ pub(crate) mod w12d_tests {
 
         // (a) Tight 1 MiB budget (`depth > 0`, `< 4 MiB` old peak).
         let pin = pin_shard_admittable_to(1 << 20);
-        let adm_before_a = crate::state::with_state(|s| s.store.budget.admittable()).unwrap();
+        let adm_before_a = crate::state::with_state(|s| s.store.admittable()).unwrap();
         assert_eq!(adm_before_a, 1 << 20);
         let unres_before_a = shard_unreserved_budget();
         let par_before_a = shard_counter(DIRECT_PACK_PARALLEL_BYTES);
@@ -10072,6 +10070,90 @@ pub(crate) mod w12d_tests {
     assert_eq!(
       check.fds_after, 0,
       "ClientGone cancellation of Wave N+1 must leak 0 cloned FD permits"
+    );
+  }
+
+  /// W13.2-A2 P3 #4: Do fill ONLY the shard's own ledger (`state.store.budget.admittable() == 0`)
+  /// while the shared pool still has claimable room (`state.store.admittable() > 0`), then run an
+  /// unfiltered single-pack V2 clone over a landed Away pack. Expect: `DirectPackParallel` still
+  /// fires (`DIRECT_PACK_PARALLEL_BYTES >= expected_pack.len()`), latches exact `Content-Length`,
+  /// matches `expected_pack`, and leaks zero `ShardBudget` bytes.
+  #[test]
+  fn w13_2_a2_direct_pack_parallel_fires_while_shards_own_ledger_is_full() {
+    let (_store_dir, daemon, repo_id, commit_id, expected_pack, _win_ids) =
+      setup_away_pack_daemon("w13-2-a2-direct-full-ledger", 12, 100_000);
+    let req = v2_fetch_req(commit_id, true);
+
+    let (own, with_pool, run) = crate::test_store::run_on_first(
+      &daemon,
+      move || async move {
+        let record = crate::state::with_state(|s| {
+          s.db
+            .partition()
+            .repositories()
+            .repository(repo_id)
+            .cloned()
+            .expect("repo")
+        })
+        .unwrap();
+        let owner = crate::git_push::tests::owner();
+        let start = Start {
+          repository: &record,
+          principal: &owner,
+          service: Service::UploadPack,
+          version: Version::V2,
+          advertise: false,
+          allow_fixed_reply: true,
+        };
+        let mut services = UploadServices::new(ShardStores, 256 << 10, 5_000_000_000);
+
+        let (held, own, with_pool) = crate::state::with_state(|s| {
+          let free = s.store.budget.admittable();
+          s.store.grow(free).expect("fill shard own ledger");
+          (free, s.store.budget.admittable(), s.store.admittable())
+        })
+        .unwrap();
+        let before = crate::state::with_state(|s| {
+          s.store
+            .admittable()
+            .saturating_add(s.store.budget.retained())
+        })
+        .unwrap();
+        let par_before = shard_counter(DIRECT_PACK_PARALLEL_BYTES);
+        let (fixed_len, wire, result) = drive_upload_reply_into(&mut services, &start, &req).await;
+        let par_after = shard_counter(DIRECT_PACK_PARALLEL_BYTES);
+        let after = crate::state::with_state(|s| {
+          s.store
+            .admittable()
+            .saturating_add(s.store.budget.retained())
+        })
+        .unwrap();
+        release_shard_pin(held);
+
+        (
+          own,
+          with_pool,
+          TightBudgetRun {
+            result,
+            fixed_len,
+            wire,
+            parallel_delta: par_after.saturating_sub(par_before),
+            leaked_budget: before != after,
+          },
+        )
+      },
+      std::time::Duration::from_secs(120),
+    );
+    daemon.stop();
+
+    assert_eq!(own, 0, "the shard's own ledger must hold nothing free");
+    assert!(with_pool > 0, "the shared pool must still have room");
+    assert_tight_budget_run_succeeded(&run, &expected_pack, "full-own-ledger direct clone");
+    assert!(
+      run.parallel_delta >= to_u64(expected_pack.len()),
+      "DirectPackParallel must fire while shared pool has room: delta={} pack={}",
+      run.parallel_delta,
+      expected_pack.len()
     );
   }
 }

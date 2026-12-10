@@ -204,9 +204,9 @@ pub(crate) struct PackSegment {
 
 impl PackSegment {
   /// A segment for `pack` with room for `rows` entries, charged before it is allocated.
-  fn reserve(pack: &PackInfo, rows: usize) -> Option<PackSegment> {
+  fn reserve(key: PackTableKey, pack: &PackInfo, rows: usize) -> Option<PackSegment> {
     let charged_bytes = segment_bytes(rows, if pack.thin { rows } else { 0 })?;
-    let budget = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, charged_bytes).ok()?;
+    let budget = acquire_budget_preserving(Some(key), charged_bytes)?;
     let mut entries = Vec::new();
     entries.try_reserve_exact(rows).ok()?;
     Some(PackSegment {
@@ -306,6 +306,14 @@ impl PackOrderTable {
   #[inline]
   pub(crate) const fn entry_count(&self) -> usize {
     self.entry_count
+  }
+
+  /// Total thin-delta entries across all segments.
+  #[inline]
+  pub(crate) fn thin_count(&self) -> usize {
+    self.segments.iter().fold(0_usize, |sum, segment| {
+      sum.saturating_add(segment.thin_bases.len())
+    })
   }
 
   /// Whether a pack is known to hold a delta the rewrite cannot carry (a `REF_DELTA` to a base in
@@ -469,6 +477,15 @@ pub(crate) struct TableBuild {
   read: u64,
 }
 
+/// Why [`TableBuild::populate`] failed to build the new segments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TablePopulateError {
+  /// Shard budget or heap allocation refused temporary sort scratch or thin-base buffers.
+  Room,
+  /// A pack row was missing, malformed, outside its pack bounds, or lacked a thin-delta base id.
+  Rows,
+}
+
 /// The packs a [`TableBuild`] read, sorted, placed and ready to stand after a table's own.
 pub(crate) struct BuiltSegments {
   key: PackTableKey,
@@ -545,11 +562,14 @@ impl TableBuild {
     format: ObjectFormat,
     pace: &mut ShardTurnPace,
     lend_repo: &mut F,
-  ) -> Option<BuiltSegments>
+  ) -> Result<BuiltSegments, TablePopulateError>
   where
     F: FnMut(&mut dyn FnMut(&Repository, &ContentStore)),
   {
-    self.read_rows(pace, lend_repo).await?;
+    self
+      .read_rows(pace, lend_repo)
+      .await
+      .ok_or(TablePopulateError::Rows)?;
     let mut built = BuiltSegments {
       key: self.key,
       positions: self.positions,
@@ -563,13 +583,16 @@ impl TableBuild {
     segments.retain(|segment| !segment.entries.is_empty());
     segments.sort_unstable_by_key(|segment| segment.first_position);
     for mut segment in segments {
-      sort_by_offset(&mut segment.entries, segment.pack_len, pace).await?;
-      built.place(&mut segment, format, pace).await?;
+      sort_by_offset(&mut segment.entries, segment.pack_len, Some(self.key), pace).await?;
+      built
+        .place(&mut segment, format, pace)
+        .await
+        .ok_or(TablePopulateError::Rows)?;
       name_thin_bases(&mut segment, pace, lend_repo).await?;
-      segment.settle_charge()?;
+      segment.settle_charge().ok_or(TablePopulateError::Room)?;
       built.segments.push(segment);
     }
-    Some(built)
+    Ok(built)
   }
 }
 
@@ -636,25 +659,28 @@ async fn name_thin_bases<F>(
   segment: &mut PackSegment,
   pace: &mut ShardTurnPace,
   lend_repo: &mut F,
-) -> Option<()>
+) -> Result<(), TablePopulateError>
 where
   F: FnMut(&mut dyn FnMut(&Repository, &ContentStore)),
 {
   if !segment.thin {
-    return Some(());
+    return Ok(());
   }
   let thin = segment.entries.iter().filter(|entry| entry.thin).count();
-  segment.thin_bases.try_reserve_exact(thin).ok()?;
+  segment
+    .thin_bases
+    .try_reserve_exact(thin)
+    .map_err(|_| TablePopulateError::Room)?;
   let mut at = 0_usize;
   while at < segment.entries.len() {
     let mut named = None;
     lend_repo(&mut |repository, store| named = name_slice(segment, at, (repository, store), pace));
-    at = named?;
+    at = named.ok_or(TablePopulateError::Rows)?;
     if at < segment.entries.len() {
       pace.yield_turn().await;
     }
   }
-  Some(())
+  Ok(())
 }
 
 /// One slice of [`name_thin_bases`] from entry `at`: the entry the next slice begins at.
@@ -717,39 +743,47 @@ fn convert_pack_row(row: PackRowMeta) -> Option<PackEntryMeta> {
 
 /// Sorts a pack's entries by offset in A-783 slices: one pass for each byte an offset in a pack of
 /// `pack_len` bytes needs, the lowest first, each pass a read in order and [`BYTE_VALUES`] writes in
-/// order into a second buffer charged for the sort alone. A stride's worth is sorted in place.
+/// order into a second buffer charged for the sort alone (evicting idle LRU tables other than `keep`
+/// on pressure). A stride's worth is sorted in place.
 ///
 /// Measured 2026-12-10 on `git/git`'s 424,533 entries, Apple M5 Max under load: the three-way
 /// quicksort this replaces took 66 ms of a 128 ms cold plan and first wave.
 pub(crate) async fn sort_by_offset(
   entries: &mut Vec<PackEntryMeta>,
   pack_len: u64,
+  keep: Option<PackTableKey>,
   pace: &mut ShardTurnPace,
-) -> Option<()> {
+) -> Result<(), TablePopulateError> {
   if entries.len() <= PACE_CHECK_STRIDE {
     entries.sort_unstable_by_key(|entry| entry.offset);
-    return Some(());
+    return Ok(());
   }
-  let scratch_bytes = segment_bytes(entries.len(), 0)?;
-  let scratch_budget = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, scratch_bytes).ok()?;
+  let scratch_bytes = segment_bytes(entries.len(), 0).ok_or(TablePopulateError::Room)?;
+  let scratch_budget =
+    acquire_budget_preserving(keep, scratch_bytes).ok_or(TablePopulateError::Room)?;
   let mut scratch: Vec<PackEntryMeta> = Vec::new();
-  scratch.try_reserve_exact(entries.len()).ok()?;
+  scratch
+    .try_reserve_exact(entries.len())
+    .map_err(|_| TablePopulateError::Room)?;
   for chunk in entries.chunks(SORT_PACE_STRIDE) {
     scratch.extend_from_slice(chunk);
     if pace.should_yield() {
       pace.yield_turn().await;
     }
   }
-  let digits = usize::try_from(u64::BITS.saturating_sub(pack_len.leading_zeros()))
-    .ok()?
-    .div_ceil(usize::try_from(u8::BITS).ok()?);
+  let digits = usize::try_from(
+    u64::BITS
+      .saturating_sub(pack_len.leading_zeros())
+      .div_ceil(u8::BITS),
+  )
+  .map_err(|_| TablePopulateError::Rows)?;
   for digit in 0..digits {
     deal_by_byte(entries, &mut scratch, digit, pace).await;
     core::mem::swap(entries, &mut scratch);
   }
   drop(scratch);
   drop(scratch_budget);
-  Some(())
+  Ok(())
 }
 
 /// The value of byte `digit` of `entry`'s offset, the lowest byte first.
@@ -883,7 +917,7 @@ pub(crate) fn reserve_build(key: PackTableKey, packed: &PackedRepository) -> Opt
   let mut by_pack = BTreeMap::new();
   for (pack, rows) in lacking() {
     by_pack.insert(pack.pack_id, segments.len());
-    segments.push(PackSegment::reserve(pack, rows)?);
+    segments.push(PackSegment::reserve(key, pack, rows)?);
   }
   Some(TableBuild {
     key,
@@ -976,6 +1010,21 @@ pub(crate) fn forget_table(key: PackTableKey) {
 /// `needed_bytes` back to `ShardBudget` under live memory pressure, returning the bytes freed.
 pub(crate) fn evict_for_pressure(keep: Option<PackTableKey>, needed_bytes: u64) -> u64 {
   with_cache(|cache| cache.evict_at_least(keep, needed_bytes)).unwrap_or(0)
+}
+
+/// Acquires `bytes` from `ShardBudget`, evicting idle LRU [`PackOrderTable`] entries other than
+/// `keep` on refusal before retrying.
+pub(crate) fn acquire_budget_preserving(
+  keep: Option<PackTableKey>,
+  bytes: u64,
+) -> Option<ShardBudgetGuard> {
+  if let Ok(guard) = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, bytes) {
+    return Some(guard);
+  }
+  if evict_for_pressure(keep, bytes) > 0 {
+    return ShardBudgetGuard::acquire(ParallelReadBudget::Shard, bytes).ok();
+  }
+  None
 }
 
 /// Evicts every cached [`PackOrderTable`] entry on the current shard thread and returns total
