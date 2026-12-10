@@ -218,6 +218,10 @@ pub(crate) struct PartialSliceSpan {
   pub(crate) include_header: bool,
   /// Whether this slice reserves the trailing pack checksum bytes at `out_end == output_pack_len`.
   pub(crate) include_trailer: bool,
+  /// Precomputed maximum single-slice peak upper bound across `self.slice_idx..total_slices`
+  /// (`0` until populated once by [`populate_slice_suffix_peaks`]), making tail-reserve queries
+  /// `O(1)` without rescanning `remaining_slices` on every wave.
+  pub(crate) suffix_peak_bytes: u64,
 }
 
 /// Computes exact canonical byte length of a Git `OBJ_OFS_DELTA` relative negative offset
@@ -980,6 +984,7 @@ fn build_slice_span(
     src_bytes,
     include_header,
     include_trailer,
+    suffix_peak_bytes: 0,
   }
 }
 
@@ -1335,9 +1340,10 @@ fn max_slice_boundary_entry_bytes(entries: &[PlannedPartialEntry], piece: u64) -
   max_boundary
 }
 
-/// Proven upper bound on one Wave 2+ slice's peak worker + wire memory
-/// (`wire_bytes + max_clipped_extent_bytes + max_boundary_entry_bytes`), computed purely from the
-/// in-RAM plan before latching `Content-Length`.
+/// Proven upper bound on one slice's worker read/boundary + output wire buffers
+/// (`wire_bytes + max_clipped_extent_bytes + max_boundary_entry_bytes`, excluding the small
+/// cloned slice entry-descriptor vec), computed purely from the in-RAM plan before latching
+/// `Content-Length`.
 fn estimate_slice_peak_upper_bound(
   plan: &PartialPackPlan,
   span: PartialSliceSpan,
@@ -1363,7 +1369,27 @@ fn estimate_slice_peak_upper_bound(
   wire_bytes.checked_add(max_ext)?.checked_add(max_boundary)
 }
 
-/// Computes the maximum single-slice peak memory across `slices`, returning `0` when empty.
+/// Populates each slice's `suffix_peak_bytes` in one reverse pass (`O(N)` entries total, once per
+/// clone) so tail-reserve queries on `PartialPackParallel` run in `O(1)` without rescanning
+/// `remaining_slices` on every wave.
+fn populate_slice_suffix_peaks(
+  plan: &PartialPackPlan,
+  slices: &mut [PartialSliceSpan],
+  max_extent_bytes: usize,
+  band_packet_cap: Option<core::num::NonZeroUsize>,
+) -> Option<()> {
+  let mut suffix_max = 0_u64;
+  for span in slices.iter_mut().rev() {
+    let peak = estimate_slice_peak_upper_bound(plan, *span, max_extent_bytes, band_packet_cap)?;
+    suffix_max = suffix_max.max(peak);
+    span.suffix_peak_bytes = suffix_max;
+  }
+  Some(())
+}
+
+/// Computes the maximum single-slice peak memory across `slices`, returning `0` when empty
+/// (test oracle verifying [`populate_slice_suffix_peaks`] equivalence across waves).
+#[cfg(test)]
 fn max_slices_peak_upper_bound(
   plan: &PartialPackPlan,
   slices: impl IntoIterator<Item = PartialSliceSpan>,
@@ -1443,7 +1469,7 @@ impl<'a, R: ExtentRead> ExtentWindowReader<'a, R> {
     self.cur_buf.clear();
     self
       .cur_buf
-      .try_reserve(extent.read_len)
+      .try_reserve_exact(extent.read_len)
       .map_err(|_| SliceAssembleError::Unavailable)?;
     self.cur_buf.resize(extent.read_len, 0);
     read_and_verify_extent(
@@ -1500,7 +1526,7 @@ impl<'a, R: ExtentRead> ExtentWindowReader<'a, R> {
     self.boundary_buf.clear();
     self
       .boundary_buf
-      .try_reserve(len)
+      .try_reserve_exact(len)
       .map_err(|_| SliceAssembleError::Unavailable)?;
     let mut cursor = start;
     let mut left = len;
@@ -2435,14 +2461,14 @@ impl PartialPackParallel {
     self.fallback_slice_bytes = 0;
   }
 
-  /// Maximum single-slice peak memory across all still-pending Wave 2+ slices (`0` when empty).
-  fn max_remaining_slice_peak(&self) -> Option<u64> {
-    max_slices_peak_upper_bound(
-      &self.plan,
-      self.remaining_slices.iter().copied(),
-      self.max_extent_bytes,
-      self.band_packet_cap,
-    )
+  /// Maximum single-slice peak memory across all still-pending Wave 2+ slices (`0` when empty),
+  /// read in `O(1)` from the precomputed suffix-max on the front remaining slice.
+  #[inline]
+  fn max_remaining_slice_peak(&self) -> u64 {
+    self
+      .remaining_slices
+      .front()
+      .map_or(0_u64, |span| span.suffix_peak_bytes)
   }
 
   /// Releases excess bytes from `fallback_slice_guard` once larger slices have finished (and
@@ -2451,9 +2477,7 @@ impl PartialPackParallel {
     if self.fallback_slice_bytes == 0 {
       return;
     }
-    let needed = self
-      .max_remaining_slice_peak()
-      .unwrap_or(self.fallback_slice_bytes);
+    let needed = self.max_remaining_slice_peak();
     if needed == 0 {
       self.fallback_slice_guard = ShardBudgetGuard::empty();
       self.fallback_slice_bytes = 0;
@@ -2467,15 +2491,10 @@ impl PartialPackParallel {
   /// Checks before Wave 1 disk I/O whether the largest tail slice can fit in live headroom plus
   /// evictable idle tables, returning its peak bytes so Wave 1 sizes itself without starving it.
   fn check_tail_slice_room_pre_emit(&self) -> Result<u64, PrepareFirstWaveError> {
-    let tail_peak = max_slices_peak_upper_bound(
-      &self.plan,
-      self.remaining_slices.iter().skip(1).copied(),
-      self.max_extent_bytes,
-      self.band_packet_cap,
-    )
-    .ok_or(PrepareFirstWaveError::Terminal(
-      DirectPackSlabError::Corrupt,
-    ))?;
+    let tail_peak = self
+      .remaining_slices
+      .get(1)
+      .map_or(0_u64, |span| span.suffix_peak_bytes);
     if tail_peak == 0 {
       return Ok(0);
     }
@@ -2493,11 +2512,7 @@ impl PartialPackParallel {
     if self.remaining_slices.is_empty() {
       return Ok(());
     }
-    let peak = self
-      .max_remaining_slice_peak()
-      .ok_or(PrepareFirstWaveError::Terminal(
-        DirectPackSlabError::Corrupt,
-      ))?;
+    let peak = self.max_remaining_slice_peak();
     if peak == 0 {
       return Ok(());
     }
@@ -3513,15 +3528,16 @@ fn stream_of(
   if slices.is_empty() {
     return None;
   }
+  let max_extent_bytes =
+    crate::vcs_store::parallel_read::derived_extent_bytes(plan.output_pack_len, workers, None)
+      .map(|d| d.get())
+      .unwrap_or(PIECE_BYTES);
+  populate_slice_suffix_peaks(&plan, &mut slices, max_extent_bytes, band_packet_cap)?;
   plan.entries.shrink_to_fit();
   slices.shrink_to_fit();
   let remaining_slices: VecDeque<PartialSliceSpan> = slices.into();
   let held = measure_plan_heap_bytes(&plan, &remaining_slices)?;
   let plan_budget = reconcile_plan_budget(key, budget, charged, held)?;
-  let max_extent_bytes =
-    crate::vcs_store::parallel_read::derived_extent_bytes(plan.output_pack_len, workers, None)
-      .map(|d| d.get())
-      .unwrap_or(PIECE_BYTES);
   Some(Box::new(PartialPackParallel {
     disk,
     table_key: key,
@@ -4716,16 +4732,55 @@ mod tests {
     }
   }
 
-  /// Pins shard admittable to `keep_budget`, runs cold -> warm -> evict -> cold -> warm clones,
-  /// and asserts exact `200 OK`, `Content-Length`, object completeness, and `plan_budget` hygiene.
-  fn assert_four_clone_cycle(name: &str, variant: DeltaLinkVariant, keep_budget: u64) {
-    let (pack, tip, expected_objects) = build_multi_wave_tree_history(24, 256 << 10, variant);
+  /// Shape: 256 KiB whole-tree payload size used by multi-wave partial-clone test histories.
+  const MULTI_WAVE_TREE_BYTES: usize = 256 << 10;
+
+  /// Derives a tight initial `ShardBudget` headroom for the multi-wave tree-history fixture from
+  /// the live shard's `BulkPool` worker count and page-derived slice/extent ceilings.
+  ///
+  /// Must run on a daemon shard thread so `crate::bulk_pool::worker_count()` sees the live helper
+  /// pool: across every core count (2/3/4/6/10/18+ cores, 4 KiB or 16 KiB pages), the returned
+  /// room fits Wave 1 (1 slice) plus `fallback_slice_guard` and table/plan overhead while keeping
+  /// `derived_wave_budget_cap(room - tail_peak)` below two slices so Wave 2+ always remains.
+  fn multi_wave_test_room_for_pool(total_out_bytes: u64, max_entry_bytes: u64) -> u64 {
+    /// Shape: extra pieces covering commit entries and sideband framing overhead on one slice.
+    const SLICE_OVERHEAD_PIECES: u64 = 2;
+    /// Shape: extra pieces covering `PackOrderTable`, `plan_budget`, and pre-emit delta verify.
+    const TABLE_PLAN_SLACK_PIECES: u64 = 8;
+
+    let workers = crate::bulk_pool::worker_count();
+    let slice_target = to_u64(derived_partial_slice_bytes(total_out_bytes, workers).get());
+    let max_extent =
+      crate::vcs_store::parallel_read::derived_extent_bytes(total_out_bytes, workers, None)
+        .map(|d| to_u64(d.get()))
+        .unwrap_or(to_u64(PIECE_BYTES));
+    let piece = to_u64(PIECE_BYTES);
+    let slice_wire_bound = slice_target
+      .saturating_add(max_entry_bytes)
+      .saturating_add(piece.saturating_mul(SLICE_OVERHEAD_PIECES));
+    let aligned_ext_bound = max_extent.saturating_add(piece);
+    let slice_peak_bound = slice_wire_bound
+      .saturating_add(aligned_ext_bound)
+      .saturating_add(max_entry_bytes);
+    slice_wire_bound
+      .saturating_add(slice_peak_bound)
+      .saturating_add(piece.saturating_mul(TABLE_PLAN_SLACK_PIECES))
+  }
+
+  /// Pins shard admittable to the live pool's multi-wave headroom, runs cold -> warm -> evict ->
+  /// cold -> warm clones, and asserts exact `200 OK`, `Content-Length`, object completeness, and
+  /// `plan_budget` hygiene.
+  fn assert_four_clone_cycle(name: &str, variant: DeltaLinkVariant) {
+    let (pack, tip, expected_objects) =
+      build_multi_wave_tree_history(24, MULTI_WAVE_TREE_BYTES, variant);
+    let pack_len = to_u64(pack.len());
     let (_store, daemon, repository) = push_raw_pack_on_daemon(name, &pack, tip);
     let req = v2_filtered_fetch_req(tip, true);
     let (clones, plan_charged_live, budget_leak) = crate::test_store::run_on_first(
       &daemon,
       move || async move {
         let _ = pack_table::evict_all();
+        let keep_budget = multi_wave_test_room_for_pool(pack_len, to_u64(MULTI_WAVE_TREE_BYTES));
         let pinned = crate::state::with_state(|s| {
           let take = s.store.admittable().saturating_sub(keep_budget);
           s.store.grow(take).expect("pin");
@@ -4772,7 +4827,7 @@ mod tests {
   /// and asserts every clone finishes whole.
   fn assert_concurrent_unpinned_ref_delta_clones() {
     let (pack, tip, expected_objects) =
-      build_multi_wave_tree_history(24, 256 << 10, DeltaLinkVariant::InPackRef);
+      build_multi_wave_tree_history(24, MULTI_WAVE_TREE_BYTES, DeltaLinkVariant::InPackRef);
     let (_store, daemon, repository) =
       push_raw_pack_on_daemon("w13-2-a2-late-ref-conc", &pack, tip);
     let req = v2_filtered_fetch_req(tip, true);
@@ -4822,19 +4877,12 @@ mod tests {
   ///    + releases `plan_budget` cleanly with zero leak.
   #[test]
   fn late_wave_ref_delta_falls_back_pre_emit_before_content_length_latch() {
-    /// Shape: 4 MiB shard budget pin forcing the 6.3 MiB history across multiple waves.
-    const PIN_4_MIB: u64 = 4 << 20;
-    assert_four_clone_cycle("w13-2-a2-late-ref", DeltaLinkVariant::InPackRef, PIN_4_MIB);
+    assert_four_clone_cycle("w13-2-a2-late-ref", DeltaLinkVariant::InPackRef);
     assert_four_clone_cycle(
       "w13-2-a2-late-noncanon",
       DeltaLinkVariant::NonCanonicalSizeOfs,
-      PIN_4_MIB,
     );
-    assert_four_clone_cycle(
-      "w13-2-a2-late-ofs-ctrl",
-      DeltaLinkVariant::CanonicalOfs,
-      PIN_4_MIB,
-    );
+    assert_four_clone_cycle("w13-2-a2-late-ofs-ctrl", DeltaLinkVariant::CanonicalOfs);
     assert_concurrent_unpinned_ref_delta_clones();
   }
 
@@ -6290,7 +6338,7 @@ mod tests {
     )
     .await
     .unwrap()
-    .expect("PartialPackParallel must start under 6 MiB initial room");
+    .expect("PartialPackParallel must start under derived initial room");
     let promised = stream.output_pack_len();
     let mut sent_wire = 0_usize;
     while !stream.ready_slabs.is_empty() {
@@ -6429,6 +6477,8 @@ mod tests {
       &fixture.daemon,
       move || async move {
         let _ = pack_table::evict_all();
+        crate::state::with_state(|s| crate::vcs_store::git_encode::give_back_idle(s, repository))
+          .unwrap();
         let before = shard_unreserved_budget_now();
         let mut out = Vec::new();
         for (request, room) in [
@@ -6443,6 +6493,8 @@ mod tests {
           out.push(run);
         }
         let _ = pack_table::evict_all();
+        crate::state::with_state(|s| crate::vcs_store::git_encode::give_back_idle(s, repository))
+          .unwrap();
         let after = shard_unreserved_budget_now();
         (out, i128::from(before) - i128::from(after))
       },
@@ -6459,8 +6511,8 @@ mod tests {
       wave_room_refusals >= 2,
       "6 MiB tight room must refuse late 4 MiB slice pre-emit via PartialRefused::WaveRoom: {wave_room_refusals}"
     );
-    assert!(
-      budget_leak <= 0,
+    assert_eq!(
+      budget_leak, 0,
       "must not leak ShardBudget bytes across tight-room fallback and parallel runs: leak={budget_leak}"
     );
   }
@@ -6518,16 +6570,16 @@ mod tests {
   }
 
   /// W13.2-A2 P2 regression (`rev_v3_a2` + `rev_v3_a`): Do clone a multi-wave Away pack under
-  /// `6 MiB` initial room while a peer squeezes remaining free room after Wave 1 down to `1 MiB`,
-  /// `512 KiB`, and `0` bytes (both steady over `HttpExchange` and directly on `PartialPackParallel`
-  /// before/inside Wave 2). Expect: every clone completes 100% of its latched `Content-Length`,
-  /// matches the serial oracle object set, fires parallel slices, and leaks zero `ShardBudget`.
+  /// pool-derived initial room while a peer squeezes remaining free room after Wave 1 down to
+  /// `1 MiB`, `512 KiB`, and `0` bytes (both steady over `HttpExchange` and directly on
+  /// `PartialPackParallel` before/inside Wave 2). Expect: every clone completes 100% of its
+  /// latched `Content-Length`, matches the serial oracle object set, fires parallel slices, and
+  /// leaks zero `ShardBudget`.
   #[test]
   fn parallel_partial_clone_completes_under_steady_post_emit_squeeze_and_total_drain() {
-    /// Shape: 6 MiB initial room fitting Wave 1 plus single-slice forward-progress reservation.
-    const START_ROOM: u64 = 6 << 20;
     let (pack, tip, _) =
-      build_multi_wave_tree_history(24, 256 << 10, DeltaLinkVariant::CanonicalOfs);
+      build_multi_wave_tree_history(24, MULTI_WAVE_TREE_BYTES, DeltaLinkVariant::CanonicalOfs);
+    let pack_len = to_u64(pack.len());
     let (_store, daemon, repository) = push_raw_pack_on_daemon("w13-2-a2-rev-a2", &pack, tip);
     let (away_n, total_n) = let_pack_windows_go(&daemon, &pack);
     assert_eq!(away_n, total_n, "all pack windows must be Away");
@@ -6538,17 +6590,18 @@ mod tests {
     let (exchange_rows, direct_rows) = crate::test_store::run_on_first(
       &daemon,
       move || async move {
-        let oracle = run_clone_in_steady_room(repository, &serial, (START_ROOM, 1 << 20)).await;
+        let start_room = multi_wave_test_room_for_pool(pack_len, to_u64(MULTI_WAVE_TREE_BYTES));
+        let oracle = run_clone_in_steady_room(repository, &serial, (start_room, 1 << 20)).await;
         let mut exchange_rows = vec![(1 << 20, "serial", oracle)];
         for room_left in [1_u64 << 20, 1 << 19, 0] {
-          let run = run_clone_in_steady_room(repository, &parallel, (START_ROOM, room_left)).await;
+          let run = run_clone_in_steady_room(repository, &parallel, (start_room, room_left)).await;
           exchange_rows.push((room_left, "parallel", run));
         }
         let mut direct_rows = Vec::new();
         for inside_wave in [false, true] {
           direct_rows.push((
             inside_wave,
-            drive_squeezed_partial_stream(repository, (START_ROOM, 0), inside_wave).await,
+            drive_squeezed_partial_stream(repository, (start_room, 0), inside_wave).await,
           ));
         }
         (exchange_rows, direct_rows)
@@ -6712,5 +6765,88 @@ mod tests {
       "idle table must be evicted under pressure"
     );
     assert_eq!(growth.budget_leak, 0, "must leak 0 ShardBudget bytes");
+  }
+
+  /// Builds a synthetic multi-entry plan with non-monotone entry sizes so slice peaks rise and
+  /// fall across slices (exercising strict suffix-max drops on wave progression).
+  fn build_non_uniform_peak_plan() -> PartialPackPlan {
+    /// Shape: non-monotone raw entry sizes producing distinct rising/falling per-slice peaks.
+    const ENTRY_LENS: [u32; 6] = [40_000, 320_000, 90_000, 510_000, 140_000, 30_000];
+    let mut at = PACK_HEADER_LEN;
+    let mut metas = Vec::with_capacity(ENTRY_LENS.len());
+    let mut wanted = Positions::new();
+    for (idx, &len) in ENTRY_LENS.iter().enumerate() {
+      let position = u32::try_from(idx).unwrap();
+      wanted.insert(u64::from(position));
+      metas.push(PackEntryMeta {
+        offset: at,
+        raw_len: len,
+        obj_len: u64::from(len),
+        position,
+        base_position: NO_BASE_POSITION,
+        kind: Kind::Tree.pack_number(),
+        delta_verified: true,
+        thin: false,
+        crc32: 0,
+      });
+      at += u64::from(len);
+    }
+    let max_pos = u32::try_from(metas.len() - 1).unwrap();
+    filter_and_plan_entries(&metas, max_pos, false, &wanted, ObjectFormat::Sha1).unwrap()
+  }
+
+  /// W13.2-A2 v4 P3 (`rev_v4_p6`): Do populate `suffix_peak_bytes` once on a non-uniform
+  /// multi-slice plan, pop slices in waves, push a slice back onto the front (mirroring permit
+  /// cap / wave shrink), and drain to empty. Expect: `O(1)` front/tail `suffix_peak_bytes` equals
+  /// the full-scan `max_slices_peak_upper_bound` oracle bit-for-bit at every step and drops to `0`
+  /// when empty.
+  #[test]
+  fn suffix_max_slice_peak_matches_full_scan_across_pop_and_push_front() {
+    /// Shape: 128 KiB target slice size splitting the non-uniform fixture into multiple slices.
+    const SLICE_TARGET: usize = 128 << 10;
+    /// Shape: 256 KiB extent cap exercising clipped-extent + boundary-entry peak estimation.
+    const MAX_EXTENT: usize = 256 << 10;
+    let band = core::num::NonZeroUsize::new(65_515);
+    let plan = build_non_uniform_peak_plan();
+    let mut slices = partition_partial_slices(&plan, SLICE_TARGET);
+    assert!(slices.len() >= 4, "fixture must span >= 4 slices");
+    populate_slice_suffix_peaks(&plan, &mut slices, MAX_EXTENT, band).unwrap();
+    let mut remaining: VecDeque<PartialSliceSpan> = slices.into();
+    let oracle = |deque: &VecDeque<PartialSliceSpan>| {
+      max_slices_peak_upper_bound(&plan, deque.iter().copied(), MAX_EXTENT, band).unwrap()
+    };
+    let tail_oracle =
+      max_slices_peak_upper_bound(&plan, remaining.iter().skip(1).copied(), MAX_EXTENT, band)
+        .unwrap();
+    assert_eq!(
+      remaining.get(1).map_or(0_u64, |s| s.suffix_peak_bytes),
+      tail_oracle,
+      "pre-emit tail suffix-max must match full scan of remaining_slices[1..]"
+    );
+    let first = remaining.pop_front().unwrap();
+    let second = remaining.pop_front().unwrap();
+    assert_eq!(
+      remaining.front().map_or(0_u64, |s| s.suffix_peak_bytes),
+      oracle(&remaining)
+    );
+    remaining.push_front(second);
+    assert_eq!(
+      remaining.front().map_or(0_u64, |s| s.suffix_peak_bytes),
+      oracle(&remaining),
+      "push_front after wave shrink must restore exact suffix-max"
+    );
+    remaining.push_front(first);
+    let mut distinct_peaks = BTreeSet::new();
+    while !remaining.is_empty() {
+      let fast = remaining.front().map_or(0_u64, |s| s.suffix_peak_bytes);
+      assert_eq!(fast, oracle(&remaining));
+      distinct_peaks.insert(fast);
+      let _ = remaining.pop_front();
+    }
+    assert_eq!(remaining.front().map_or(0_u64, |s| s.suffix_peak_bytes), 0);
+    assert!(
+      distinct_peaks.len() >= 2,
+      "non-vacuous: suffix-max must drop across waves: {distinct_peaks:?}"
+    );
   }
 }

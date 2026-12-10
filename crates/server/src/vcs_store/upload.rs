@@ -9918,8 +9918,9 @@ pub(crate) mod w12d_tests {
   ///    `PREFETCH_OVERLAP_HITS == 0` (non-vacuous: never increments when no wave `N+1` exists).
   /// 2) A multi-wave `Away` pack (`~4.8 MiB`) launches wave `N+1` asynchronously onto `BulkPool`
   ///    strictly BEFORE yielding wave `N`'s slab 0 (`stream.pending_wave.is_some()` immediately
-  ///    after slab 0 returns!), strictly obeys half-budget capping under a `1 MiB` pin so wave `N`
-  ///    + wave `N+1` never double-exceed `ShardBudget`, and increments `PREFETCH_OVERLAP_HITS > 0`.
+  ///    after slab 0 returns!), strictly obeys the `512 KiB` half-pool cap under `TIGHT_BUDGET_CAP`
+  ///    (`1 MiB`) so wave `N` + wave `N+1` stay within one clone's half-pool share, and increments
+  ///    `PREFETCH_OVERLAP_HITS > 0`.
   /// 3) Live TCP `ClientGone::watching(&server)` mid-overlap cancels wave `N+1` immediately via
   ///    `BatchCancelHandle` returning `503` and leaking `0` `ShardBudget` bytes and `0` FD permits.
   #[test]
@@ -9960,8 +9961,9 @@ pub(crate) mod w12d_tests {
         })
         .unwrap();
 
-        // DirectPackParallel under tight 1 MiB budget: prove Wave N+1 launches strictly before
-        // returning Wave N slab 0 while Wave N + Wave N+1 live summed charges stay > 0 and <= 1 MiB.
+        // DirectPackParallel under tight 1 MiB pin: prove Wave N+1 launches strictly before
+        // returning Wave N slab 0 while Wave N + Wave N+1 live summed charges stay > 0 and <= the
+        // 512 KiB half-pool cap (`derived_wave_budget_cap(TIGHT_BUDGET_CAP)`).
         /// Shape: 1 MiB tight shard budget ceiling verifying half-budget Wave N + N+1 capping.
         const TIGHT_BUDGET_CAP: u64 = 1 << 20;
         let pin = pin_shard_admittable_to(TIGHT_BUDGET_CAP);
