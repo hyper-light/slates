@@ -7666,9 +7666,7 @@ async fn let_go_entries_paced(
     slates_rt::futures::yield_now().await;
   }
   crate::state::with_state(|state| {
-    let (held, texts) = run.texts_landed((kept, freed));
-    state.count_max(PUSH_HELD_HIGH_BYTES, held);
-    state.count_max(PUSH_TEXTS_HIGH_BYTES, texts);
+    run.texts_noted(state, (kept, freed));
     super::hg_run::settle_deferred_if_due(state);
   })
 }
@@ -13830,11 +13828,11 @@ mod segment_landing_tests {
     );
   }
 
-  /// W13.2-F's segment sizing. Do: scale an import's bounds by rooms from none to plenty; push a history whose texts pass
-  /// an import's resident bound, then the same history cut at a test's bound; ask a landing pipe for room beside
-  /// segments in flight. Expect: the bounds grow with the room to [`hg_run::SEGMENT_COARSENING`] times an import's and
+  /// W13.2-F's segment sizing. Do: scale an import's bounds by rooms from none to plenty; push a history of half a coarse
+  /// segment's changegroup, then the same history cut at a test's bound; ask a landing pipe for room beside segments in
+  /// flight. Expect: the bounds grow with the room to [`hg_run::SEGMENT_COARSENING`] times an import's and
   /// no further, never below an import's, four segments' texts within the room wherever they grew; one segment where an
-  /// import's bound would cut two; the test's bound taken as it is; and no more than one segment's texts in flight.
+  /// import's bound would cut several; the test's bound taken as it is; and no more than one segment's texts in flight.
   #[test]
   fn hg_push_coarser_segments_preserve_test_segment_bytes_and_rss_cap() {
     crate::test_store::run_on_stored_shard(|| async move {
@@ -13863,7 +13861,8 @@ mod segment_landing_tests {
       }
 
       const FILE_BYTES: usize = 1 << 20;
-      let files = usize::try_from(resident).expect("a length") / FILE_BYTES + 2;
+      let half_coarse = usize::try_from(coarsest * slice / 2).expect("a length");
+      let files = half_coarse / FILE_BYTES;
       let made = linear(files, |at| {
         vec![b'a' + u8::try_from(at % 26).expect("a letter"); FILE_BYTES]
       });
@@ -13872,10 +13871,11 @@ mod segment_landing_tests {
       let coarse = created("hg-coarse").await;
       pushed_changegroup(coarse, changegroup(&made, &all)).await;
       let coarse_segments = counted(hg_run::SEGMENTS_LANDED) - before;
-      assert_eq!(
-        coarse_segments, 1,
-        "{files} texts of 1 MiB past an import's {resident} resident bytes"
+      assert!(
+        half_coarse / usize::try_from(slice).expect("a length") >= 4,
+        "an import's bound of {slice} bytes would cut several"
       );
+      assert_eq!(coarse_segments, 1, "{files} texts of 1 MiB, sent whole");
 
       let bound = u64::try_from(2 * FILE_BYTES).expect("a bound");
       hg_run::TEST_SEGMENT_BYTES.with(|set| set.set(bound));

@@ -2689,3 +2689,156 @@ mod w13_2_b_tests {
     );
   }
 }
+
+#[cfg(test)]
+mod post_push_cache_tests {
+  use slates_vfs::clock::Clock as _;
+  use slates_db::catalog::{Principal, RepositoryEntry, RepositoryId, StateChange};
+  use slates_db::op::Op;
+  use slates_hg::Admission;
+  use slates_hg::push::check::HeadsArgument;
+  use slates_hg::push::Outcome;
+  use slates_ipc::protocol::{ObjectFormat, VcsTool};
+
+  use super::ServedViews;
+  use crate::repository::hg_push::tests::{Commit, history_of};
+  use crate::repository::svn_commit::tests::on;
+  use crate::vcs_http::hg::HgStores;
+  use crate::vcs_http::hg_cache::{self, SmallEntry, WireCmd, WireKey};
+
+  const REPOSITORY: &str = "hg-post-push-cache";
+  const CAPABILITIES: &[u8] = b"batch branchmap getbundle known lookup streamreqs=generaldelta";
+
+  fn owner() -> Principal {
+    Principal::Uid {
+      host: slates_db::HostId(0),
+      uid: 1234,
+    }
+  }
+
+  fn key(cmd: WireCmd) -> WireKey {
+    WireKey {
+      namespace: on(|state| hg_cache::daemon_namespace(state)),
+      repo_name: REPOSITORY.to_owned(),
+      cmd,
+      args: Vec::new(),
+    }
+  }
+
+  /// The cached reply to `cmd`, read as another shard reads it: from the shared table alone.
+  fn shared_reply(cmd: WireCmd) -> Option<String> {
+    hg_cache::clear_local_for_test();
+    let reply = hg_cache::lookup_small(&key(cmd)).map(|(_, _, body, _)| body);
+    hg_cache::clear_local_for_test();
+    reply.map(|body| String::from_utf8(body).expect("a text reply"))
+  }
+
+  /// Publishes [`CAPABILITIES`] as a request answered now would, then drops this shard's own copy, as its LRU does under
+  /// pressure.
+  fn capabilities_cached_elsewhere(repository: RepositoryId) {
+    let key = key(WireCmd::Capabilities);
+    let (record, cap) = on(|state| {
+      let repositories = state.db.partition().repositories();
+      let record = repositories.repository(repository).expect("the record").clone();
+      (record, hg_cache::small_cache_cap_bytes(state))
+    });
+    let entry = SmallEntry::new(
+      &key,
+      repository,
+      hg_cache::current_epoch(repository),
+      record,
+      slates_hg::http::MEDIA_TYPE_V1,
+      CAPABILITIES.to_vec(),
+    );
+    hg_cache::publish_small(key, entry, cap, usize::MAX);
+    hg_cache::clear_local_for_test();
+  }
+
+  /// `bundle` pushed as either edge pushes one, accepted.
+  async fn push(repository: RepositoryId, bundle: &[u8]) {
+    let outcome = ServedViews
+      .push(
+        repository,
+        (&owner(), &HeadsArgument::Force, bundle),
+        &mut Admission::new(u64::MAX),
+      )
+      .await;
+    assert!(
+      matches!(outcome, Some(Outcome::Accepted(_))),
+      "{outcome:?}"
+    );
+  }
+
+  /// Makes `node` a secret root in `repository`'s register.
+  fn make_secret(repository: RepositoryId, node: &[u8]) {
+    let entry = Op::RepositoryAdvanced {
+      entry: RepositoryEntry {
+        repository,
+        state: vec![StateChange::PhaseRootAdded {
+          phase: 2,
+          node: node.to_vec(),
+        }],
+        ..RepositoryEntry::default()
+      },
+    };
+    on(|state| {
+      let now = state.clock.monotonic_ns();
+      state
+        .db
+        .mutate(&mut state.segment, &entry, now)
+        .expect("the register takes a secret root");
+    });
+  }
+
+  /// W13.2-F's post-push cache. Do: push a changeset; cache a `capabilities` reply on the shared table alone, this
+  /// shard's copy gone, and push another; then make a changeset secret, cache `capabilities` again and push a third.
+  /// Expect: after the first two pushes `heads` and `branchmap` answered from the shared table with the pushed tip and no
+  /// request made, and the cached `capabilities` still served; after the third, pushed over a secret changeset, neither
+  /// discovery reply published and the `capabilities` reply gone, since a secret changeset takes `streamreqs` from it.
+  #[test]
+  fn hg_view_push_preserves_capabilities_and_republishes_public_heads_only() {
+    crate::test_store::run_on_stored_shard(|| async move {
+      let asked = (
+        REPOSITORY,
+        VcsTool::Mercurial,
+        ObjectFormat::Sha1,
+        "branch:default:0",
+      );
+      let repository = crate::test_store::created(&owner(), asked).await.0;
+      let commits: [Commit; 3] = [
+        ("one", "one.txt", b"one\n", None, "default"),
+        ("two", "two.txt", b"two\n", Some(0), "default"),
+        ("three", "three.txt", b"three\n", Some(1), "default"),
+      ];
+      let made = history_of(&commits);
+      let bundle = |at: usize| crate::vcs_http::daemon_edge_tests::history_bundle(&made, &[at]);
+      let tip = |at: usize| crate::verbs::hex_of(&made[at].node);
+      let discovery = || (shared_reply(WireCmd::Heads), shared_reply(WireCmd::Branchmap));
+      let answered = |at: usize| {
+        (
+          Some(format!("{}\n", tip(at))),
+          Some(format!("default {}", tip(at))),
+        )
+      };
+
+      push(repository, &bundle(0)).await;
+      assert_eq!(discovery(), answered(0));
+
+      capabilities_cached_elsewhere(repository);
+      let policy = hg_cache::current_policy_epoch(repository);
+      push(repository, &bundle(1)).await;
+      assert_eq!(discovery(), answered(1));
+      assert_eq!(hg_cache::current_policy_epoch(repository), policy);
+      assert_eq!(
+        shared_reply(WireCmd::Capabilities).as_deref(),
+        Some(std::str::from_utf8(CAPABILITIES).expect("a text reply"))
+      );
+
+      make_secret(repository, &made[1].node);
+      capabilities_cached_elsewhere(repository);
+      push(repository, &bundle(2)).await;
+      assert_eq!(discovery(), (None, None));
+      assert_eq!(shared_reply(WireCmd::Capabilities), None);
+    });
+  }
+}
