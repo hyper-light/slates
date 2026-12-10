@@ -24,3 +24,4 @@ pub mod verify;
 
 pub use digest::STORE_PREDIGESTED_SLAB_BYTES;
 pub use store::STORE_PLAN_TEXTS_FAST_ROWS;
+pub use verify::{CoalescedRawRun, RawTextPlan, RawTextSpan};

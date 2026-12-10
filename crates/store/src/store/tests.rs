@@ -17065,3 +17065,279 @@ fn assert_r1_blocker2_replace_and_corrupt_scan(store: &mut Store, staging: &Stag
     "scan.rows must be cleared even when verify_aligned_blocks_scan errors"
   );
 }
+
+/// Lands a mixed changeset containing two raw texts sharing one payload, an empty raw text, a
+/// delta text, and a chunk-form text for [`svn_plan_raw_texts_handles_empty_staged_delta_and_seal_checks`].
+fn land_raw_text_plan_fixture(
+  store: &mut Store,
+  repository: u128,
+) -> (
+  [u8; 32],
+  Vec<u8>,
+  [u8; 32],
+  Vec<u8>,
+  [u8; 32],
+  [u8; 32],
+  [u8; 32],
+  [u8; 32],
+  Vec<u8>,
+) {
+  let raw_a = pattern_bytes(11_317, 13, 5);
+  let raw_b = pattern_bytes(7_919, 29, 9);
+  let gap = vec![0xEEu8; 512];
+  let mut payload = Vec::new();
+  payload.extend_from_slice(&raw_a);
+  payload.extend_from_slice(&gap);
+  payload.extend_from_slice(&raw_b);
+  let payload_id = *blake3::hash(&payload).as_bytes();
+  let id_a = *blake3::hash(&raw_a).as_bytes();
+  let id_b = *blake3::hash(&raw_b).as_bytes();
+  let id_empty = *blake3::hash(&[]).as_bytes();
+  let id_delta = *blake3::hash(b"delta-reconstructed-target").as_bytes();
+  let id_chunk = *blake3::hash(b"chunk-form-target").as_bytes();
+  let off_a = 0u64;
+  let len_a = u64::try_from(raw_a.len()).unwrap();
+  let off_b = len_a + u64::try_from(gap.len()).unwrap();
+  let len_b = u64::try_from(raw_b.len()).unwrap();
+  let texts_sec = texts::encode(&[
+    TextEntry {
+      path: b"a.txt".to_vec(),
+      tool_id: b"t1".to_vec(),
+      text: id_a,
+      len: len_a,
+      base: None,
+      place: Place {
+        payload: payload_id,
+        offset: off_a,
+        len: len_a,
+      },
+      form: texts::Form::Raw,
+    },
+    TextEntry {
+      path: b"b.txt".to_vec(),
+      tool_id: b"t2".to_vec(),
+      text: id_b,
+      len: len_b,
+      base: None,
+      place: Place {
+        payload: payload_id,
+        offset: off_b,
+        len: len_b,
+      },
+      form: texts::Form::Raw,
+    },
+    TextEntry {
+      path: b"empty.txt".to_vec(),
+      tool_id: b"t3".to_vec(),
+      text: id_empty,
+      len: 0,
+      base: None,
+      place: Place {
+        payload: payload_id,
+        offset: off_a,
+        len: 0,
+      },
+      form: texts::Form::Raw,
+    },
+    TextEntry {
+      path: b"delta.txt".to_vec(),
+      tool_id: b"t4".to_vec(),
+      text: id_delta,
+      len: 26,
+      base: Some(id_a),
+      place: Place {
+        payload: payload_id,
+        offset: off_a,
+        len: 16,
+      },
+      form: texts::Form::Raw,
+    },
+    TextEntry {
+      path: b"chunk.txt".to_vec(),
+      tool_id: b"t5".to_vec(),
+      text: id_chunk,
+      len: 17,
+      base: None,
+      place: Place {
+        payload: payload_id,
+        offset: off_a,
+        len: 17,
+      },
+      form: texts::Form::Chunk,
+    },
+  ]);
+  let staging = Staging::new(0);
+  store
+    .land(
+      Header {
+        tool: Tool::Subversion,
+        repository,
+        sequence: 1,
+        judged_over: 0,
+        grant: store.grant().id,
+        work: 1,
+        time_ns: 1,
+        sections: 0,
+      },
+      &[
+        (SectionKind::Record, Contents::Bytes(b"svn-rev1")),
+        (SectionKind::Payload, Contents::Bytes(&payload)),
+        (SectionKind::Texts, Contents::Bytes(&texts_sec)),
+      ],
+      &staging,
+    )
+    .unwrap();
+  (
+    id_a, raw_a, id_b, raw_b, id_empty, id_delta, id_chunk, payload_id, payload,
+  )
+}
+
+/// W13.2-D3a (`A-998`): Do: call `Store::plan_raw_texts` across two raw texts sharing one payload,
+/// an empty raw text (genuine and forged), a staged payload, a deltified text, a `Form::Chunk`
+/// text, a missing text, a mismatched `place.len != row.len` raw row, and both `need_reader =
+/// false` and `need_reader = true`.
+/// Expect: exact raw spans match disk bytes via coalesced `pread` + plain BLAKE3, empty authentic
+/// text lands in `empty_indices` (forged empty refuses `Corrupt`), staged/delta/chunk route to
+/// `fallback_indices`, missing lands in `missing_indices`, `place.len != row.len` refuses
+/// `BadRow`, `seal` matches `store.seal()` while redacted in `Debug`, and `reader` is `Some` iff
+/// `need_reader == true && !spans.is_empty()`.
+#[test]
+fn svn_plan_raw_texts_handles_empty_staged_delta_and_seal_checks() {
+  let dir = ScratchDir::new("plan-raw-texts");
+  let mut store = open_store(dir.path());
+  let repo = 42u128;
+  let (id_a, raw_a, id_b, raw_b, id_empty, id_delta, id_chunk, payload_id, payload) =
+    land_raw_text_plan_fixture(&mut store, repo);
+  let id_missing = [0xAAu8; 32];
+  let asked = [id_a, id_empty, id_delta, id_chunk, id_missing, id_b];
+  let empty_staging = Staging::new(0);
+
+  // 1. need_reader = false: zero FD duplication; exact classification & seal match.
+  let plan_no_reader = store
+    .plan_raw_texts(&empty_staging, repo, &asked, false)
+    .unwrap();
+  assert!(plan_no_reader.reader.is_none());
+  assert_eq!(plan_no_reader.seal, store.seal());
+  assert_eq!(plan_no_reader.durable_end, store.log().end());
+  assert!(format!("{plan_no_reader:?}").contains("[redacted]"));
+  assert_eq!(plan_no_reader.spans.len(), 2);
+  assert_eq!(plan_no_reader.spans[0].idx, 0);
+  assert_eq!(plan_no_reader.spans[0].expected_id, id_a);
+  assert_eq!(plan_no_reader.spans[1].idx, 5);
+  assert_eq!(plan_no_reader.spans[1].expected_id, id_b);
+  assert_eq!(plan_no_reader.empty_indices, vec![1]);
+  assert_eq!(plan_no_reader.fallback_indices, vec![2, 3]);
+  assert_eq!(plan_no_reader.missing_indices, vec![4]);
+
+  // 2. need_reader = true: clones reader and coalesced pread verifies exact bytes.
+  let plan_with_reader = store
+    .plan_raw_texts(&empty_staging, repo, &asked, true)
+    .unwrap();
+  let reader = plan_with_reader
+    .reader
+    .as_ref()
+    .expect("need_reader=true with non-empty spans must clone reader");
+  let runs = crate::verify::coalesce_raw_text_runs(
+    &plan_with_reader.spans,
+    u64::try_from(PIECE_BYTES).unwrap(),
+    u64::try_from(PIECE_BYTES * 4).unwrap(),
+  )
+  .unwrap();
+  assert_eq!(runs.len(), 1, "512 B gap must coalesce into 1 pread run");
+  let mut scratch = Vec::new();
+  crate::verify::read_coalesced_raw_run(
+    reader,
+    plan_with_reader.durable_end,
+    &runs[0],
+    &mut scratch,
+  )
+  .unwrap();
+  let off_a_rel =
+    usize::try_from(plan_with_reader.spans[0].log_offset - runs[0].log_offset).unwrap();
+  let off_b_rel =
+    usize::try_from(plan_with_reader.spans[1].log_offset - runs[0].log_offset).unwrap();
+  assert_eq!(
+    &scratch[off_a_rel..off_a_rel + raw_a.len()],
+    raw_a.as_slice()
+  );
+  assert_eq!(
+    &scratch[off_b_rel..off_b_rel + raw_b.len()],
+    raw_b.as_slice()
+  );
+
+  // 3. Staged payload routes raw texts to fallback_indices (and reader stays None even when requested).
+  let mut staged = Staging::new(payload.len().saturating_mul(2));
+  let staged_id = staged.stage(payload).unwrap();
+  assert_eq!(staged_id, payload_id);
+  let plan_staged = store.plan_raw_texts(&staged, repo, &asked, true).unwrap();
+  assert!(plan_staged.spans.is_empty());
+  assert!(plan_staged.reader.is_none());
+  assert!(plan_staged.empty_indices.is_empty());
+  assert_eq!(plan_staged.fallback_indices, vec![0, 1, 2, 3, 5]);
+  assert_eq!(plan_staged.missing_indices, vec![4]);
+
+  // 4. Forged empty identity & place.len != row.len refuse cleanly.
+  assert_plan_raw_texts_malformed_rows(&mut store, &empty_staging, repo, id_a, id_empty);
+}
+
+/// Builds a 49-byte `T` row key `[b'T', repo_be_16, identity_32]` for test row tampering.
+fn raw_text_row_key(repo: u128, identity: &[u8; 32]) -> [u8; 49] {
+  let mut key = [0u8; 49];
+  key[0] = b'T';
+  key[1..17].copy_from_slice(&repo.to_be_bytes());
+  key[17..49].copy_from_slice(identity);
+  key
+}
+
+/// Verifies `Store::plan_raw_texts` refuses mismatched `place.len != row.len` (`BadRow`) and forged
+/// empty-text identities (`LogError::Corrupt("a text's bytes")`).
+fn assert_plan_raw_texts_malformed_rows(
+  store: &mut Store,
+  staging: &Staging,
+  repo: u128,
+  id_a: [u8; 32],
+  id_empty: [u8; 32],
+) {
+  let mut bad_len_row = Vec::new();
+  assert!(
+    store
+      .rows
+      .get(&raw_text_row_key(repo, &id_a), &mut bad_len_row)
+      .unwrap()
+  );
+  // Last 8 bytes of a `T` row value encode `place.len` (u64 LE).
+  let tail = bad_len_row.len().saturating_sub(8);
+  let orig_len = u64::from_le_bytes(bad_len_row[tail..].try_into().unwrap());
+  bad_len_row[tail..].copy_from_slice(&orig_len.saturating_sub(1).to_le_bytes());
+  let bad_len_id = [0x66u8; 32];
+  store
+    .rows
+    .put(&raw_text_row_key(repo, &bad_len_id), &bad_len_row)
+    .unwrap();
+  let err_len = store.plan_raw_texts(staging, repo, &[bad_len_id], false);
+  assert!(
+    matches!(err_len, Err(StoreError::BadRow)),
+    "place.len != row.len must return BadRow, got {err_len:?}"
+  );
+
+  let mut forged_empty_row = Vec::new();
+  assert!(
+    store
+      .rows
+      .get(&raw_text_row_key(repo, &id_empty), &mut forged_empty_row)
+      .unwrap()
+  );
+  let forged_empty_id = [0x77u8; 32];
+  store
+    .rows
+    .put(&raw_text_row_key(repo, &forged_empty_id), &forged_empty_row)
+    .unwrap();
+  let err_empty = store.plan_raw_texts(staging, repo, &[forged_empty_id], false);
+  assert!(
+    matches!(
+      err_empty,
+      Err(StoreError::Log(LogError::Corrupt("a text's bytes")))
+    ),
+    "forged empty identity must return Corrupt, got {err_empty:?}"
+  );
+}

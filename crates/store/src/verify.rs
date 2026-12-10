@@ -238,6 +238,201 @@ impl fmt::Debug for VerifiedReadPlan {
   }
 }
 
+/// One exact-offset on-disk `Form::Raw` whole text resolved by
+/// [`crate::store::Store::plan_raw_texts`] (`W13.2-D3a`, `A-998`).
+///
+/// Unlike [`VerifiedExtent`], a `RawTextSpan` performs zero [`PIECE_BYTES`] block rounding and zero
+/// `B`-row reads: callers read exact `[log_offset, log_offset + len)` bytes and authenticate each
+/// text against `expected_id` with 1x plain 256-bit BLAKE3 (matching `Store::read_place`'s audited
+/// cryptographic proof in `crates/store/src/texts.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RawTextSpan {
+  /// Original index in the caller's input `identities` slice.
+  pub idx: usize,
+  /// Exact byte offset in [`crate::store::LOG_FILE`] (`>= SEAL_PREAMBLE_BYTES`).
+  pub log_offset: u64,
+  /// Exact byte length of the text (`> 0`, `log_offset + len <= durable_end`).
+  pub len: u64,
+  /// Expected 256-bit plain BLAKE3 digest of the text's exact bytes.
+  pub expected_id: Identity,
+}
+
+/// Self-contained exact-offset raw text read plan produced by
+/// [`crate::store::Store::plan_raw_texts`] (`W13.2-D3a`, `A-998`).
+///
+/// Every input index `0..identities.len()` appears in exactly one of [`Self::spans`],
+/// [`Self::empty_indices`], [`Self::fallback_indices`], or [`Self::missing_indices`].
+///
+/// `Debug` redacts `seal` (matching [`crate::log::Seal`] and [`VerifiedReadPlan`]) so raw
+/// per-store seal keys never appear in logs or panic output.
+pub struct RawTextPlan {
+  /// Snapshot of `ChangesetLog::durable_end()` at planning time: every byte below `durable_end`
+  /// is strictly immutable while the store remains open.
+  pub durable_end: u64,
+  /// Per-store 32-byte seal key used to validate active-wave [`ImmutableLogReader`] reuse across
+  /// consecutive checkout/update waves.
+  pub seal: [u8; SEAL_BYTES],
+  /// Exact-offset on-disk `Form::Raw` whole texts (`len > 0`, not in `staging`) ready for parallel
+  /// sorted gap-coalesced `pread` and 1x plain BLAKE3 verification.
+  pub spans: Vec<RawTextSpan>,
+  /// Input indices whose base-free `Form::Raw` row has `row.len == 0` and authentic empty BLAKE3
+  /// identity (`blake3::hash(&[]) == expected_id`).
+  pub empty_indices: Vec<usize>,
+  /// Input indices requiring serial [`crate::store::Store::text_whole`] /
+  /// [`crate::owner::StoreHandle::texts`] fallback (deltified `base.is_some()`, non-`Raw`
+  /// `Form::Chunk`, or payload currently resident in `staging`).
+  pub fallback_indices: Vec<usize>,
+  /// Input indices absent from the repository's `T` table.
+  pub missing_indices: Vec<usize>,
+  /// Cloned API-enforced read-only handle to [`crate::store::LOG_FILE`] when `need_reader == true`
+  /// and `spans` is non-empty (`None` otherwise, cloning zero FDs).
+  pub reader: Option<ImmutableLogReader>,
+}
+
+impl fmt::Debug for RawTextPlan {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("RawTextPlan")
+      .field("durable_end", &self.durable_end)
+      .field("seal", &RedactedSeal)
+      .field("spans", &self.spans)
+      .field("empty_indices", &self.empty_indices)
+      .field("fallback_indices", &self.fallback_indices)
+      .field("missing_indices", &self.missing_indices)
+      .field("reader", &self.reader)
+      .finish()
+  }
+}
+
+/// One gap-coalesced physical `pread` run covering a contiguous range of offset-sorted
+/// [`RawTextSpan`]s (`W13.2-D3a`, `A-998`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoalescedRawRun {
+  /// Half-open index range inside the caller's offset-sorted `RawTextSpan` slice.
+  pub span_range: Range<usize>,
+  /// Exact starting byte offset in [`crate::store::LOG_FILE`].
+  pub log_offset: u64,
+  /// Exact byte length to read in one positional `pread` (`> 0`).
+  pub read_len: usize,
+}
+
+/// Coalesces `sorted_spans` (which MUST already be ordered by ascending `log_offset`) into bounded
+/// physical `pread` runs: adjacent spans merge whenever `next.log_offset <= run_end + max_gap` and
+/// the merged run stays within `max_run` bytes (any single span larger than `max_run` forms its
+/// own single-span run without splitting).
+///
+/// # Errors
+/// [`StoreError::BadRow`] on zero-length spans, unsorted input, or integer overflow;
+/// [`StoreError::Sizing`] on allocation failure.
+pub fn coalesce_raw_text_runs(
+  sorted_spans: &[RawTextSpan],
+  max_gap: u64,
+  max_run: u64,
+) -> Result<Vec<CoalescedRawRun>, StoreError> {
+  let mut runs = Vec::new();
+  let mut idx = 0usize;
+  while let Some(first) = sorted_spans.get(idx) {
+    let run = collect_one_raw_run(sorted_spans, idx, first, (max_gap, max_run))?;
+    idx = run.span_range.end;
+    runs
+      .try_reserve(1)
+      .map_err(|_| StoreError::Sizing("raw text runs past memory"))?;
+    runs.push(run);
+  }
+  Ok(runs)
+}
+
+/// Advances from `start` through `sorted_spans` to build one bounded [`CoalescedRawRun`].
+fn collect_one_raw_run(
+  sorted_spans: &[RawTextSpan],
+  start: usize,
+  first: &RawTextSpan,
+  (max_gap, max_run): (u64, u64),
+) -> Result<CoalescedRawRun, StoreError> {
+  if first.len == 0 {
+    return Err(StoreError::BadRow);
+  }
+  let run_start = first.log_offset;
+  let mut run_end = run_start.checked_add(first.len).ok_or(StoreError::BadRow)?;
+  let mut end_idx = start.checked_add(1).ok_or(StoreError::BadRow)?;
+  while let Some(next) = sorted_spans.get(end_idx) {
+    let Some(new_end) = try_extend_raw_run((run_start, run_end), next, (max_gap, max_run))? else {
+      break;
+    };
+    run_end = new_end;
+    end_idx = end_idx.checked_add(1).ok_or(StoreError::BadRow)?;
+  }
+  let read_u64 = run_end.checked_sub(run_start).ok_or(StoreError::BadRow)?;
+  let read_len = usize::try_from(read_u64).map_err(|_| StoreError::BadRow)?;
+  Ok(CoalescedRawRun {
+    span_range: start..end_idx,
+    log_offset: run_start,
+    read_len,
+  })
+}
+
+/// Checks whether `next` can merge into the current `[run_start, run_end)` run under
+/// `(max_gap, max_run)`, returning `Ok(Some(candidate_end))` if merged or `Ok(None)` to split.
+fn try_extend_raw_run(
+  (run_start, run_end): (u64, u64),
+  next: &RawTextSpan,
+  (max_gap, max_run): (u64, u64),
+) -> Result<Option<u64>, StoreError> {
+  if next.len == 0 || next.log_offset < run_start {
+    return Err(StoreError::BadRow);
+  }
+  let next_end = next
+    .log_offset
+    .checked_add(next.len)
+    .ok_or(StoreError::BadRow)?;
+  let candidate_end = run_end.max(next_end);
+  let candidate_len = candidate_end
+    .checked_sub(run_start)
+    .ok_or(StoreError::BadRow)?;
+  if next.log_offset > run_end.saturating_add(max_gap) || candidate_len > max_run {
+    return Ok(None);
+  }
+  Ok(Some(candidate_end))
+}
+
+/// Validates physical bounds of `run` against `[SEAL_PREAMBLE_BYTES, durable_end]` and issues one
+/// positional read into `scratch` (reusing `scratch`'s allocation via `try_reserve_exact`).
+///
+/// # Errors
+/// [`StoreError::Log`] with [`LogError::Corrupt`] for preamble or past-`durable_end` reads;
+/// [`StoreError::BadRow`] for empty/overflowing runs; [`StoreError::Sizing`] on OOM.
+pub fn read_coalesced_raw_run<R: ExtentRead>(
+  reader: &R,
+  durable_end: u64,
+  run: &CoalescedRawRun,
+  scratch: &mut Vec<u8>,
+) -> Result<(), StoreError> {
+  if run.read_len == 0 {
+    return Err(StoreError::BadRow);
+  }
+  let preamble_len = u64::try_from(SEAL_PREAMBLE_BYTES).map_err(|_| StoreError::BadRow)?;
+  if run.log_offset < preamble_len {
+    return Err(StoreError::Log(LogError::Corrupt(
+      "a read inside the store seal preamble",
+    )));
+  }
+  let read_u64 = u64::try_from(run.read_len).map_err(|_| StoreError::BadRow)?;
+  let run_end = run
+    .log_offset
+    .checked_add(read_u64)
+    .ok_or(StoreError::BadRow)?;
+  if run_end > durable_end {
+    return Err(StoreError::Log(LogError::Corrupt(
+      "a read past the committed records",
+    )));
+  }
+  scratch.clear();
+  scratch
+    .try_reserve_exact(run.read_len)
+    .map_err(|_| StoreError::Sizing("raw text scratch past memory"))?;
+  scratch.resize(run.read_len, 0);
+  reader.read_exact_at(scratch, run.log_offset)
+}
+
 /// Streaming plain 256-bit BLAKE3 accumulator over fixed-size windows (`window_bytes`), fed each
 /// verified [`PIECE_BYTES`] block immediately while it sits hot in L1D cache.
 struct PlainWindowAccumulator<'a> {

@@ -17,8 +17,8 @@ use super::super::editor::{
 };
 use super::{
   COMMITTED_DATE, COMMITTED_REV, Call, DirectoryPhase, Drive, DriveFailure, ENTRY_UUID, Frame,
-  LAST_AUTHOR, Next, Owned, Sources, entry_revprops, property_changes, property_list,
-  target_update,
+  LAST_AUTHOR, Next, Owned, REVISION_AUTHOR, REVISION_DATE, Sources, entry_revprops,
+  property_changes, property_list, target_update,
 };
 use crate::authz::may_read;
 use crate::handshake::ClientCapabilities;
@@ -99,6 +99,8 @@ const DECIMAL_BASE: u64 = 10;
 const STRING_DELIMITERS_BYTES: u64 = 2;
 /// Format: single trailing space terminating an `ra_svn` number item (`protocol` §1).
 const NUMBER_TRAILER_BYTES: u64 = 1;
+/// Format: colon separating an `ra_svn` string's decimal byte length from its payload (`protocol` §1).
+const STRING_COLON: u8 = b':';
 /// Derived: fixed per-file `ra_svn` wire envelope bytes (`open-file`/`add-file`, four
 /// `change-file-prop` entry properties, `apply-textdelta`, `textdelta-end`, and `close-file`
 /// command frames, tokens, and fixed-length digest/date/UUID fields) used to pre-size wire chunk
@@ -518,6 +520,352 @@ impl CollectedWireBatch {
       .saturating_add(self.raw_bytes)
       .saturating_add(self.prop_bytes)
   }
+}
+
+/// Interned per-wave repository UUID and per-revision `(committed_date, last_author)` revprop
+/// table eliminating per-file heap clones across multi-thousand-file checkout/update waves
+/// (`W13.2-D3a`, `A-998`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BatchSharedMeta {
+  /// Repository `svn:entry:uuid` interned once per wave.
+  pub uuid: Vec<u8>,
+  /// Cached `(svn:date, svn:author)` revprop values indexed by `Revision`.
+  pub revprops: BTreeMap<Revision, (Option<Vec<u8>>, Option<Vec<u8>>)>,
+}
+
+impl BatchSharedMeta {
+  /// Creates an empty wave metadata table carrying `uuid` once.
+  pub fn new(uuid: Vec<u8>) -> Self {
+    Self {
+      uuid,
+      revprops: BTreeMap::new(),
+    }
+  }
+
+  /// Resolves `svn:entry:committed-date` and `svn:entry:last-author` prop actions for `created`
+  /// matching `super::entry_revprops` exactly (`Some(Some)` set, `Some(None)` delete, `None` omit).
+  pub fn entry_revprops(
+    &self,
+    created: Revision,
+    has_source: bool,
+  ) -> (Option<Option<&[u8]>>, Option<Option<&[u8]>>) {
+    let (date, author) = self
+      .revprops
+      .get(&created)
+      .map_or((None, None), |(d, a)| (d.as_deref(), a.as_deref()));
+    (
+      (date.is_some() || has_source).then_some(date),
+      (author.is_some() || has_source).then_some(author),
+    )
+  }
+
+  /// Clones `uuid` and ONLY the `revprops` entries referenced by `FusedBatchOp::File` ops in
+  /// `ops`, keeping each `BulkPool` worker's owned metadata minimal.
+  pub fn slice_for_ops(&self, ops: &[FusedBatchOp]) -> Self {
+    let mut revprops = BTreeMap::new();
+    for op in ops {
+      let FusedBatchOp::File(spec) = op else {
+        continue;
+      };
+      if !revprops.contains_key(&spec.committed_rev)
+        && let Some(entry) = self.revprops.get(&spec.committed_rev)
+      {
+        revprops.insert(spec.committed_rev, entry.clone());
+      }
+    }
+    Self {
+      uuid: self.uuid.clone(),
+      revprops,
+    }
+  }
+
+  /// Interns `(svn:date, svn:author)` for `created` once per distinct revision in this wave.
+  fn intern_revision<R: Repository + ?Sized>(
+    &mut self,
+    sources: &Sources<'_, R>,
+    created: Revision,
+  ) -> Result<(), DriveFailure> {
+    if self.revprops.contains_key(&created) {
+      return Ok(());
+    }
+    let date = sources
+      .repository
+      .revision_property(created, REVISION_DATE)
+      .ok_or_else(DriveFailure::corrupt)?;
+    let author = sources
+      .repository
+      .revision_property(created, REVISION_AUTHOR)
+      .ok_or_else(DriveFailure::corrupt)?;
+    self.revprops.insert(
+      created,
+      (date.map(<[u8]>::to_vec), author.map(<[u8]>::to_vec)),
+    );
+    Ok(())
+  }
+}
+
+/// Compact, `Send`-safe file specification referencing wave-interned [`BatchSharedMeta`] instead
+/// of cloning `uuid`, `committed_date`, and `last_author` per file (`W13.2-D3a`, `A-998`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FusedFileSpec {
+  /// Enclosing open directory token id (`d<parent_token_id>`).
+  pub parent_token_id: u64,
+  /// Reserved file token id (`c<file_token_id>`).
+  pub file_token_id: u64,
+  /// Editor-relative path (`foo/bar.rs`).
+  pub editor_path: String,
+  /// Canonical repository target fspath (`/trunk/foo/bar.rs`, or the `link-path` target).
+  pub target_path: String,
+  /// Add vs direct-update Open mode.
+  pub kind: BatchFileKind,
+  /// `svn:entry:committed-rev`.
+  pub committed_rev: Revision,
+  /// Whether the file had a related source entry (governs delete-vs-omit when revprops are absent).
+  pub has_source: bool,
+  /// User property changes in canonical name order.
+  pub user_props: BatchUserProps,
+  /// Target text identity when non-empty bytes must be attached (`None` for empty or unchanged).
+  pub text_identity: Option<ContentIdentity>,
+  /// Exact byte length of `text_identity` (0 when `text_identity` is `None`).
+  pub text_size: u64,
+  /// Target text MD5 digest passed to `close-file`.
+  pub md5: [u8; 16],
+  /// Whether `text_deltas` is enabled on the report (`false` sends empty `SVN\0` header only).
+  pub text_deltas: bool,
+}
+
+impl FusedFileSpec {
+  /// Whether this file emits `apply-textdelta` ... `textdelta-end`.
+  pub fn sends_text(&self) -> bool {
+    match self.kind {
+      BatchFileKind::Add => true,
+      BatchFileKind::Open { send_text, .. } => send_text,
+    }
+  }
+
+  /// Exact mathematical wire byte length of this file's `ra_svn` commands under `meta` (zero
+  /// slack, enabling direct single-copy encoding into a pre-sized worker `wire_slab`).
+  pub fn exact_wire_len(&self, meta: &BatchSharedMeta) -> Option<u64> {
+    let parent_tok_wire = token_wire_len(self.parent_token_id);
+    let file_tok_wire = token_wire_len(self.file_token_id);
+    let open = fused_open_wire_bytes(&self.editor_path, self.kind, parent_tok_wire, file_tok_wire);
+    let props = self.exact_props_wire_bytes(file_tok_wire, meta);
+    let delta = exact_delta_wire_bytes(file_tok_wire, self.kind, self.text_deltas, self.text_size)?;
+    let close = exact_close_file_wire_bytes(file_tok_wire);
+    open
+      .checked_add(props)?
+      .checked_add(delta)?
+      .checked_add(close)
+  }
+
+  /// Exact wire bytes for all `svn:entry:*` (from `meta`) and `user_props` commands.
+  fn exact_props_wire_bytes(&self, file_tok_wire: u64, meta: &BatchSharedMeta) -> u64 {
+    let (date, author) = meta.entry_revprops(self.committed_rev, self.has_source);
+    let mut total = prop_wire_len(
+      file_tok_wire,
+      u64_len(COMMITTED_REV.len()),
+      Some(decimal_digit_count(self.committed_rev)),
+    );
+    if let Some(date) = date {
+      total = total.saturating_add(prop_wire_len(
+        file_tok_wire,
+        u64_len(COMMITTED_DATE.len()),
+        date.map(|v| u64_len(v.len())),
+      ));
+    }
+    if let Some(author) = author {
+      total = total.saturating_add(prop_wire_len(
+        file_tok_wire,
+        u64_len(LAST_AUTHOR.len()),
+        author.map(|v| u64_len(v.len())),
+      ));
+    }
+    total = total.saturating_add(prop_wire_len(
+      file_tok_wire,
+      u64_len(ENTRY_UUID.len()),
+      Some(u64_len(meta.uuid.len())),
+    ));
+    for (name, value) in &self.user_props {
+      total = total.saturating_add(prop_wire_len(
+        file_tok_wire,
+        u64_len(name.len()),
+        value.as_ref().map(|v| u64_len(v.len())),
+      ));
+    }
+    total
+  }
+
+  /// Materializes an owned [`BatchFileSpec`] from `self` and `meta` for bounded piecewise
+  /// fallback under transient `ShardBudget` pressure.
+  pub fn into_batch_file_spec(self, meta: &BatchSharedMeta) -> BatchFileSpec {
+    let (date, author) = meta.entry_revprops(self.committed_rev, self.has_source);
+    BatchFileSpec {
+      parent_token_id: self.parent_token_id,
+      file_token_id: self.file_token_id,
+      editor_path: self.editor_path,
+      target_path: self.target_path,
+      kind: self.kind,
+      committed_rev: self.committed_rev,
+      committed_date: date.map(|opt| opt.map(<[u8]>::to_vec)),
+      last_author: author.map(|opt| opt.map(<[u8]>::to_vec)),
+      uuid: meta.uuid.clone(),
+      user_props: self.user_props,
+      text_identity: self.text_identity,
+      text_size: self.text_size,
+      md5: self.md5,
+      text_deltas: self.text_deltas,
+    }
+  }
+}
+
+/// One ordered item collected by [`Drive::collect_fused_wire_batch`] referencing wave-interned
+/// [`BatchSharedMeta`] (`W13.2-D3a`, `A-998`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FusedBatchOp {
+  /// Already-encoded non-file editor bytes.
+  Raw(Vec<u8>),
+  /// Eligible `SimpleInsertion` file referencing [`BatchSharedMeta`] without per-file clones.
+  File(Box<FusedFileSpec>),
+}
+
+/// Result of one bounded [`Drive::collect_fused_wire_batch`] collection turn (`W13.2-D3a`,
+/// `A-998`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CollectedFusedBatch {
+  /// Ordered operations preserving exact DFS editor semantics.
+  pub ops: Vec<FusedBatchOp>,
+  /// Wave-interned repository UUID and per-revision revprop table.
+  pub meta: BatchSharedMeta,
+  /// Number of `FusedBatchOp::File` items inside `ops`.
+  pub file_count: usize,
+  /// Combined byte size of target texts referenced by `FusedBatchOp::File` items.
+  pub text_bytes: u64,
+  /// Cumulative byte size of all pre-encoded `FusedBatchOp::Raw` buffers inside `ops`.
+  pub raw_bytes: u64,
+  /// Cumulative non-text wire overhead of all `FusedBatchOp::File` items inside `ops`.
+  pub prop_bytes: u64,
+  /// Deduplicated canonical repository target fspaths (`t_path`) for every `FusedBatchOp::Raw`.
+  pub raw_target_paths: Vec<String>,
+  /// Non-batchable fallback file waiting for an asynchronous store fetch, if any.
+  pub waiting: Option<Wanted>,
+  /// Whether `close-edit` was emitted at the end of `ops`.
+  pub closed_edit: bool,
+  /// Drive failure if `abort-edit` was emitted at the end of `ops`.
+  pub aborted: Option<DriveFailure>,
+  /// Whether `ops` contains any editor call before which `editorp.c` checks for an early answer.
+  pub has_answer_checked_call: bool,
+}
+
+impl CollectedFusedBatch {
+  /// Combined exact wire bytes accumulated in `ops` (`text_bytes + raw_bytes + prop_bytes`).
+  pub fn total_wire_bytes(&self) -> u64 {
+    self
+      .text_bytes
+      .saturating_add(self.raw_bytes)
+      .saturating_add(self.prop_bytes)
+  }
+}
+
+/// Exact wire bytes for `add-file` or `open-file` given `editor_path`, `kind`, and token wire
+/// widths.
+fn fused_open_wire_bytes(
+  editor_path: &str,
+  kind: BatchFileKind,
+  parent_tok_wire: u64,
+  file_tok_wire: u64,
+) -> u64 {
+  let path_wire = string_wire_len(u64_len(editor_path.len()));
+  let (cmd_len, extra) = match kind {
+    BatchFileKind::Add => (ADD_FILE.len(), 0u64),
+    BatchFileKind::Open { base_rev, .. } => (OPEN_FILE.len(), number_wire_len(base_rev)),
+  };
+  u64_len(cmd_len)
+    .saturating_add(path_wire)
+    .saturating_add(parent_tok_wire)
+    .saturating_add(file_tok_wire)
+    .saturating_add(u64_len(START_LIST.len()))
+    .saturating_add(extra)
+    .saturating_add(u64_len(END_LIST.len()))
+    .saturating_add(u64_len(END_COMMAND.len()))
+}
+
+/// Exact wire bytes for `close-file` with one 32-byte hex MD5 checksum.
+fn exact_close_file_wire_bytes(file_tok_wire: u64) -> u64 {
+  u64_len(CLOSE_FILE.len())
+    .saturating_add(file_tok_wire)
+    .saturating_add(u64_len(START_LIST.len()))
+    .saturating_add(string_wire_len(u64_len(MD5_HEX_BYTES)))
+    .saturating_add(u64_len(END_LIST.len()))
+    .saturating_add(u64_len(END_COMMAND.len()))
+}
+
+/// Exact wire bytes for `apply-textdelta` and `textdelta-end` around one file's delta windows.
+fn exact_delta_envelope_wire_bytes(file_tok_wire: u64, has_base_md5: bool) -> u64 {
+  let md5_wire = if has_base_md5 {
+    string_wire_len(u64_len(MD5_HEX_BYTES))
+  } else {
+    0
+  };
+  let apply = u64_len(APPLY_TEXTDELTA.len())
+    .saturating_add(file_tok_wire)
+    .saturating_add(u64_len(START_LIST.len()))
+    .saturating_add(md5_wire)
+    .saturating_add(u64_len(END_LIST.len()))
+    .saturating_add(u64_len(END_COMMAND.len()));
+  let end = u64_len(TEXTDELTA_END.len())
+    .saturating_add(file_tok_wire)
+    .saturating_add(u64_len(END_COMMAND.len()));
+  apply.saturating_add(end)
+}
+
+/// Exact mathematical wire bytes for `apply-textdelta`, every `svndiff0` `SimpleInsertion`
+/// `textdelta-chunk` pair, and `textdelta-end` (computing exact `simple_insertion_prefix` length
+/// per window with zero slack).
+fn exact_delta_wire_bytes(
+  file_tok_wire: u64,
+  kind: BatchFileKind,
+  text_deltas: bool,
+  text_len: u64,
+) -> Option<u64> {
+  let (sends_text, has_base_md5) = match kind {
+    BatchFileKind::Add => (true, false),
+    BatchFileKind::Open {
+      send_text,
+      base_md5,
+      ..
+    } => (send_text, base_md5.is_some()),
+  };
+  if !sends_text {
+    return Some(0);
+  }
+  let envelope = exact_delta_envelope_wire_bytes(file_tok_wire, has_base_md5);
+  let chunks = exact_delta_chunks_wire_bytes(file_tok_wire, text_deltas, text_len)?;
+  envelope.checked_add(chunks)
+}
+
+/// Exact wire bytes for all `textdelta-chunk` commands of a file with `text_len` bytes.
+fn exact_delta_chunks_wire_bytes(
+  file_tok_wire: u64,
+  text_deltas: bool,
+  text_len: u64,
+) -> Option<u64> {
+  if !text_deltas || text_len == 0 {
+    return Some(chunk_wire_len(file_tok_wire, u64_len(HEADER_LEN)));
+  }
+  let mut remaining = text_len;
+  let mut first = true;
+  let mut total = 0u64;
+  while remaining > 0 {
+    let win_u64 = remaining.min(WINDOW_LIMIT);
+    let win_usize = usize::try_from(win_u64).ok()?;
+    let (_, prefix_len) = simple_insertion_prefix(first, win_usize)?;
+    let pair = chunk_wire_len(file_tok_wire, u64_len(prefix_len))
+      .checked_add(chunk_wire_len(file_tok_wire, win_u64))?;
+    total = total.checked_add(pair)?;
+    remaining = remaining.saturating_sub(win_u64);
+    first = false;
+  }
+  Some(total)
 }
 
 /// Edit lifecycle phase tracked by [`RaSvnDriveEncoder`], matching `EditorWriter`.
@@ -1251,10 +1599,326 @@ fn lookup_chunk_text<'a>(
   Ok(bytes.as_slice())
 }
 
+/// Internal byte sink unifying `Vec<u8>` growth and exact pre-sized `&mut [u8]` slab writes
+/// without duplicating `ra_svn` wire encoding or introducing `unsafe`.
+trait WireSink {
+  /// Appends all bytes of `bytes` to the sink.
+  fn put_slice(&mut self, bytes: &[u8]) -> Result<(), EditorRefused>;
+  /// Appends a single byte to the sink.
+  fn put_byte(&mut self, byte: u8) -> Result<(), EditorRefused>;
+}
+
+impl WireSink for Vec<u8> {
+  fn put_slice(&mut self, bytes: &[u8]) -> Result<(), EditorRefused> {
+    self.extend_from_slice(bytes);
+    Ok(())
+  }
+
+  fn put_byte(&mut self, byte: u8) -> Result<(), EditorRefused> {
+    self.push(byte);
+    Ok(())
+  }
+}
+
+/// Zero-allocation cursor writing directly into a pre-allocated exact-length slice of a worker
+/// `wire_slab` (`W13.2-D3a`, `A-998`).
+struct SliceWriter<'a> {
+  buf: &'a mut [u8],
+  pos: usize,
+}
+
+impl<'a> SliceWriter<'a> {
+  /// Creates a cursor at byte `0` of `buf`.
+  fn new(buf: &'a mut [u8]) -> Self {
+    Self { buf, pos: 0 }
+  }
+
+  /// Verifies that every byte of `self.buf` was written exactly once (`pos == buf.len()`).
+  fn finish_exact(self) -> Result<(), EditorRefused> {
+    if self.pos == self.buf.len() {
+      Ok(())
+    } else {
+      Err(EditorRefused::OutOfOrder)
+    }
+  }
+}
+
+impl WireSink for SliceWriter<'_> {
+  fn put_slice(&mut self, bytes: &[u8]) -> Result<(), EditorRefused> {
+    let end = self
+      .pos
+      .checked_add(bytes.len())
+      .ok_or(EditorRefused::OutOfOrder)?;
+    let dst = self
+      .buf
+      .get_mut(self.pos..end)
+      .ok_or(EditorRefused::OutOfOrder)?;
+    dst.copy_from_slice(bytes);
+    self.pos = end;
+    Ok(())
+  }
+
+  fn put_byte(&mut self, byte: u8) -> Result<(), EditorRefused> {
+    let slot = self
+      .buf
+      .get_mut(self.pos)
+      .ok_or(EditorRefused::OutOfOrder)?;
+    *slot = byte;
+    self.pos = self.pos.saturating_add(1);
+    Ok(())
+  }
+}
+
+/// Encodes one [`FusedFileSpec`] + `meta` + verified `text` bytes directly into exact-length
+/// pre-allocated slice `dst` (zero intermediate buffers, zero `unsafe`, exact byte-count check).
+///
+/// # Errors
+/// [`EditorRefused`] if `text` length disagrees with `spec`, encoding fails, or `dst.len()`
+/// disagrees with [`FusedFileSpec::exact_wire_len`].
+pub fn encode_fused_file_into_slice(
+  spec: &FusedFileSpec,
+  meta: &BatchSharedMeta,
+  text: &[u8],
+  dst: &mut [u8],
+) -> Result<(), EditorRefused> {
+  let mut writer = SliceWriter::new(dst);
+  write_fused_file_to(spec, meta, text, &mut writer)?;
+  writer.finish_exact()
+}
+
+/// Encodes one [`FusedFileSpec`] + `meta` + verified `text` bytes into `out` (`Vec<u8>`),
+/// byte-for-byte identical to `EditorWriter` and [`encode_batch_file_with_text`].
+///
+/// # Errors
+/// [`EditorRefused`] if `text` length disagrees with `spec` or encoding fails.
+pub fn encode_fused_file_with_text(
+  spec: &FusedFileSpec,
+  meta: &BatchSharedMeta,
+  text: &[u8],
+  out: &mut Vec<u8>,
+) -> Result<(), EditorRefused> {
+  write_fused_file_to(spec, meta, text, out)
+}
+
+/// Core generic `ra_svn` file encoder shared between direct-slab [`SliceWriter`] and `Vec<u8>`.
+fn write_fused_file_to<S: WireSink>(
+  spec: &FusedFileSpec,
+  meta: &BatchSharedMeta,
+  text: &[u8],
+  sink: &mut S,
+) -> Result<(), EditorRefused> {
+  if u64_len(text.len()) != spec.text_size {
+    return Err(EditorRefused::OutOfOrder);
+  }
+  let parent = WireToken::new(DIRECTORY_TOKEN, spec.parent_token_id);
+  let file = WireToken::new(FILE_TOKEN, spec.file_token_id);
+  write_fused_open_to(spec, parent.as_bytes(), file.as_bytes(), sink)?;
+  write_fused_props_to(spec, meta, file.as_bytes(), sink)?;
+  write_fused_delta_to(spec, file.as_bytes(), text, sink)?;
+  write_close_file_to(file.as_bytes(), &spec.md5, sink)
+}
+
+/// Encodes `add-file` or `open-file` for `spec` into `sink`.
+fn write_fused_open_to<S: WireSink>(
+  spec: &FusedFileSpec,
+  parent: &[u8],
+  file: &[u8],
+  sink: &mut S,
+) -> Result<(), EditorRefused> {
+  let (cmd, base_rev) = match spec.kind {
+    BatchFileKind::Add => (ADD_FILE, None),
+    BatchFileKind::Open { base_rev, .. } => (OPEN_FILE, Some(base_rev)),
+  };
+  sink.put_slice(cmd)?;
+  write_string_to(spec.editor_path.as_bytes(), sink)?;
+  write_string_to(parent, sink)?;
+  write_string_to(file, sink)?;
+  write_optional_rev_trailer_to(base_rev, sink)
+}
+
+/// Writes the `( [rev] ) ) ` trailer for `add-file` (`None`) or `open-file` (`Some(rev)`).
+fn write_optional_rev_trailer_to<S: WireSink>(
+  base_rev: Option<u64>,
+  sink: &mut S,
+) -> Result<(), EditorRefused> {
+  sink.put_slice(START_LIST)?;
+  if let Some(rev) = base_rev {
+    write_number_to(rev, sink)?;
+  }
+  sink.put_slice(END_LIST)?;
+  sink.put_slice(END_COMMAND)
+}
+
+/// Encodes `svn:entry:*` (from `meta`) and `spec.user_props` into `sink`.
+fn write_fused_props_to<S: WireSink>(
+  spec: &FusedFileSpec,
+  meta: &BatchSharedMeta,
+  file: &[u8],
+  sink: &mut S,
+) -> Result<(), EditorRefused> {
+  write_fused_entry_props_to(spec, meta, file, sink)?;
+  for (name, value) in &spec.user_props {
+    write_file_prop_to(file, name, value.as_deref(), sink)?;
+  }
+  Ok(())
+}
+
+/// Encodes the four `svn:entry:*` properties using wave-interned `meta`.
+fn write_fused_entry_props_to<S: WireSink>(
+  spec: &FusedFileSpec,
+  meta: &BatchSharedMeta,
+  file: &[u8],
+  sink: &mut S,
+) -> Result<(), EditorRefused> {
+  let (committed_date, last_author) = meta.entry_revprops(spec.committed_rev, spec.has_source);
+  let mut digits = [0u8; DECIMAL_DIGITS];
+  let rev_bytes = format_decimal(spec.committed_rev, &mut digits);
+  write_file_prop_to(file, COMMITTED_REV, Some(rev_bytes), sink)?;
+  if let Some(date) = committed_date {
+    write_file_prop_to(file, COMMITTED_DATE, date, sink)?;
+  }
+  if let Some(author) = last_author {
+    write_file_prop_to(file, LAST_AUTHOR, author, sink)?;
+  }
+  write_file_prop_to(file, ENTRY_UUID, Some(&meta.uuid), sink)
+}
+
+/// Encodes `apply-textdelta`, `svndiff0` `SimpleInsertion` windows (or empty `SVN\0` header), and
+/// `textdelta-end` into `sink` when `spec.sends_text()` is true.
+fn write_fused_delta_to<S: WireSink>(
+  spec: &FusedFileSpec,
+  file: &[u8],
+  text: &[u8],
+  sink: &mut S,
+) -> Result<(), EditorRefused> {
+  if !spec.sends_text() {
+    return Ok(());
+  }
+  let base_md5 = match spec.kind {
+    BatchFileKind::Add => None,
+    BatchFileKind::Open { base_md5, .. } => base_md5,
+  };
+  write_apply_textdelta_to(file, base_md5, sink)?;
+  write_fused_delta_windows_to(file, spec.text_deltas, text, sink)?;
+  sink.put_slice(TEXTDELTA_END)?;
+  write_string_to(file, sink)?;
+  sink.put_slice(END_COMMAND)
+}
+
+/// Encodes `apply-textdelta` with optional base MD5 hex checksum into `sink`.
+fn write_apply_textdelta_to<S: WireSink>(
+  file: &[u8],
+  base_md5: Option<[u8; 16]>,
+  sink: &mut S,
+) -> Result<(), EditorRefused> {
+  sink.put_slice(APPLY_TEXTDELTA)?;
+  write_string_to(file, sink)?;
+  sink.put_slice(START_LIST)?;
+  if let Some(digest) = base_md5 {
+    write_string_to(&hex_md5(&digest), sink)?;
+  }
+  sink.put_slice(END_LIST)?;
+  sink.put_slice(END_COMMAND)
+}
+
+/// Encodes either all `WINDOW_LIMIT` `SimpleInsertion` windows or the empty `SVN\0` header.
+fn write_fused_delta_windows_to<S: WireSink>(
+  file: &[u8],
+  text_deltas: bool,
+  text: &[u8],
+  sink: &mut S,
+) -> Result<(), EditorRefused> {
+  if !text_deltas || text.is_empty() {
+    return write_chunk_to(file, &SVNDIFF0_HEADER, sink);
+  }
+  let limit = usize::try_from(WINDOW_LIMIT).unwrap_or(usize::MAX);
+  for (index, window) in text.chunks(limit).enumerate() {
+    write_simple_insertion_window_to(file, index == 0, window, sink)?;
+  }
+  Ok(())
+}
+
+/// Encodes one `change-file-prop` command into `sink`.
+fn write_file_prop_to<S: WireSink>(
+  file: &[u8],
+  name: &str,
+  value: Option<&[u8]>,
+  sink: &mut S,
+) -> Result<(), EditorRefused> {
+  sink.put_slice(CHANGE_FILE_PROP)?;
+  write_string_to(file, sink)?;
+  write_string_to(name.as_bytes(), sink)?;
+  sink.put_slice(START_LIST)?;
+  if let Some(val) = value {
+    write_string_to(val, sink)?;
+  }
+  sink.put_slice(END_LIST)?;
+  sink.put_slice(END_COMMAND)
+}
+
+/// Encodes one `SimpleInsertion` `svndiff0` window pair into `sink`.
+fn write_simple_insertion_window_to<S: WireSink>(
+  file: &[u8],
+  header: bool,
+  bytes: &[u8],
+  sink: &mut S,
+) -> Result<(), EditorRefused> {
+  let (prefix, prefix_len) = simple_insertion_prefix(header, bytes.len())
+    .ok_or(EditorRefused::Window(SvndiffError::WindowTooLarge))?;
+  let header_chunk = prefix
+    .get(..prefix_len)
+    .ok_or(EditorRefused::Window(SvndiffError::CorruptWindowHeader))?;
+  write_chunk_to(file, header_chunk, sink)?;
+  write_chunk_to(file, bytes, sink)
+}
+
+/// Encodes one `textdelta-chunk` command into `sink`.
+fn write_chunk_to<S: WireSink>(
+  file: &[u8],
+  bytes: &[u8],
+  sink: &mut S,
+) -> Result<(), EditorRefused> {
+  sink.put_slice(TEXTDELTA_CHUNK)?;
+  write_string_to(file, sink)?;
+  write_string_to(bytes, sink)?;
+  sink.put_slice(END_COMMAND)
+}
+
+/// Encodes `close-file` into `sink`.
+fn write_close_file_to<S: WireSink>(
+  file: &[u8],
+  md5: &[u8; 16],
+  sink: &mut S,
+) -> Result<(), EditorRefused> {
+  sink.put_slice(CLOSE_FILE)?;
+  write_string_to(file, sink)?;
+  sink.put_slice(START_LIST)?;
+  write_string_to(&hex_md5(md5), sink)?;
+  sink.put_slice(END_LIST)?;
+  sink.put_slice(END_COMMAND)
+}
+
+/// Appends one `ra_svn` string item (`<len>:<bytes> `) into `sink`.
+fn write_string_to<S: WireSink>(bytes: &[u8], sink: &mut S) -> Result<(), EditorRefused> {
+  let len = u64::try_from(bytes.len()).map_err(|_| EditorRefused::OutOfOrder)?;
+  let mut digits = [0u8; DECIMAL_DIGITS];
+  sink.put_slice(format_decimal(len, &mut digits))?;
+  sink.put_byte(STRING_COLON)?;
+  sink.put_slice(bytes)?;
+  sink.put_byte(ra_svn::ITEM_END)
+}
+
+/// Appends one `ra_svn` number item (`<value> `) into `sink`.
+fn write_number_to<S: WireSink>(value: u64, sink: &mut S) -> Result<(), EditorRefused> {
+  let mut digits = [0u8; DECIMAL_DIGITS];
+  sink.put_slice(format_decimal(value, &mut digits))?;
+  sink.put_byte(ra_svn::ITEM_END)
+}
+
 /// Outcome of inspecting the top directory frame for a batch-eligible file entry.
-enum BatchProbe {
-  /// Eligible file popped and converted into a [`BatchFileSpec`].
-  File(Box<BatchFileSpec>),
+enum BatchProbe<T = Box<BatchFileSpec>> {
+  /// Eligible file popped and converted into a file specification.
+  File(T),
   /// Unchanged or out-of-depth file popped cleanly with zero wire output.
   Skipped,
   /// Eligible file fits in a fresh batch (`<= max_bytes`) but would overflow the current batch;
@@ -1334,6 +1998,295 @@ impl Drive {
     }
     flush_raw(&mut raw, &mut batch);
     Ok(batch)
+  }
+
+  /// Collects one bounded batch of `ra_svn` wire operations with wave-interned
+  /// [`BatchSharedMeta`] (storing `uuid` once per wave and `(svn:date, svn:author)` once per
+  /// distinct revision, eliminating per-file clones on multi-thousand-file checkouts/updates;
+  /// `W13.2-D3a`, `A-998`).
+  ///
+  /// Preserves exact DFS ordering, `raw_target_paths` live-authz tracking, mid-`DeltaPiece`
+  /// framing, and `should_stop()` cooperative pacing.
+  ///
+  /// # Errors
+  /// [`EditorRefused`] if the encoder rejects an out-of-order or overly deep editor call.
+  pub fn collect_fused_wire_batch<R: Repository + ?Sized>(
+    &mut self,
+    encoder: &mut RaSvnDriveEncoder,
+    sources: &Sources<'_, R>,
+    (max_files, max_bytes): (usize, u64),
+    should_stop: impl Fn() -> bool,
+  ) -> Result<CollectedFusedBatch, EditorRefused> {
+    let mut batch = CollectedFusedBatch {
+      ops: Vec::new(),
+      meta: BatchSharedMeta::new(self.uuid.clone()),
+      file_count: 0,
+      text_bytes: 0,
+      raw_bytes: 0,
+      prop_bytes: 0,
+      raw_target_paths: Vec::new(),
+      waiting: None,
+      closed_edit: false,
+      aborted: None,
+      has_answer_checked_call: false,
+    };
+    let mut raw = Vec::new();
+    let mut seen_raw_paths = BTreeSet::new();
+    let max_files = max_files.max(1);
+    let raw_cap = if max_bytes > 0 {
+      max_bytes
+    } else {
+      WINDOW_LIMIT
+    };
+    let mut skipped_since_check = 0usize;
+    while encoder.in_delta_piece()
+      || !fused_batch_limit_reached(&batch, raw.len(), (max_files, raw_cap), &should_stop)
+    {
+      let step = self.step_fused_batch_once(
+        encoder,
+        sources,
+        max_bytes,
+        (
+          &mut raw,
+          &mut batch,
+          &mut seen_raw_paths,
+          &mut skipped_since_check,
+        ),
+        &should_stop,
+      )?;
+      if !step {
+        break;
+      }
+    }
+    flush_fused_raw(&mut raw, &mut batch);
+    Ok(batch)
+  }
+
+  /// Executes one iteration of [`Self::collect_fused_wire_batch`], returning `false` when the batch
+  /// should stop.
+  fn step_fused_batch_once<R: Repository + ?Sized>(
+    &mut self,
+    encoder: &mut RaSvnDriveEncoder,
+    sources: &Sources<'_, R>,
+    max_bytes: u64,
+    (raw, batch, seen_raw_paths, skipped_since_check): (
+      &mut Vec<u8>,
+      &mut CollectedFusedBatch,
+      &mut BTreeSet<String>,
+      &mut usize,
+    ),
+    should_stop: &impl Fn() -> bool,
+  ) -> Result<bool, EditorRefused> {
+    let current_bytes = batch.total_wire_bytes().saturating_add(u64_len(raw.len()));
+    let has_output = !batch.ops.is_empty() || !raw.is_empty();
+    match self.try_collect_fused_file(
+      encoder,
+      sources,
+      &mut batch.meta,
+      (max_bytes, current_bytes, has_output),
+    ) {
+      Ok(BatchProbe::File((spec, exact_wire))) => {
+        record_fused_file(raw, batch, spec, exact_wire);
+        *skipped_since_check = 0;
+        return Ok(true);
+      }
+      Ok(BatchProbe::Full) => return Ok(false),
+      Ok(BatchProbe::Skipped) => return Ok(!skipped_should_stop(skipped_since_check, should_stop)),
+      Ok(BatchProbe::Fallback) => {}
+      Err(failure) => self.fail(failure),
+    }
+    Ok(
+      match self.step_fused_raw_into(encoder, sources, (raw, batch, seen_raw_paths))? {
+        RawStep::Continue => true,
+        RawStep::Paused => !should_stop(),
+        RawStep::Stop => false,
+      },
+    )
+  }
+
+  /// Advances one non-batched [`Drive::next`] step into `raw` for [`Self::collect_fused_wire_batch`].
+  fn step_fused_raw_into<R: Repository + ?Sized>(
+    &mut self,
+    encoder: &mut RaSvnDriveEncoder,
+    sources: &Sources<'_, R>,
+    (raw, batch, seen_raw_paths): (
+      &mut Vec<u8>,
+      &mut CollectedFusedBatch,
+      &mut BTreeSet<String>,
+    ),
+  ) -> Result<RawStep, EditorRefused> {
+    let target_path = self.target_path.clone();
+    match self.next(sources, 1) {
+      Next::Paused => Ok(RawStep::Paused),
+      Next::Waiting(wanted) => {
+        batch.waiting = Some(wanted);
+        Ok(RawStep::Stop)
+      }
+      Next::Ended => Ok(RawStep::Stop),
+      Next::Call(call) => {
+        if super::super::exchange::looks_for_answer(&call, encoder.absent_entries) {
+          batch.has_answer_checked_call = true;
+        }
+        let is_delete = matches!(call, Call::Delete { .. });
+        record_raw_call_paths(
+          &call,
+          encoder,
+          &target_path,
+          (&mut batch.raw_target_paths, seen_raw_paths),
+        )?;
+        let is_close = matches!(call, Call::CloseEdit);
+        let is_abort = matches!(call, Call::AbortEdit);
+        encoder.write_call(&call, raw)?;
+        if is_delete {
+          record_deleted_raw_path(
+            self.current.as_ref(),
+            sources.rules,
+            (&mut batch.raw_target_paths, seen_raw_paths),
+          );
+        }
+        if is_close {
+          batch.closed_edit = true;
+          return Ok(RawStep::Stop);
+        }
+        if is_abort {
+          batch.aborted = self.failure().cloned();
+          return Ok(RawStep::Stop);
+        }
+        Ok(RawStep::Continue)
+      }
+    }
+  }
+
+  /// Probes and builds one interned [`FusedFileSpec`] + exact wire byte length against `meta`.
+  fn try_collect_fused_file<R: Repository + ?Sized>(
+    &mut self,
+    encoder: &mut RaSvnDriveEncoder,
+    sources: &Sources<'_, R>,
+    meta: &mut BatchSharedMeta,
+    (max_bytes, collected_bytes, has_output): (u64, u64, bool),
+  ) -> Result<BatchProbe<(Box<FusedFileSpec>, u64)>, DriveFailure> {
+    if max_bytes == 0 || !self.can_probe_batch_file(encoder) {
+      return Ok(BatchProbe::Fallback);
+    }
+    let Some((entry, t_entry)) = self.probe_front_file_entry() else {
+      return Ok(BatchProbe::Fallback);
+    };
+    let Some(entry) = entry else {
+      pop_front_target(&mut self.frames);
+      return Ok(BatchProbe::Skipped);
+    };
+    let Some(related) = self.relate(&entry, sources) else {
+      pop_front_target(&mut self.frames);
+      return Ok(BatchProbe::Skipped);
+    };
+    if let Some(probe) = self.batch_file_fit(
+      sources,
+      &entry,
+      t_entry,
+      related,
+      (max_bytes, collected_bytes, has_output),
+    ) {
+      return Ok(map_empty_probe(probe));
+    }
+    self.reserve_and_build_fused_file(
+      encoder,
+      sources,
+      meta,
+      (&entry, t_entry),
+      (related, max_bytes, collected_bytes, has_output),
+    )
+  }
+
+  /// Interns revprops for `t_entry.created`, builds [`FusedFileSpec`], verifies its exact wire
+  /// length against `max_bytes`, and only commits token reservation & pops the entry when it fits.
+  fn reserve_and_build_fused_file<R: Repository + ?Sized>(
+    &mut self,
+    encoder: &mut RaSvnDriveEncoder,
+    sources: &Sources<'_, R>,
+    meta: &mut BatchSharedMeta,
+    (entry, t_entry): (&super::EntryUpdate, super::Dirent),
+    (related, max_bytes, collected_bytes, has_output): (bool, u64, u64, bool),
+  ) -> Result<BatchProbe<(Box<FusedFileSpec>, u64)>, DriveFailure> {
+    let Ok((parent_token_id, file_token_id)) = encoder.peek_file_tokens() else {
+      return Ok(BatchProbe::Fallback);
+    };
+    meta.intern_revision(sources, t_entry.created)?;
+    let spec = self.build_fused_file_spec(
+      sources,
+      entry,
+      t_entry,
+      related,
+      (parent_token_id, file_token_id),
+    )?;
+    let Some(file_wire) = spec.exact_wire_len(meta) else {
+      return Ok(BatchProbe::Fallback);
+    };
+    self.commit_fused_file_probe(
+      encoder,
+      spec,
+      (file_wire, max_bytes, collected_bytes, has_output),
+    )
+  }
+
+  /// Checks wire fit against `(max_bytes, collected_bytes)`, reserves the file token, pops the
+  /// front entry, and updates the direct-window counter.
+  fn commit_fused_file_probe(
+    &mut self,
+    encoder: &mut RaSvnDriveEncoder,
+    spec: FusedFileSpec,
+    (file_wire, max_bytes, collected_bytes, has_output): (u64, u64, u64, bool),
+  ) -> Result<BatchProbe<(Box<FusedFileSpec>, u64)>, DriveFailure> {
+    if file_wire > max_bytes {
+      return Ok(BatchProbe::Fallback);
+    }
+    if has_output && collected_bytes.saturating_add(file_wire) > max_bytes {
+      return Ok(BatchProbe::Full);
+    }
+    if encoder.reserve_file_token().is_err() {
+      return Ok(BatchProbe::Fallback);
+    }
+    pop_front_target(&mut self.frames);
+    if spec.sends_text() && spec.text_deltas && spec.text_size > 0 {
+      let windows = spec.text_size.div_ceil(WINDOW_LIMIT);
+      self.direct_svndiff0_windows = self.direct_svndiff0_windows.saturating_add(windows);
+    }
+    Ok(BatchProbe::File((Box::new(spec), file_wire)))
+  }
+
+  /// Builds [`FusedFileSpec`] without cloning `uuid`, `committed_date`, or `last_author`.
+  fn build_fused_file_spec<R: Repository + ?Sized>(
+    &self,
+    sources: &Sources<'_, R>,
+    entry: &super::EntryUpdate,
+    t_entry: super::Dirent,
+    related: bool,
+    (parent_token_id, file_token_id): (u64, u64),
+  ) -> Result<FusedFileSpec, DriveFailure> {
+    let has_source = related && entry.s_path.is_some();
+    let user_props = batch_user_props(sources, entry.s_entry.filter(|_| has_source), t_entry)?;
+    let (kind, send_text) = batch_file_kind(related, entry.s_rev, entry.s_entry, t_entry);
+    let (text_identity, text_size) = if send_text && self.text_deltas {
+      match t_entry.text.filter(|t| t.size > 0) {
+        Some(text) => (Some(text.identity), text.size),
+        None => (None, 0),
+      }
+    } else {
+      (None, 0)
+    };
+    Ok(FusedFileSpec {
+      parent_token_id,
+      file_token_id,
+      editor_path: entry.e_path.clone(),
+      target_path: entry.t_path.clone(),
+      kind,
+      committed_rev: t_entry.created,
+      has_source,
+      user_props,
+      text_identity,
+      text_size,
+      md5: t_entry.md5(),
+      text_deltas: self.text_deltas,
+    })
   }
 
   /// Executes one iteration of [`Self::collect_wire_batch`], returning `false` when the batch
@@ -1792,6 +2745,56 @@ fn batch_user_props<R: Repository + ?Sized>(
 fn pop_front_target(frames: &mut [Frame]) {
   if let Some(Frame::Directory(dir)) = frames.last_mut() {
     let _ = dir.t_entries.pop_first();
+  }
+}
+
+/// Maps a non-`File` [`BatchProbe`] produced by [`Drive::batch_file_fit`] to another payload type.
+fn map_empty_probe<A, B>(probe: BatchProbe<A>) -> BatchProbe<B> {
+  match probe {
+    BatchProbe::Skipped => BatchProbe::Skipped,
+    BatchProbe::Full => BatchProbe::Full,
+    BatchProbe::Fallback | BatchProbe::File(_) => BatchProbe::Fallback,
+  }
+}
+
+/// Whether fused `batch` + buffered `raw_len` bytes has reached its file count, cumulative exact
+/// wire byte cap, or cooperative stop condition.
+fn fused_batch_limit_reached(
+  batch: &CollectedFusedBatch,
+  raw_len: usize,
+  (max_files, raw_cap): (usize, u64),
+  should_stop: &impl Fn() -> bool,
+) -> bool {
+  let has_output = !batch.ops.is_empty() || raw_len > 0;
+  if has_output && should_stop() {
+    return true;
+  }
+  let total_bytes = batch.total_wire_bytes().saturating_add(u64_len(raw_len));
+  batch.file_count >= max_files || (has_output && total_bytes >= raw_cap)
+}
+
+/// Flushes preceding `raw` wire bytes and appends a newly collected [`FusedFileSpec`].
+fn record_fused_file(
+  raw: &mut Vec<u8>,
+  batch: &mut CollectedFusedBatch,
+  spec: Box<FusedFileSpec>,
+  file_wire: u64,
+) {
+  flush_fused_raw(raw, batch);
+  batch.text_bytes = batch.text_bytes.saturating_add(spec.text_size);
+  batch.prop_bytes = batch
+    .prop_bytes
+    .saturating_add(file_wire.saturating_sub(spec.text_size));
+  batch.file_count = batch.file_count.saturating_add(1);
+  batch.has_answer_checked_call = true;
+  batch.ops.push(FusedBatchOp::File(spec));
+}
+
+/// Moves accumulated `raw` bytes into `batch.ops` as `FusedBatchOp::Raw` when non-empty.
+fn flush_fused_raw(raw: &mut Vec<u8>, batch: &mut CollectedFusedBatch) {
+  if !raw.is_empty() {
+    batch.raw_bytes = batch.raw_bytes.saturating_add(u64_len(raw.len()));
+    batch.ops.push(FusedBatchOp::Raw(std::mem::take(raw)));
   }
 }
 

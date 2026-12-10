@@ -3379,3 +3379,100 @@ fn r4_p1_delta_piece_abort_and_order_invariants() {
   assert_eq!(ed_out, batch_out);
   assert_complete_ra_svn_commands("delta_piece_abort_invariants", &batch_out);
 }
+
+/// W13.2-D3a (`A-998`): Do: run `Drive::collect_fused_wire_batch` (with `BatchSharedMeta`
+/// interning) + direct exact-offset `encode_fused_file_into_slice` over all recorded `svnserve`
+/// sessions under both loopback and non-loopback encodings. Expect: every file's `exact_wire_len`
+/// equals its actual encoded slice byte count with zero slack, `meta.revprops` interns revisions,
+/// and the resulting wire stream matches serial `Drive::next` + `EditorWriter` byte-for-byte.
+#[test]
+fn fused_interned_batch_and_slice_encoder_match_serial_editor_writer_byte_for_byte() {
+  let capabilities = ClientCapabilities {
+    svndiff1: true,
+    accepts_svndiff2: true,
+    absent_entries: true,
+    depth: true,
+    mergeinfo: true,
+    log_revprops: true,
+  };
+  let (index, green) = repository();
+  let whole_green = WholeGreen(&green);
+  let anonymous = rules_of(None);
+  let mut total_fused_files = 0usize;
+  for is_loopback in [true, false] {
+    let encoding = report_encoding(&capabilities, is_loopback);
+    for session in SESSIONS {
+      let theirs = recorded_drive(session.server);
+      if theirs.is_empty() || session.name == "hostile-report-early-edit-response.1" {
+        continue;
+      }
+      let report = finished_report(*session);
+      let locks = locks_of(session.name, &report);
+      let sources = Sources {
+        index: &index,
+        repository: &whole_green,
+        locks: &locks,
+        now: AprTime(0),
+        rules: Some(&anonymous),
+      };
+      let mut scalar_drive = Drive::new(report.clone(), crate::report::recorded::UUID)
+        .with_encoding(encoding.0, encoding.1)
+        .with_direct_updates(is_loopback);
+      let scalar_wire = run_serial_wire(&mut scalar_drive, &sources, &capabilities, encoding);
+
+      let mut fused_drive = Drive::new(report, crate::report::recorded::UUID)
+        .with_encoding(encoding.0, encoding.1)
+        .with_direct_updates(is_loopback);
+      let mut encoder = RaSvnDriveEncoder::new(&capabilities, MOST_OPEN, encoding);
+      let mut fused_wire = Vec::new();
+      loop {
+        let batch = fused_drive
+          .collect_fused_wire_batch(&mut encoder, &sources, (4, 128 * 1024), || false)
+          .unwrap();
+        assert!(batch.waiting.is_none());
+        total_fused_files += batch.file_count;
+        let sliced_meta = batch.meta.slice_for_ops(&batch.ops);
+        let mut op_ranges = Vec::with_capacity(batch.ops.len());
+        let mut cursor = 0usize;
+        for op in &batch.ops {
+          let len = match op {
+            batch::FusedBatchOp::Raw(bytes) => bytes.len(),
+            batch::FusedBatchOp::File(spec) => {
+              usize::try_from(spec.exact_wire_len(&sliced_meta).unwrap()).unwrap()
+            }
+          };
+          op_ranges.push(cursor..cursor + len);
+          cursor += len;
+        }
+        let mut slab = vec![0u8; cursor];
+        for (op, range) in batch.ops.iter().zip(op_ranges) {
+          match op {
+            batch::FusedBatchOp::Raw(bytes) => slab[range].copy_from_slice(bytes),
+            batch::FusedBatchOp::File(spec) => {
+              let text = spec
+                .text_identity
+                .as_ref()
+                .map(|id| green.texts[id].as_slice())
+                .unwrap_or(&[]);
+              batch::encode_fused_file_into_slice(spec, &sliced_meta, text, &mut slab[range])
+                .unwrap();
+            }
+          }
+        }
+        fused_wire.extend_from_slice(&slab);
+        if batch.closed_edit || batch.aborted.is_some() || batch.ops.is_empty() {
+          break;
+        }
+      }
+      assert_eq!(
+        fused_wire, scalar_wire,
+        "session {} (loopback={is_loopback}): fused wire diverged from scalar oracle",
+        session.name
+      );
+    }
+  }
+  assert!(
+    total_fused_files > 0,
+    "non-vacuity: must encode fused files"
+  );
+}

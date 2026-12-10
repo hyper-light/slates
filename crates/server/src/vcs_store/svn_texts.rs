@@ -396,6 +396,18 @@ pub(crate) const BASE_PREFETCHED: &str = "vcs_store.svn_texts.base_prefetched";
 /// overlapping `StoreOwner` I/O concurrently with current-batch `receive_paced` and TCP writes.
 /// Format: a counter name in the status report.
 pub(crate) const PREFETCH_OVERLAP_HITS: &str = "vcs_store.svn_texts.prefetch_overlap_hits";
+/// Counter: raw on-disk text bytes read, plain-BLAKE3 verified, and wire-encoded through the fused
+/// single-pass `BulkPool` checkout/update pipeline (`W13.2-D3a`, `A-998`). Format: counter name.
+pub(crate) const SVN_FUSED_RAW_BYTES: &str = "vcs.svn.checkout.fused_raw_bytes";
+/// Counter: fused checkout/update waves completed through the single-pass `BulkPool` pipeline
+/// (`W13.2-D3a`, `A-998`). Format: counter name.
+pub(crate) const SVN_FUSED_WAVES: &str = "vcs.svn.checkout.fused_waves";
+/// Counter: Wave `N+1` fused batches launched and overlapped concurrently with Wave `N` socket
+/// writes (`W13.2-D3a`, `A-998`). Format: counter name.
+pub(crate) const SVN_OVERLAPPED_WAVES: &str = "vcs.svn.checkout.overlapped_waves";
+/// Counter: active-wave read-only `LOG_FILE` handles reused across consecutive waves without
+/// calling `log_reader()` or `try_clone()` (`W13.2-D3a`, `A-998`). Format: counter name.
+pub(crate) const SVN_READER_REUSES: &str = "vcs.svn.checkout.reader_reuses";
 
 /// Shape: 1-deep double-buffered prefetch holds at most two half-ceiling batches concurrently
 /// (one active batch in [`Pieces::cached`] plus one in-flight next batch reserved from
@@ -2277,6 +2289,927 @@ pub(crate) fn rehold_head(state: &mut ShardState, id: RepositoryId, green: DbVol
   let mut head = Vec::new();
   files_at(records.index(), "/", records.youngest(), &mut head);
   follow(state, green, &[], &head);
+}
+
+/// Derived steady-state fused checkout/update wave byte cap (R3, `W13.2-D3a`, `A-998`):
+/// `min(ceil(max(1, workers) / INBOX_SLOTS) * max(large_class_bytes, PIECE_BYTES),
+/// Store::admittable / (INBOX_SLOTS * PREFETCH_BUFFERS))`, collapsing to `0` under pressure hold
+/// (`admittable == 0`).
+pub(crate) fn derived_svn_steady_wave_bytes(
+  admittable: u64,
+  workers: usize,
+  large_class_bytes: u64,
+) -> slates_machine::Derived<u64> {
+  slates_machine::derived!(
+    {
+      let inbox = u64::try_from(crate::bulk_pool::INBOX_SLOTS)
+        .unwrap_or(1)
+        .max(1);
+      let piece = u64::try_from(slates_store::store::PIECE_BYTES).unwrap_or(u64::MAX);
+      let unit = large_class_bytes.max(piece);
+      let budget_divisor = inbox.saturating_mul(PREFETCH_BUFFERS).max(1);
+      let budget_share = admittable.checked_div(budget_divisor).unwrap_or(0);
+      let active_workers = u64::try_from(workers.max(1)).unwrap_or(u64::MAX);
+      let worker_target = active_workers.div_ceil(inbox).saturating_mul(unit);
+      worker_target.min(budget_share)
+    },
+    "min(ceil(max(1, workers) / bulk_pool::INBOX_SLOTS) * max(large_class_bytes, PIECE_BYTES), Store::admittable / (bulk_pool::INBOX_SLOTS * PREFETCH_BUFFERS))",
+    [
+      "store.admittable",
+      "bulk_pool::worker_count",
+      "bulk_pool::INBOX_SLOTS",
+      "svn_texts::PREFETCH_BUFFERS",
+      "config.large_class_bytes",
+      "store.piece_bytes",
+    ]
+  )
+}
+
+/// Derived Wave 1 ramp byte cap for low checkout/update TTFT (R3, `W13.2-D3a`, `A-998`):
+/// `min(steady_wave_bytes, ceil(max(1, workers) / (INBOX_SLOTS * PREFETCH_BUFFERS)) *
+/// max(large_class_bytes, PIECE_BYTES))`, starting Wave 1 at `4 MiB` on a 13-worker host vs `7 MiB`
+/// steady waves while strictly honoring live `Store::admittable()`.
+pub(crate) fn derived_svn_wave1_bytes(
+  admittable: u64,
+  workers: usize,
+  large_class_bytes: u64,
+) -> slates_machine::Derived<u64> {
+  let steady = derived_svn_steady_wave_bytes(admittable, workers, large_class_bytes).get();
+  slates_machine::derived!(
+    {
+      let inbox = u64::try_from(crate::bulk_pool::INBOX_SLOTS)
+        .unwrap_or(1)
+        .max(1);
+      let piece = u64::try_from(slates_store::store::PIECE_BYTES).unwrap_or(u64::MAX);
+      let unit = large_class_bytes.max(piece);
+      let ramp_divisor = inbox.saturating_mul(PREFETCH_BUFFERS).max(1);
+      let active_workers = u64::try_from(workers.max(1)).unwrap_or(u64::MAX);
+      let ramp_target = active_workers.div_ceil(ramp_divisor).saturating_mul(unit);
+      ramp_target.min(steady)
+    },
+    "min(steady_wave_bytes, ceil(max(1, workers) / (bulk_pool::INBOX_SLOTS * PREFETCH_BUFFERS)) * max(large_class_bytes, PIECE_BYTES))",
+    [
+      "store.admittable",
+      "bulk_pool::worker_count",
+      "bulk_pool::INBOX_SLOTS",
+      "svn_texts::PREFETCH_BUFFERS",
+      "config.large_class_bytes",
+      "store.piece_bytes",
+    ]
+  )
+}
+
+/// Derives `(max_files, max_bytes)` for one fused SVN checkout/update wave on `state` (R3).
+/// Returns `max_bytes == 0` under pressure hold (`admittable == 0`) so `collect_fused_wire_batch`
+/// degrades cleanly to bounded piecewise streaming without uncharged allocations.
+pub(crate) fn fused_wave_limits_in(state: &mut ShardState, is_first_wave: bool) -> (usize, u64) {
+  crate::content_holder::charge_held(state);
+  let admittable = state.store.admittable();
+  if state.store.budget.hold() > 0 && admittable == 0 {
+    return (1, 0);
+  }
+  let workers = crate::bulk_pool::worker_count();
+  let large = state.config.large_class_bytes;
+  let max_bytes = if is_first_wave {
+    derived_svn_wave1_bytes(admittable, workers, large).get()
+  } else {
+    derived_svn_steady_wave_bytes(admittable, workers, large).get()
+  };
+  let envelope = u64::try_from(slates_svn::report::drive::FILE_WIRE_ENVELOPE_BYTES)
+    .unwrap_or(1)
+    .max(1);
+  let max_files = usize::try_from(max_bytes.checked_div(envelope).unwrap_or(0))
+    .unwrap_or(usize::MAX)
+    .max(1);
+  (max_files, max_bytes)
+}
+
+/// Daemon-wide transient cloned-FD ceiling for SVN fused checkout/update waves (`workers.max(1) *
+/// INBOX_SLOTS`, matching `DirectPackParallel`, R3).
+pub(crate) fn svn_fd_ceiling(workers: usize) -> usize {
+  crate::vcs_store::parallel_read::derived_parallel_fd_budget(workers.max(1)).get()
+}
+
+/// Read-only `LOG_FILE` descriptor paired with its daemon-wide [`FdPermit`] (`W13.2-D3a`, `A-998`).
+///
+/// Field declaration order is load-bearing for `Drop`: `reader` closes the duplicated OS
+/// descriptor strictly BEFORE `_permit` decrements the daemon-wide FD permit counter.
+pub(crate) struct ParkedRawReader {
+  pub(crate) reader: slates_store::verify::ImmutableLogReader,
+  pub(crate) _permit: crate::vcs_store::parallel_read::FdPermit,
+}
+
+/// Active-wave `(ImmutableLogReader, FdPermit)` pool keyed by store `seal` (`W13.2-D3a`, `A-998`).
+///
+/// Retains ONE `base` reader plus `<= workers - 1` extra cloned worker readers across consecutive
+/// active waves with matching `seal`. Whenever NO next wave is actively launching/running (e.g.,
+/// stalled/slow TCP client draining Wave `N`, final wave, budget pressure, error, cancel, or
+/// `Drop`), extra worker permits are released immediately so stalled checkouts never starve the
+/// daemon-wide FD pool.
+#[derive(Default)]
+pub(crate) struct ActiveWaveReaders {
+  seal: Option<[u8; slates_store::log::SEAL_BYTES]>,
+  base: Option<ParkedRawReader>,
+  extras: Vec<ParkedRawReader>,
+}
+
+impl ActiveWaveReaders {
+  /// Whether a base reader is currently held for reuse.
+  pub(crate) fn has_base(&self) -> bool {
+    self.base.is_some()
+  }
+
+  /// Current store `seal` key bound to held readers, if any.
+  pub(crate) fn seal(&self) -> Option<[u8; slates_store::log::SEAL_BYTES]> {
+    self.seal
+  }
+
+  /// Installs a freshly obtained base reader keyed by `seal`, dropping any prior readers.
+  pub(crate) fn install_base(
+    &mut self,
+    seal: [u8; slates_store::log::SEAL_BYTES],
+    base: ParkedRawReader,
+  ) {
+    self.extras.clear();
+    self.base = Some(base);
+    self.seal = Some(seal);
+  }
+
+  /// Immediately drops all extra worker `(ImmutableLogReader, FdPermit)` handles while keeping
+  /// the single `base` reader (at most 1 FD held when no next wave is launching).
+  pub(crate) fn release_extra_readers(&mut self) {
+    self.extras.clear();
+  }
+
+  /// Immediately drops ALL held readers and returns every `FdPermit` to the server pool.
+  pub(crate) fn clear(&mut self) {
+    self.extras.clear();
+    self.base = None;
+    self.seal = None;
+  }
+
+  /// Checks out `1..=desired_workers` readers for an active wave matching `seal`, reusing `base`
+  /// and cached `extras` first, cloning up to the remaining `FdPermit` allowance, and immediately
+  /// dropping any surplus cached extras. Returns `(readers, reused_extra_count)`.
+  pub(crate) fn take_for_wave(
+    &mut self,
+    seal: [u8; slates_store::log::SEAL_BYTES],
+    desired_workers: usize,
+    fd_ceiling: usize,
+  ) -> Option<(Vec<ParkedRawReader>, u64)> {
+    if self.seal != Some(seal) {
+      return None;
+    }
+    let base = self.base.take()?;
+    let need_extras = desired_workers.saturating_sub(1);
+    if need_extras == 0 {
+      self.extras.clear();
+      return Some((vec![base], 0));
+    }
+    let mut readers = Vec::with_capacity(desired_workers);
+    let mut reused_extras = 0u64;
+    while readers.len() < need_extras {
+      let Some(cached) = self.extras.pop() else {
+        break;
+      };
+      readers.push(cached);
+      reused_extras = reused_extras.saturating_add(1);
+    }
+    self.extras.clear();
+    let missing = need_extras.saturating_sub(readers.len());
+    if missing > 0 {
+      let mut permits =
+        crate::vcs_store::parallel_read::FdPermitBatch::try_acquire_up_to(missing, fd_ceiling);
+      while let Some(permit) = permits.take_one() {
+        let Ok(cloned) = base.reader.try_clone() else {
+          break;
+        };
+        readers.push(ParkedRawReader {
+          reader: cloned,
+          _permit: permit,
+        });
+      }
+    }
+    readers.insert(0, base);
+    Some((readers, reused_extras))
+  }
+
+  /// Returns wave readers after a wave completes: keeps `first` as `base`, and retains remaining
+  /// extra worker readers ONLY when `keep_extras` is `true` (immediately dropping all extra worker
+  /// `FdPermit`s otherwise).
+  pub(crate) fn restore_from_wave(
+    &mut self,
+    seal: [u8; slates_store::log::SEAL_BYTES],
+    readers: Vec<ParkedRawReader>,
+    keep_extras: bool,
+  ) {
+    self.extras.clear();
+    let mut iter = readers.into_iter();
+    let Some(first) = iter.next() else {
+      return;
+    };
+    self.seal = Some(seal);
+    self.base = Some(first);
+    if keep_extras {
+      self.extras.extend(iter);
+    }
+  }
+}
+
+impl Drop for ActiveWaveReaders {
+  fn drop(&mut self) {
+    self.clear();
+  }
+}
+
+/// Planned text inputs for one fused SVN checkout/update wave (`W13.2-D3a`, `A-998`).
+pub(crate) struct PlannedFusedTexts {
+  /// Exact-offset on-disk raw spans keyed by `ContentIdentity` (assigned to worker chunks on Shard
+  /// 0 so workers perform ZERO `BTreeMap` lookups!).
+  pub(crate) raw_spans: BTreeMap<ContentIdentity, slates_store::verify::RawTextSpan>,
+  /// Texts already RAM-resident on the shard or resolved via serial fallback (deltified,
+  /// `Form::Chunk`, or staged). Empty on cold raw-text checkouts.
+  pub(crate) inline_texts: BTreeMap<ContentIdentity, Vec<u8>>,
+  /// Store `durable_end` snapshot authorizing every span in `raw_spans`.
+  pub(crate) durable_end: u64,
+  /// Store `seal` key authorizing active-wave reader reuse.
+  pub(crate) seal: [u8; slates_store::log::SEAL_BYTES],
+  /// `1` when the cached base reader matched `seal` (zero `log_reader()` `dup()`), else `0`.
+  pub(crate) base_reader_reused: u64,
+  /// Store handle + repository u128 retained for typed `Store::text_whole` attribution if a worker
+  /// observes `FusedWorkerError::VerifyMismatch`.
+  pub(crate) disk: Option<(slates_store::owner::StoreHandle, u128)>,
+}
+
+/// Live `ShardBudget` guards covering resident and serial-fallback inline buffers held inside
+/// [`PlannedFusedTexts`] before worker dispatch (`W13.2-D3a`, `A-998`).
+pub(crate) struct FusedPlanBudget {
+  _resident: crate::vcs_store::parallel_read::ShardBudgetGuard,
+  _fallback: crate::vcs_store::parallel_read::ShardBudgetGuard,
+}
+
+impl FusedPlanBudget {
+  /// Empty zero-byte plan budget guard.
+  pub(crate) const fn empty() -> Self {
+    Self {
+      _resident: crate::vcs_store::parallel_read::ShardBudgetGuard::empty(),
+      _fallback: crate::vcs_store::parallel_read::ShardBudgetGuard::empty(),
+    }
+  }
+}
+
+/// Plans all non-empty target texts for one fused checkout/update wave: scans RAM-resident texts
+/// under a `ShardBudgetGuard`, resolves remaining texts via additive `StoreHandle::plan_raw_texts`
+/// (reusing `active_readers`'s base reader when `seal` matches), and resolves any deltified /
+/// `Form::Chunk` / staged fallback texts via `StoreHandle::texts`.
+///
+/// # Errors
+/// [`LoadBatchError::Budget`] on transient `ShardBudget` or daemon FD-pool saturation (caller
+/// degrades cleanly to bounded piecewise streaming); [`LoadBatchError::StoreMissing`] on missing
+/// or corrupt store rows (`E160004`).
+pub(crate) async fn plan_fused_wave_texts(
+  repository: RepositoryId,
+  held: Option<&crate::vcs_store::svn_view::SvnHold>,
+  needed: &[(ContentIdentity, u64)],
+  active_readers: &mut ActiveWaveReaders,
+) -> Result<(PlannedFusedTexts, FusedPlanBudget), LoadBatchError> {
+  use crate::vcs_store::parallel_read::ShardBudgetGuard;
+  let unique = dedup_batch_requests(needed);
+  if unique.is_empty() {
+    return Ok((empty_planned_fused_texts(), FusedPlanBudget::empty()));
+  }
+  let (inline_texts, missing, resident_guard) =
+    crate::state::with_state(|state| collect_resident_fused_in(state, repository, held, &unique))
+      .ok_or(LoadBatchError::StoreMissing)??;
+  if missing.is_empty() {
+    let planned = PlannedFusedTexts {
+      inline_texts,
+      ..empty_planned_fused_texts()
+    };
+    let budget = FusedPlanBudget {
+      _resident: resident_guard,
+      _fallback: ShardBudgetGuard::empty(),
+    };
+    return Ok((planned, budget));
+  }
+  plan_disk_fused_texts(
+    repository,
+    (inline_texts, missing, resident_guard),
+    active_readers,
+  )
+  .await
+}
+
+/// Resolves non-resident wave texts via `plan_raw_texts` (with active-wave base reader reuse)
+/// plus serial fallback for deltified/chunked/staged entries.
+async fn plan_disk_fused_texts(
+  repository: RepositoryId,
+  (mut inline_texts, missing, resident_guard): ResidentFusedBatch,
+  active_readers: &mut ActiveWaveReaders,
+) -> Result<(PlannedFusedTexts, FusedPlanBudget), LoadBatchError> {
+  use crate::vcs_store::parallel_read::ShardBudgetGuard;
+  let Some(Some(disk)) = crate::state::with_state(|state| state.vcs_disk.clone()) else {
+    let _ = crate::state::with_state(|state| state.count(PIECE_UNFETCHED, 1));
+    return Err(LoadBatchError::StoreMissing);
+  };
+  let from = u128::from_be_bytes(repository.bytes);
+  let (plan, base_reader_reused) =
+    plan_raw_with_reader_reuse(&disk, from, &missing, active_readers).await?;
+  let (raw_spans, fallback_reqs) = classify_raw_text_plan(&missing, &plan)?;
+  let fallback_guard = if fallback_reqs.is_empty() {
+    ShardBudgetGuard::empty()
+  } else {
+    fetch_fused_fallback_texts(&disk, from, fallback_reqs, &mut inline_texts).await?
+  };
+  Ok((
+    PlannedFusedTexts {
+      raw_spans,
+      inline_texts,
+      durable_end: plan.durable_end,
+      seal: plan.seal,
+      base_reader_reused,
+      disk: Some((disk, from)),
+    },
+    FusedPlanBudget {
+      _resident: resident_guard,
+      _fallback: fallback_guard,
+    },
+  ))
+}
+
+/// Empty zero-text [`PlannedFusedTexts`].
+fn empty_planned_fused_texts() -> PlannedFusedTexts {
+  PlannedFusedTexts {
+    raw_spans: BTreeMap::new(),
+    inline_texts: BTreeMap::new(),
+    durable_end: 0,
+    seal: [0u8; slates_store::log::SEAL_BYTES],
+    base_reader_reused: 0,
+    disk: None,
+  }
+}
+
+/// Result of scanning shard RAM for a fused wave under `ShardBudgetGuard`.
+type ResidentFusedBatch = (
+  BTreeMap<ContentIdentity, Vec<u8>>,
+  Vec<(ContentIdentity, u64)>,
+  crate::vcs_store::parallel_read::ShardBudgetGuard,
+);
+
+/// Reads already-resident texts for `unique` synchronously on the shard, charging exact copied
+/// bytes to `ShardBudgetGuard` before copying.
+fn collect_resident_fused_in(
+  state: &mut ShardState,
+  repository: RepositoryId,
+  held: Option<&crate::vcs_store::svn_view::SvnHold>,
+  unique: &[(ContentIdentity, u64)],
+) -> Result<ResidentFusedBatch, LoadBatchError> {
+  let estimated = lend_held_or_live(state, repository, held, |lent| {
+    estimate_resident_bytes_in_view(lent.repository.texts, unique)
+  })
+  .ok_or(LoadBatchError::StoreMissing)?;
+  let mut guard = reserve_resident_guard_in(state, estimated)?;
+  let (loaded, missing, cache_hits, copied) = lend_held_or_live(state, repository, held, |lent| {
+    scan_resident_texts_in_view(lent.repository.texts, unique)
+  })
+  .ok_or(LoadBatchError::StoreMissing)?;
+  if copied < estimated {
+    guard.release_part(estimated.saturating_sub(copied));
+  }
+  if cache_hits > 0 {
+    state.count(PIECE_CACHE_HITS, cache_hits);
+  }
+  Ok((loaded, missing, guard))
+}
+
+/// Sums byte sizes of entries in `unique` that are already fully resident in `texts`.
+fn estimate_resident_bytes_in_view(
+  texts: &HeadTexts<'_>,
+  unique: &[(ContentIdentity, u64)],
+) -> u64 {
+  unique.iter().fold(0u64, |acc, &(identity, size)| {
+    if is_resident_exact_in_view(texts, &identity, size) {
+      acc.saturating_add(size)
+    } else {
+      acc
+    }
+  })
+}
+
+/// Reserves `estimated` shard admission bytes for copying resident texts on the current shard.
+fn reserve_resident_guard_in(
+  state: &mut ShardState,
+  estimated: u64,
+) -> Result<crate::vcs_store::parallel_read::ShardBudgetGuard, LoadBatchError> {
+  use crate::vcs_store::parallel_read::ShardBudgetGuard;
+  if estimated == 0 {
+    return Ok(ShardBudgetGuard::empty());
+  }
+  let Some(generation) = crate::state::current_generation() else {
+    return Err(LoadBatchError::Budget);
+  };
+  let Ok(reservation) = state.store.reserve(estimated) else {
+    return Err(LoadBatchError::Budget);
+  };
+  Ok(ShardBudgetGuard::from_reservation(
+    (state.shard, generation),
+    reservation,
+  ))
+}
+
+/// Copies resident entries in `unique` out of `texts` and collects non-resident entries into
+/// `missing`.
+fn scan_resident_texts_in_view(
+  texts: &HeadTexts<'_>,
+  unique: &[(ContentIdentity, u64)],
+) -> (
+  BTreeMap<ContentIdentity, Vec<u8>>,
+  Vec<(ContentIdentity, u64)>,
+  u64,
+  u64,
+) {
+  let mut loaded = BTreeMap::new();
+  let mut missing = Vec::new();
+  let mut cache_hits = 0u64;
+  let mut copied = 0u64;
+  for &(identity, size) in unique {
+    if let Some((bytes, from_pieces)) = read_resident_from_view(texts, &identity, size) {
+      copied = copied.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+      loaded.insert(identity, bytes);
+      cache_hits = cache_hits.saturating_add(u64::from(from_pieces));
+    } else {
+      missing.push((identity, size));
+    }
+  }
+  (loaded, missing, cache_hits, copied)
+}
+
+/// Calls `StoreHandle::plan_raw_texts` retrying `OwnerError::Busy`, reusing `active_readers`'s
+/// base reader whenever `plan.seal` matches and acquiring a fresh `FdPermit`-guarded base reader
+/// on Wave 1 or after store seal rotation.
+async fn plan_raw_with_reader_reuse(
+  disk: &slates_store::owner::StoreHandle,
+  from: u128,
+  missing: &[(ContentIdentity, u64)],
+  active_readers: &mut ActiveWaveReaders,
+) -> Result<(slates_store::verify::RawTextPlan, u64), LoadBatchError> {
+  let ids: Vec<ContentIdentity> = missing.iter().map(|(id, _)| *id).collect();
+  let fd_ceiling = svn_fd_ceiling(crate::bulk_pool::worker_count());
+  let need_reader = !active_readers.has_base();
+  let mut base_permit = acquire_optional_base_permit(need_reader, fd_ceiling)?;
+  let plan = call_plan_raw_texts(disk, from, &ids, need_reader).await?;
+  if need_reader {
+    install_plan_reader(active_readers, &plan.seal, plan.reader, base_permit.take());
+    return Ok((
+      slates_store::verify::RawTextPlan {
+        reader: None,
+        ..plan
+      },
+      0,
+    ));
+  }
+  if plan.spans.is_empty() {
+    return Ok((plan, 0));
+  }
+  if active_readers.seal() == Some(plan.seal) {
+    return Ok((plan, 1));
+  }
+  // Store seal rotated: drop stale handles and acquire one fresh base reader.
+  active_readers.clear();
+  let fresh_permit = acquire_optional_base_permit(true, fd_ceiling)?;
+  let fresh_plan = call_plan_raw_texts(disk, from, &ids, true).await?;
+  install_plan_reader(
+    active_readers,
+    &fresh_plan.seal,
+    fresh_plan.reader,
+    fresh_permit,
+  );
+  Ok((
+    slates_store::verify::RawTextPlan {
+      reader: None,
+      ..fresh_plan
+    },
+    0,
+  ))
+}
+
+/// Acquires 1 daemon-wide `FdPermit` when `need_reader` is true, returning `LoadBatchError::Budget`
+/// if the FD pool is saturated so the caller degrades cleanly to bounded piecewise streaming.
+fn acquire_optional_base_permit(
+  need_reader: bool,
+  fd_ceiling: usize,
+) -> Result<Option<crate::vcs_store::parallel_read::FdPermit>, LoadBatchError> {
+  if !need_reader {
+    return Ok(None);
+  }
+  let mut batch = crate::vcs_store::parallel_read::FdPermitBatch::try_acquire_up_to(1, fd_ceiling);
+  batch.take_one().map(Some).ok_or(LoadBatchError::Budget)
+}
+
+/// Installs `reader` paired with `permit` into `active_readers`, dropping any unused `permit` when
+/// no spans required a reader.
+fn install_plan_reader(
+  active_readers: &mut ActiveWaveReaders,
+  seal: &[u8; slates_store::log::SEAL_BYTES],
+  reader: Option<slates_store::verify::ImmutableLogReader>,
+  permit: Option<crate::vcs_store::parallel_read::FdPermit>,
+) {
+  if let (Some(reader), Some(permit)) = (reader, permit) {
+    active_readers.install_base(
+      *seal,
+      ParkedRawReader {
+        reader,
+        _permit: permit,
+      },
+    );
+  }
+}
+
+/// Invokes `StoreHandle::plan_raw_texts`, yielding cooperatively on `OwnerError::Busy`.
+async fn call_plan_raw_texts(
+  disk: &slates_store::owner::StoreHandle,
+  from: u128,
+  ids: &[ContentIdentity],
+  need_reader: bool,
+) -> Result<slates_store::verify::RawTextPlan, LoadBatchError> {
+  loop {
+    match disk.plan_raw_texts(from, ids.to_vec(), need_reader).await {
+      Ok(plan) => return Ok(plan),
+      Err(slates_store::owner::OwnerError::Busy) => slates_rt::futures::yield_now().await,
+      Err(_) => {
+        let _ = crate::state::with_state(|state| state.count(PIECE_UNFETCHED, 1));
+        return Err(LoadBatchError::StoreMissing);
+      }
+    }
+  }
+}
+
+/// Validated raw span map and fallback `(id, size)` list extracted from
+/// [`slates_store::verify::RawTextPlan`].
+type ClassifiedRawPlan = (
+  BTreeMap<ContentIdentity, slates_store::verify::RawTextSpan>,
+  Vec<(ContentIdentity, u64)>,
+);
+
+/// Validates `plan` against `missing` (refusing missing/unexpected-empty/length-mismatched rows)
+/// and partitions spans vs serial fallback requests.
+fn classify_raw_text_plan(
+  missing: &[(ContentIdentity, u64)],
+  plan: &slates_store::verify::RawTextPlan,
+) -> Result<ClassifiedRawPlan, LoadBatchError> {
+  if !plan.missing_indices.is_empty() || !plan.empty_indices.is_empty() {
+    let _ = crate::state::with_state(|state| state.count(PIECE_UNFETCHED, 1));
+    return Err(LoadBatchError::StoreMissing);
+  }
+  let mut raw_spans = BTreeMap::new();
+  for &span in &plan.spans {
+    let Some(&(expected_id, expected_size)) = missing.get(span.idx) else {
+      return Err(LoadBatchError::StoreMissing);
+    };
+    if span.expected_id != expected_id || span.len != expected_size {
+      let _ = crate::state::with_state(|state| state.count(PIECE_UNFETCHED, 1));
+      return Err(LoadBatchError::StoreMissing);
+    }
+    raw_spans.insert(expected_id, span);
+  }
+  let mut fallback_reqs = Vec::with_capacity(plan.fallback_indices.len());
+  for &fb_idx in &plan.fallback_indices {
+    let Some(&entry) = missing.get(fb_idx) else {
+      return Err(LoadBatchError::StoreMissing);
+    };
+    fallback_reqs.push(entry);
+  }
+  Ok((raw_spans, fallback_reqs))
+}
+
+/// Fetches deltified / `Form::Chunk` / staged fallback texts via `StoreHandle::texts`, reserving
+/// exact bytes against `ShardBudgetGuard` before reading.
+async fn fetch_fused_fallback_texts(
+  disk: &slates_store::owner::StoreHandle,
+  from: u128,
+  fallback_reqs: Vec<(ContentIdentity, u64)>,
+  inline_texts: &mut BTreeMap<ContentIdentity, Vec<u8>>,
+) -> Result<crate::vcs_store::parallel_read::ShardBudgetGuard, LoadBatchError> {
+  use crate::vcs_store::parallel_read::{ParallelReadBudget, ShardBudgetGuard};
+  let fb_bytes = fallback_reqs
+    .iter()
+    .fold(0u64, |acc, &(_, size)| acc.saturating_add(size));
+  let fb_guard = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, fb_bytes)
+    .map_err(|_| LoadBatchError::Budget)?;
+  let batch_cap = crate::state::with_state(half_batch_cap).unwrap_or(0);
+  if batch_cap == 0 {
+    return Err(LoadBatchError::Budget);
+  }
+  for (chunk, total) in partition_fetch_chunks(fallback_reqs, batch_cap) {
+    if !fetch_one_chunk(disk, from, &chunk, (total, batch_cap), inline_texts).await {
+      let _ = crate::state::with_state(|state| state.count(PIECE_UNFETCHED, 1));
+      return Err(LoadBatchError::StoreMissing);
+    }
+  }
+  Ok(fb_guard)
+}
+
+/// Delegates a worker-detected raw text BLAKE3 mismatch to `Store::text_whole` (`StoreHandle::texts`)
+/// so the store produces the exact audited typed refusal (`StoreError::Log(LogError::Corrupt("a
+/// text's bytes"))`, matching `crates/store/src/texts.rs:5965-5968`).
+pub(crate) async fn verify_mismatch_via_store(
+  disk: &slates_store::owner::StoreHandle,
+  from: u128,
+  bad_id: ContentIdentity,
+  expected_len: u64,
+) -> slates_store::store::StoreError {
+  loop {
+    match disk.texts(from, vec![bad_id], expected_len.max(1)).await {
+      Err(slates_store::owner::OwnerError::Busy) => slates_rt::futures::yield_now().await,
+      Err(slates_store::owner::OwnerError::Store(err)) => return err,
+      Ok(_) | Err(_) => {
+        return slates_store::store::StoreError::Log(slates_store::log::LogError::Corrupt(
+          "a text's bytes",
+        ));
+      }
+    }
+  }
+}
+
+/// Typed refusal returned by a fused single-pass `BulkPool` checkout/update worker (`W13.2-D3a`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FusedWorkerError {
+  /// Plain 256-bit BLAKE3 of a raw on-disk text disagreed with `expected_id`; Shard 0 delegates to
+  /// [`verify_mismatch_via_store`] for exact typed `StoreError` attribution.
+  VerifyMismatch(ContentIdentity),
+  /// Cooperative cancel observed via `HelperCancelGuard::is_cancelled`.
+  Cancelled,
+  /// Underlying `pread` or physical bounds check failed.
+  Store,
+  /// Exact wire-slice encoding or `try_reserve_exact` OOM failed.
+  Encode,
+}
+
+/// One worker-local raw on-disk span paired with its half-open range inside `target_ops`, allowing
+/// duplicate content identities within a chunk to share 1 `pread` and 1 BLAKE3 verification with
+/// zero `BTreeMap` lookups.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WorkerRawSpan {
+  pub(crate) span: slates_store::verify::RawTextSpan,
+  pub(crate) targets_start: usize,
+  pub(crate) targets_end: usize,
+}
+
+/// Self-contained input moved into ONE fused `BulkPool` worker pass (or executed inline on
+/// `workers == 0`, R8).
+///
+/// Field declaration order is load-bearing for `Drop`: `reader` drops BEFORE `cancel` so every OS
+/// descriptor and `FdPermit` is released strictly before `in_flight` hits `0`.
+pub(crate) struct FusedWorkerTask {
+  pub(crate) ops: Vec<slates_svn::report::drive::FusedBatchOp>,
+  pub(crate) op_ranges: Vec<core::ops::Range<usize>>,
+  pub(crate) total_wire_len: usize,
+  pub(crate) meta: slates_svn::report::drive::BatchSharedMeta,
+  pub(crate) raw_spans: Vec<WorkerRawSpan>,
+  pub(crate) target_ops: Vec<usize>,
+  pub(crate) inline_op_texts: Vec<(usize, Vec<u8>)>,
+  pub(crate) durable_end: u64,
+  pub(crate) max_run_bytes: u64,
+  pub(crate) reader: Option<ParkedRawReader>,
+  pub(crate) cancel: crate::vcs_store::parallel_read::HelperCancelGuard,
+}
+
+/// Output returned by [`execute_fused_worker_chunk`].
+///
+/// Field declaration order is load-bearing for `Drop`: `outcome` and `reader` drop BEFORE `_cancel`.
+pub(crate) struct FusedWorkerResult {
+  pub(crate) outcome: Result<(Vec<u8>, u64), FusedWorkerError>,
+  pub(crate) reader: Option<ParkedRawReader>,
+  pub(crate) _cancel: crate::vcs_store::parallel_read::HelperCancelGuard,
+}
+
+/// Executes ONE fused single-pass worker chunk: allocates ONE `wire_slab`, encodes `Raw`/inline
+/// ops into their exact offsets, sorts `raw_spans` by `log_offset`, gap-coalesces sequential
+/// `pread`s (`gap <= PIECE_BYTES`, `run <= max_run_bytes`) into ONE reusable scratch buffer,
+/// verifies 1x plain 256-bit BLAKE3 per span, and encodes each verified file DIRECTLY into its
+/// exact `wire_slab` range (1 copy total, zero `BTreeMap` scatter; `W13.2-D3a`, `A-998`).
+pub(crate) fn execute_fused_worker_chunk(mut task: FusedWorkerTask) -> FusedWorkerResult {
+  let cancel = task.cancel;
+  let reader = task.reader.take();
+  let outcome = run_fused_chunk_body(
+    (&task.ops, &task.op_ranges, task.total_wire_len, &task.meta),
+    (&mut task.raw_spans, &task.target_ops, &task.inline_op_texts),
+    (task.durable_end, task.max_run_bytes),
+    reader.as_ref().map(|parked| &parked.reader),
+    &cancel,
+  );
+  let returned_reader = if outcome.is_ok() { reader } else { None };
+  FusedWorkerResult {
+    outcome,
+    reader: returned_reader,
+    _cancel: cancel,
+  }
+}
+
+/// Core pure single-pass worker body over any [`slates_store::verify::ExtentRead`] reader.
+fn run_fused_chunk_body<R: slates_store::verify::ExtentRead>(
+  (ops, op_ranges, total_wire_len, meta): (
+    &[slates_svn::report::drive::FusedBatchOp],
+    &[core::ops::Range<usize>],
+    usize,
+    &slates_svn::report::drive::BatchSharedMeta,
+  ),
+  (raw_spans, target_ops, inline_op_texts): (&mut [WorkerRawSpan], &[usize], &[(usize, Vec<u8>)]),
+  (durable_end, max_run_bytes): (u64, u64),
+  reader: Option<&R>,
+  cancel: &crate::vcs_store::parallel_read::HelperCancelGuard,
+) -> Result<(Vec<u8>, u64), FusedWorkerError> {
+  if cancel.is_cancelled() {
+    return Err(FusedWorkerError::Cancelled);
+  }
+  let mut wire_slab = Vec::new();
+  wire_slab
+    .try_reserve_exact(total_wire_len)
+    .map_err(|_| FusedWorkerError::Encode)?;
+  wire_slab.resize(total_wire_len, 0);
+  encode_non_raw_ops(ops, op_ranges, meta, inline_op_texts, &mut wire_slab)?;
+  if raw_spans.is_empty() {
+    return Ok((wire_slab, 0));
+  }
+  let Some(reader) = reader else {
+    return Err(FusedWorkerError::Store);
+  };
+  let raw_bytes = read_verify_and_encode_raw_spans(
+    reader,
+    (durable_end, max_run_bytes),
+    (ops, op_ranges, meta),
+    (raw_spans, target_ops),
+    (&mut wire_slab, cancel),
+  )?;
+  Ok((wire_slab, raw_bytes))
+}
+
+/// Encodes `FusedBatchOp::Raw`, zero-text `File`s, and pre-resolved inline/fallback `File`s into
+/// their exact pre-computed ranges in `wire_slab`.
+fn encode_non_raw_ops(
+  ops: &[slates_svn::report::drive::FusedBatchOp],
+  op_ranges: &[core::ops::Range<usize>],
+  meta: &slates_svn::report::drive::BatchSharedMeta,
+  inline_op_texts: &[(usize, Vec<u8>)],
+  wire_slab: &mut [u8],
+) -> Result<(), FusedWorkerError> {
+  for (op, range) in ops.iter().zip(op_ranges.iter()) {
+    encode_static_op_into_slab(op, range, meta, wire_slab)?;
+  }
+  for (op_idx, bytes) in inline_op_texts {
+    encode_file_op_at_index((ops, op_ranges, meta), *op_idx, bytes, wire_slab)?;
+  }
+  Ok(())
+}
+
+/// Encodes one `Raw` op or zero-text `File` op into its exact `range` inside `wire_slab`.
+fn encode_static_op_into_slab(
+  op: &slates_svn::report::drive::FusedBatchOp,
+  range: &core::ops::Range<usize>,
+  meta: &slates_svn::report::drive::BatchSharedMeta,
+  wire_slab: &mut [u8],
+) -> Result<(), FusedWorkerError> {
+  use slates_svn::report::drive::{FusedBatchOp, encode_fused_file_into_slice};
+  match op {
+    FusedBatchOp::Raw(bytes) => {
+      let dst = wire_slab
+        .get_mut(range.clone())
+        .filter(|slot| slot.len() == bytes.len())
+        .ok_or(FusedWorkerError::Encode)?;
+      dst.copy_from_slice(bytes);
+      Ok(())
+    }
+    FusedBatchOp::File(spec) if spec.text_identity.is_none() => {
+      let dst = wire_slab
+        .get_mut(range.clone())
+        .ok_or(FusedWorkerError::Encode)?;
+      encode_fused_file_into_slice(spec, meta, &[], dst).map_err(|_| FusedWorkerError::Encode)
+    }
+    FusedBatchOp::File(_) => Ok(()),
+  }
+}
+
+/// Encodes `ops[op_idx]` (`FusedBatchOp::File`) using `text` directly into `wire_slab[op_ranges[op_idx]]`.
+fn encode_file_op_at_index(
+  (ops, op_ranges, meta): (
+    &[slates_svn::report::drive::FusedBatchOp],
+    &[core::ops::Range<usize>],
+    &slates_svn::report::drive::BatchSharedMeta,
+  ),
+  op_idx: usize,
+  text: &[u8],
+  wire_slab: &mut [u8],
+) -> Result<(), FusedWorkerError> {
+  use slates_svn::report::drive::{FusedBatchOp, encode_fused_file_into_slice};
+  let Some(FusedBatchOp::File(spec)) = ops.get(op_idx) else {
+    return Err(FusedWorkerError::Encode);
+  };
+  let range = op_ranges.get(op_idx).ok_or(FusedWorkerError::Encode)?;
+  let dst = wire_slab
+    .get_mut(range.clone())
+    .ok_or(FusedWorkerError::Encode)?;
+  encode_fused_file_into_slice(spec, meta, text, dst).map_err(|_| FusedWorkerError::Encode)
+}
+
+/// Sorts `raw_spans` by `log_offset`, coalesces sequential `pread`s (`gap <= PIECE_BYTES`,
+/// `run <= max_run_bytes`) into ONE reusable scratch buffer, verifies 1x plain BLAKE3 per span,
+/// and encodes every referencing file op directly into `wire_slab`.
+fn read_verify_and_encode_raw_spans<R: slates_store::verify::ExtentRead>(
+  reader: &R,
+  (durable_end, max_run_bytes): (u64, u64),
+  (ops, op_ranges, meta): (
+    &[slates_svn::report::drive::FusedBatchOp],
+    &[core::ops::Range<usize>],
+    &slates_svn::report::drive::BatchSharedMeta,
+  ),
+  (raw_spans, target_ops): (&mut [WorkerRawSpan], &[usize]),
+  (wire_slab, cancel): (
+    &mut [u8],
+    &crate::vcs_store::parallel_read::HelperCancelGuard,
+  ),
+) -> Result<u64, FusedWorkerError> {
+  raw_spans.sort_unstable_by_key(|entry| (entry.span.log_offset, entry.span.len));
+  let plain_spans: Vec<slates_store::verify::RawTextSpan> =
+    raw_spans.iter().map(|entry| entry.span).collect();
+  let max_gap = u64::try_from(slates_store::store::PIECE_BYTES).unwrap_or(u64::MAX);
+  let runs = slates_store::verify::coalesce_raw_text_runs(&plain_spans, max_gap, max_run_bytes)
+    .map_err(|_| FusedWorkerError::Store)?;
+  let max_scratch = runs.iter().map(|r| r.read_len).max().unwrap_or(0);
+  let mut scratch = Vec::new();
+  scratch
+    .try_reserve_exact(max_scratch)
+    .map_err(|_| FusedWorkerError::Encode)?;
+  let mut raw_bytes = 0u64;
+  for run in &runs {
+    if cancel.is_cancelled() {
+      return Err(FusedWorkerError::Cancelled);
+    }
+    slates_store::verify::read_coalesced_raw_run(reader, durable_end, run, &mut scratch)
+      .map_err(|_| FusedWorkerError::Store)?;
+    let run_spans = raw_spans
+      .get(run.span_range.clone())
+      .ok_or(FusedWorkerError::Store)?;
+    raw_bytes = raw_bytes.saturating_add(verify_and_encode_run_spans(
+      run.log_offset,
+      &scratch,
+      (run_spans, target_ops),
+      (ops, op_ranges, meta),
+      wire_slab,
+    )?);
+  }
+  Ok(raw_bytes)
+}
+
+/// Verifies every span inside one freshly `pread` coalesced `scratch` run against plain 256-bit
+/// BLAKE3 and encodes all referencing file ops straight into `wire_slab`.
+fn verify_and_encode_run_spans(
+  run_offset: u64,
+  scratch: &[u8],
+  (run_spans, target_ops): (&[WorkerRawSpan], &[usize]),
+  op_ctx: (
+    &[slates_svn::report::drive::FusedBatchOp],
+    &[core::ops::Range<usize>],
+    &slates_svn::report::drive::BatchSharedMeta,
+  ),
+  wire_slab: &mut [u8],
+) -> Result<u64, FusedWorkerError> {
+  let mut verified_bytes = 0u64;
+  for entry in run_spans {
+    let slice = slice_span_in_scratch(run_offset, scratch, &entry.span)?;
+    if *blake3::hash(slice).as_bytes() != entry.span.expected_id {
+      return Err(FusedWorkerError::VerifyMismatch(entry.span.expected_id));
+    }
+    verified_bytes = verified_bytes.saturating_add(entry.span.len);
+    let targets = target_ops
+      .get(entry.targets_start..entry.targets_end)
+      .ok_or(FusedWorkerError::Encode)?;
+    for &op_idx in targets {
+      encode_file_op_at_index(op_ctx, op_idx, slice, wire_slab)?;
+    }
+  }
+  Ok(verified_bytes)
+}
+
+/// Slices `span`'s exact byte range out of the coalesced `scratch` buffer anchored at `run_offset`.
+fn slice_span_in_scratch<'a>(
+  run_offset: u64,
+  scratch: &'a [u8],
+  span: &slates_store::verify::RawTextSpan,
+) -> Result<&'a [u8], FusedWorkerError> {
+  let rel_start = usize::try_from(
+    span
+      .log_offset
+      .checked_sub(run_offset)
+      .ok_or(FusedWorkerError::Store)?,
+  )
+  .map_err(|_| FusedWorkerError::Store)?;
+  let span_len = usize::try_from(span.len).map_err(|_| FusedWorkerError::Store)?;
+  let rel_end = rel_start
+    .checked_add(span_len)
+    .ok_or(FusedWorkerError::Store)?;
+  scratch
+    .get(rel_start..rel_end)
+    .ok_or(FusedWorkerError::Store)
 }
 
 #[cfg(test)]

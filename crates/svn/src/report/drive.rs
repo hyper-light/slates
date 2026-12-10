@@ -63,9 +63,10 @@ pub mod replay;
 pub(crate) mod tests;
 
 pub use batch::{
-  BatchEncodeError, BatchFileKind, BatchFileSpec, BatchFileWireInput, BatchOp, CollectedWireBatch,
-  FILE_WIRE_ENVELOPE_BYTES, PreparedBatchOp, RaSvnDriveEncoder, encode_batch_file_wire,
-  encode_batch_ops_wire, report_encoding,
+  BatchEncodeError, BatchFileKind, BatchFileSpec, BatchFileWireInput, BatchOp, BatchSharedMeta,
+  CollectedFusedBatch, CollectedWireBatch, FILE_WIRE_ENVELOPE_BYTES, FusedBatchOp, FusedFileSpec,
+  PreparedBatchOp, RaSvnDriveEncoder, encode_batch_file_wire, encode_batch_ops_wire,
+  encode_fused_file_into_slice, encode_fused_file_with_text, report_encoding,
 };
 
 use super::{Depth, PathInfo, Report, join_fspath, join_relpath};

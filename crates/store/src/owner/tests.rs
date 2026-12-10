@@ -604,6 +604,75 @@ mod reply_pool {
     .unwrap();
     owner.stop().unwrap();
   }
+
+  /// W13.2-D3a (`A-998`): Do: land a raw text through `StoreOwner` and invoke
+  /// `StoreHandle::plan_raw_texts` with `need_reader = false` and `need_reader = true`.
+  /// Expect: both return matching `seal` and exact `RawTextSpan`; `reader` is `None` when
+  /// `need_reader = false` and `Some` (reading exact matching bytes) when `need_reader = true`.
+  #[test]
+  fn owner_plan_raw_texts_roundtrip_and_need_reader_toggle() {
+    let dir = ScratchDir::new("owner-plan-raw-texts");
+    let owner = start_owner(dir.path(), 8);
+    let handle = owner.handle();
+    let runtime = one_shard_runtime();
+
+    let raw_bytes = b"subversion fused raw text payload bytes for owner handle".to_vec();
+    let raw_id = *blake3::hash(&raw_bytes).as_bytes();
+    let len = u64::try_from(raw_bytes.len()).unwrap();
+    let texts_sec = crate::texts::encode(&[crate::texts::TextEntry {
+      path: b"file.txt".to_vec(),
+      tool_id: b"n1".to_vec(),
+      text: raw_id,
+      len,
+      base: None,
+      place: crate::texts::Place {
+        payload: raw_id,
+        offset: 0,
+        len,
+      },
+      form: crate::texts::Form::Raw,
+    }]);
+
+    runtime
+      .block_on(async move {
+        let header = Header {
+          tool: Tool::Subversion,
+          repository: 7,
+          sequence: 1,
+          judged_over: 0,
+          grant: handle.grant(),
+          work: 1,
+          time_ns: 1,
+          sections: 0,
+        };
+        handle
+          .land(
+            header,
+            vec![
+              (SectionKind::Record, b"rec".to_vec()),
+              (SectionKind::Payload, raw_bytes.clone()),
+              (SectionKind::Texts, texts_sec),
+            ],
+          )
+          .await
+          .unwrap();
+
+        let plan_no_fd = handle.plan_raw_texts(7, vec![raw_id], false).await.unwrap();
+        assert!(plan_no_fd.reader.is_none());
+        assert_eq!(plan_no_fd.spans.len(), 1);
+
+        let plan_with_fd = handle.plan_raw_texts(7, vec![raw_id], true).await.unwrap();
+        assert_eq!(plan_with_fd.seal, plan_no_fd.seal);
+        assert_eq!(plan_with_fd.spans, plan_no_fd.spans);
+        let reader = plan_with_fd.reader.expect("reader cloned when requested");
+        let span = plan_with_fd.spans[0];
+        let mut got = vec![0u8; usize::try_from(span.len).unwrap()];
+        reader.read_exact_at(&mut got, span.log_offset).unwrap();
+        assert_eq!(got, raw_bytes);
+      })
+      .unwrap();
+    owner.stop().unwrap();
+  }
 }
 
 /// Commit groups (Wave 13.2 `W13.2-C2`), held over the owner's own loop ([`super::serve_requests`]) on

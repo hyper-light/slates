@@ -51,6 +51,7 @@ use staged::{LogBounds, StagedRows};
 
 use core::sync::atomic::Ordering;
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt;
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
@@ -77,8 +78,8 @@ use crate::log::{
 use crate::staging::{Identity, Staging};
 use crate::texts::{Form, Place};
 use crate::verify::{
-  BlockDigest, ExtentAuth, ExtentCopy, ImmutableLogReader, InlineSpan, VerifiedExtent,
-  VerifiedReadPlan, decode_block_digest,
+  BlockDigest, ExtentAuth, ExtentCopy, ImmutableLogReader, InlineSpan, RawTextPlan, RawTextSpan,
+  VerifiedExtent, VerifiedReadPlan, decode_block_digest,
 };
 
 /// Non-vacuity counter: base-free [`Form::Raw`] text rows planned onto the parallel verified read
@@ -2816,6 +2817,99 @@ impl Store {
       fallback,
       missing,
     })
+  }
+
+  /// Plans exact-offset on-disk `Form::Raw` whole-text reads in `repository` using a per-call
+  /// `PayloadPlaceCache` (`1` `P`-row lookup per payload instead of per text), zero [`PIECE_BYTES`]
+  /// block rounding, and zero `B`-row scans (`W13.2-D3a`, `A-998`).
+  ///
+  /// Every input index `0..identities.len()` lands in exactly one of [`RawTextPlan::spans`],
+  /// [`RawTextPlan::empty_indices`], [`RawTextPlan::fallback_indices`], or
+  /// [`RawTextPlan::missing_indices`]. Clones [`ImmutableLogReader`] ONLY when `need_reader` is
+  /// `true` and [`RawTextPlan::spans`] is non-empty, allowing callers to reuse an active-wave
+  /// reader across consecutive checkout/update waves keyed by [`RawTextPlan::seal`].
+  ///
+  /// **Caller authentication contract (`never-trade-functionality`):** Callers reading
+  /// [`RawTextPlan::spans`] MUST verify `*blake3::hash(slice).as_bytes() == span.expected_id`
+  /// (exact parity with [`Store::read_place`] / [`Store::text_whole`]), delegating any mismatch to
+  /// [`Store::text_whole`] for typed corruption attribution.
+  ///
+  /// # Errors
+  /// Exact parity with [`Store::plan_texts`] and [`Store::read_place`]: [`StoreError::BadRow`] on
+  /// malformed `T`/`P` rows, `place.len != row.len`, or out-of-bounds `place`; [`StoreError::Log`]
+  /// on seal-preamble / past-`durable_end` reads or forged empty-text identity;
+  /// [`StoreError::Sizing`] on memory exhaustion.
+  pub fn plan_raw_texts(
+    &mut self,
+    staging: &Staging,
+    repository: u128,
+    identities: &[Identity],
+    need_reader: bool,
+  ) -> Result<RawTextPlan, StoreError> {
+    let durable_end = self.log.end();
+    let preamble_len = u64::try_from(SEAL_PREAMBLE_BYTES).map_err(|_| StoreError::BadRow)?;
+    let empty_id = *blake3::hash(&[]).as_bytes();
+    let mut place_cache: BTreeMap<Identity, (u64, u64)> = BTreeMap::new();
+    let mut plan = RawTextPlan {
+      durable_end,
+      seal: self.log.seal(),
+      spans: Vec::new(),
+      empty_indices: Vec::new(),
+      fallback_indices: Vec::new(),
+      missing_indices: Vec::new(),
+      reader: None,
+    };
+    for (idx, &identity) in identities.iter().enumerate() {
+      self.classify_raw_text_entry(
+        staging,
+        &mut place_cache,
+        (repository, idx, identity),
+        (preamble_len, durable_end, empty_id),
+        &mut plan,
+      )?;
+    }
+    if need_reader && !plan.spans.is_empty() {
+      plan.reader = Some(self.log_reader()?);
+    }
+    Ok(plan)
+  }
+
+  /// Resolves and classifies one requested text `(idx, identity)` for [`Store::plan_raw_texts`].
+  fn classify_raw_text_entry(
+    &mut self,
+    staging: &Staging,
+    place_cache: &mut BTreeMap<Identity, (u64, u64)>,
+    (repository, idx, identity): (u128, usize, Identity),
+    (preamble_len, durable_end, empty_id): (u64, u64, Identity),
+    plan: &mut RawTextPlan,
+  ) -> Result<(), StoreError> {
+    let Some(row) = self.text_row(repository, &identity)? else {
+      return try_push_plan_item(&mut plan.missing_indices, idx);
+    };
+    if row.base.is_some() || row.form != Form::Raw || staging.get(&row.place.payload).is_some() {
+      return try_push_plan_item(&mut plan.fallback_indices, idx);
+    }
+    if row.place.len != row.len {
+      return Err(StoreError::BadRow);
+    }
+    let place = self.cached_content_place(place_cache, &row.place.payload)?;
+    let log_offset = validate_raw_text_offset(place, &row.place, (preamble_len, durable_end))?;
+    push_validated_raw_span(plan, (idx, identity, empty_id), (log_offset, row.len))
+  }
+
+  /// Resolves `payload`'s validated `(offset, len)` via per-call `place_cache`, querying `rows` at
+  /// most once per distinct payload identity.
+  fn cached_content_place(
+    &mut self,
+    place_cache: &mut BTreeMap<Identity, (u64, u64)>,
+    payload: &Identity,
+  ) -> Result<(u64, u64), StoreError> {
+    if let Some(&place) = place_cache.get(payload) {
+      return Ok(place);
+    }
+    let place = self.content_place(payload)?.ok_or(StoreError::BadRow)?;
+    place_cache.insert(*payload, place);
+    Ok(place)
   }
 
   /// Resolves one coalesced run of on-disk `places` starting at `at` and appends its bounded
@@ -5993,6 +6087,62 @@ fn classify_planned_text(
     },
   )?;
   try_push_plan_item(fast_places, row.place)
+}
+
+/// Appends a validated empty index or non-empty [`RawTextSpan`] into `plan`.
+fn push_validated_raw_span(
+  plan: &mut RawTextPlan,
+  (idx, identity, empty_id): (usize, Identity, Identity),
+  (log_offset, len): (u64, u64),
+) -> Result<(), StoreError> {
+  if len == 0 {
+    if identity != empty_id {
+      return Err(StoreError::Log(LogError::Corrupt("a text's bytes")));
+    }
+    return try_push_plan_item(&mut plan.empty_indices, idx);
+  }
+  try_push_plan_item(
+    &mut plan.spans,
+    RawTextSpan {
+      idx,
+      log_offset,
+      len,
+      expected_id: identity,
+    },
+  )
+}
+
+/// Validates `place` against its enclosing payload `(payload_offset, payload_len)` and physical
+/// log bounds `[preamble_len, durable_end]`, returning the exact `log_offset` for `place`.
+fn validate_raw_text_offset(
+  (payload_offset, payload_len): (u64, u64),
+  place: &Place,
+  (preamble_len, durable_end): (u64, u64),
+) -> Result<u64, StoreError> {
+  let rel_end = place
+    .offset
+    .checked_add(place.len)
+    .ok_or(StoreError::BadRow)?;
+  if rel_end > payload_len {
+    return Err(StoreError::BadRow);
+  }
+  let log_offset = payload_offset
+    .checked_add(place.offset)
+    .ok_or(StoreError::BadRow)?;
+  let span_end = log_offset
+    .checked_add(place.len)
+    .ok_or(StoreError::BadRow)?;
+  if log_offset < preamble_len {
+    return Err(StoreError::Log(LogError::Corrupt(
+      "a read inside the store seal preamble",
+    )));
+  }
+  if span_end > durable_end {
+    return Err(StoreError::Log(LogError::Corrupt(
+      "a read past the committed records",
+    )));
+  }
+  Ok(log_offset)
 }
 
 /// Validates `sum(place.len) <= max_bytes.min(u32::MAX)` and builds per-span flat ranges in exact

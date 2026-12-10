@@ -84,7 +84,7 @@ use crate::store::{
   Changeset, CommitGroup, Contents, Flushed, PIECE_BYTES, Sizing, Store, StoreError, TextReadPlan,
 };
 use crate::texts::{FlatChunks, Place, TextCache, TextCacheFigures, TextRow};
-use crate::verify::VerifiedReadPlan;
+use crate::verify::{RawTextPlan, VerifiedReadPlan};
 
 /// A landed changeset's section as a replay reads it: its kind, where its bytes are in the log and their length, and
 /// the bytes themselves when they fit one read piece ([`PIECE_BYTES`]: a record, a small `Texts`); a longer section is
@@ -159,6 +159,7 @@ enum Reply {
   MaybeReadPlan(Option<VerifiedReadPlan>),
   PreDigestContext(PreDigestContext),
   TextReadPlan(TextReadPlan),
+  RawTextPlan(RawTextPlan),
 }
 
 /// Single-channel reply envelope carrying the optional [`Served`] breakdown inline alongside the
@@ -385,6 +386,13 @@ enum Request {
     repository: u128,
     identities: Vec<Identity>,
   },
+  /// Plans exact-offset on-disk raw text reads in `repository` with optional `LOG_FILE` reader
+  /// duplication (`W13.2-D3a`, `A-998`).
+  PlanRawTexts {
+    repository: u128,
+    identities: Vec<Identity>,
+    need_reader: bool,
+  },
   /// Non-vacuity counter of flat chunk batches served through [`Store::places_bytes_flat`].
   FlatChunkBatches,
 }
@@ -450,6 +458,7 @@ impl Request {
       Request::PlanSpans { .. } => "plan spans",
       Request::PlanPayloadSpan { .. } => "plan payload span",
       Request::PlanTexts { .. } => "plan texts",
+      Request::PlanRawTexts { .. } => "plan raw texts",
       Request::FlatChunkBatches => "flat chunk batches",
     }
   }
@@ -915,6 +924,16 @@ impl fmt::Debug for Request {
         .debug_struct("PlanTexts")
         .field("repository", repository)
         .field("identities", &identities.len())
+        .finish(),
+      Request::PlanRawTexts {
+        repository,
+        identities,
+        need_reader,
+      } => f
+        .debug_struct("PlanRawTexts")
+        .field("repository", repository)
+        .field("identities", &identities.len())
+        .field("need_reader", need_reader)
         .finish(),
       Request::FlatChunkBatches => f.write_str("FlatChunkBatches"),
       Request::Read { offset, len } => f
@@ -1634,6 +1653,13 @@ fn dispatch_request(
     } => store
       .plan_texts(staging, repository, &identities)
       .map(Reply::TextReadPlan),
+    Request::PlanRawTexts {
+      repository,
+      identities,
+      need_reader,
+    } => store
+      .plan_raw_texts(staging, repository, &identities, need_reader)
+      .map(Reply::RawTextPlan),
     Request::FlatChunkBatches => Ok(Reply::Count(store.flat_chunk_batches())),
     Request::Read { offset, len } => store.read(offset, len).map(Reply::Bytes),
   }
@@ -1949,6 +1975,7 @@ impl StoreHandle {
         | Request::PlanSpans { .. }
         | Request::PlanPayloadSpan { .. }
         | Request::PlanTexts { .. }
+        | Request::PlanRawTexts { .. }
     ) {
       Timing::Read
     } else {
@@ -2371,6 +2398,32 @@ impl StoreHandle {
       .await?
     {
       Reply::TextReadPlan(plan) => Ok(plan),
+      _ => Err(OwnerError::Gone),
+    }
+  }
+
+  /// Plans exact-offset on-disk `Form::Raw` whole-text reads in `repository` on the store owner
+  /// ([`Store::plan_raw_texts`]), cloning an [`crate::verify::ImmutableLogReader`] ONLY when
+  /// `need_reader == true` and at least one raw span is emitted (`W13.2-D3a`, `A-998`).
+  ///
+  /// **Caller authentication contract (`never-trade-functionality`):** Callers executing
+  /// [`RawTextPlan::spans`] MUST verify `*blake3::hash(slice).as_bytes() == span.expected_id`
+  /// (exact parity with [`Store::text_whole`]).
+  pub async fn plan_raw_texts(
+    &self,
+    repository: u128,
+    identities: Vec<Identity>,
+    need_reader: bool,
+  ) -> Result<RawTextPlan, OwnerError> {
+    match self
+      .ask_read(Request::PlanRawTexts {
+        repository,
+        identities,
+        need_reader,
+      })
+      .await?
+    {
+      Reply::RawTextPlan(plan) => Ok(plan),
       _ => Err(OwnerError::Gone),
     }
   }
